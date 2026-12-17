@@ -59,6 +59,7 @@ pub mod suguru;
 pub mod tents;
 pub mod thermometers;
 pub mod tracks;
+pub mod tubesort;
 pub mod twiddle;
 pub mod untangle;
 pub mod yajilin;
@@ -125,6 +126,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &tents::Tents,
         &thermometers::Thermometers,
         &tracks::Tracks,
+        &tubesort::TubeSort,
         &twiddle::Twiddle,
         &untangle::Untangle,
         &yajilin::Yajilin,
