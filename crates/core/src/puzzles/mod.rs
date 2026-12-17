@@ -38,6 +38,7 @@ pub mod sudoku;
 pub mod tents;
 pub mod tracks;
 pub mod twiddle;
+pub mod untangle;
 
 /// Every puzzle in the collection, in menu order.
 // One entry per line (and `merge=union` in .gitattributes), so branches that
@@ -80,5 +81,6 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &tents::Tents,
         &tracks::Tracks,
         &twiddle::Twiddle,
+        &untangle::Untangle,
     ]
 }
