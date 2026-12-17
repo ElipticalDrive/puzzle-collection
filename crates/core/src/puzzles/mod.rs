@@ -3,6 +3,7 @@
 
 use crate::Puzzle;
 
+pub mod lights;
 pub mod map;
 
 /// Every puzzle in the collection, in menu order.
@@ -11,6 +12,7 @@ pub mod map;
 #[rustfmt::skip]
 pub fn all() -> &'static [&'static dyn Puzzle] {
     &[
+        &lights::Lights,
         &map::Map,
     ]
 }
