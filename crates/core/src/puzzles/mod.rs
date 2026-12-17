@@ -3,8 +3,8 @@
 
 use crate::Puzzle;
 
-pub mod lights;
 pub mod flood;
+pub mod lights;
 pub mod map;
 pub mod sliding;
 
@@ -14,8 +14,8 @@ pub mod sliding;
 #[rustfmt::skip]
 pub fn all() -> &'static [&'static dyn Puzzle] {
     &[
-        &lights::Lights,
         &flood::Flood,
+        &lights::Lights,
         &map::Map,
         &sliding::Sliding,
     ]
