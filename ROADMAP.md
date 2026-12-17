@@ -6,15 +6,12 @@ had. Puzzles are listed under the common name of their genre.
 
 ## Done
 
+- Flood Fill (3 to 10 colours, a move limit set by a greedy solver)
+- Lights Off
 - Map Coloring (3 to 12 colours)
-
-## In progress
-
-- Sudoku (any box shape up to 8×8 boxes)
-- Lights Off (press a cell to flip it and its neighbours)
-- Pipes (rotate tiles to connect the network)
-- Sliding Tiles (the fifteen puzzle at any size)
-- Flood Fill (flood the board from a corner in a limited number of moves)
+- Pipes
+- Sliding Tiles
+- Sudoku (any box shape up to 8×8 boxes, two difficulties)
 
 ## Next
 

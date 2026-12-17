@@ -20,7 +20,12 @@ rather than stored. It shares no code with it. What is different here:
 
 | Puzzle | Goal |
 |---|---|
+| Flood Fill | Take over the board from one corner, colour by colour, within a move limit. |
+| Lights Off | Press cells to flip them and their neighbours until every light is out. |
 | Map Coloring | Colour every region so that neighbours differ, with 3 to 12 colours. |
+| Pipes | Rotate the pieces until they form one connected network. |
+| Sliding Tiles | Slide the numbered tiles into order: the fifteen puzzle at any size. |
+| Sudoku | Fill the grid so each row, column and box holds every number once; any box shape up to 8×8. |
 
 More are on the way: see [ROADMAP.md](ROADMAP.md).
 
