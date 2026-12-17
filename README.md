@@ -21,9 +21,11 @@ rather than stored. It shares no code with it. What is different here:
 | Puzzle | Goal |
 |---|---|
 | Akari | Place lamps so that every white cell is lit, no lamp lights another, and each number counts the lamps beside it. |
+| Aquarium | Fill the tanks with level water so that each row and column has the shown number of filled cells. |
 | Arrow Path | Number the cells in order so that each number's successor lies somewhere along its arrow. |
 | Battleships | Find the hidden fleet: ships never touch, and the numbers count the ship cells in each row and column. |
 | Binairo | Fill the grid with two colours: no three alike in a row, and every line has as many of each. |
+| Box Pusher | Push every box onto a target square; boxes cannot be pulled. |
 | Calcudoku | Fill the grid with 1 to n, once per row and column, so that every cage's numbers make its target. |
 | Code Breaker | Find the hidden row of coloured pegs from the answers to your guesses. |
 | Dominosa | Find where each domino of a full set lies: pair up neighbouring cells so every pair of numbers is used once. |
@@ -32,12 +34,15 @@ rather than stored. It shares no code with it. What is different here:
 | Flood Fill | Flood the whole board with one colour from the top-left corner, within the move limit. |
 | Futoshiki | Fill the grid with 1 to n, once per row and column, so that every sign between neighbours holds. |
 | Gem Collector | Slide the ball around the board and collect every gem without hitting a mine. |
+| Group Table | Complete the multiplication table of a group: each letter once per row and column, and (xy)z = x(yz). |
 | Hashiwokakero | Connect the numbered islands with bridges so every island has its number of bridges and all are joined. |
 | Haunted Mirrors | Put a ghost, vampire or zombie in every empty cell so that each number counts the monsters seen along its line. |
 | Heyawake | Shade cells so that none touch, the rest stay connected, each numbered room holds that many, and no line of unshaded cells crosses two room borders. |
 | Hitori | Black out cells so no number repeats in a row or column, no blacks touch, and the whites stay connected. |
 | Kakurasu | Shade cells so that every row and column adds up to its number, counting each cell by its position. |
 | Kakuro | Fill the white cells with digits 1-9 so each run adds up to its clue, with no digit repeated in a run. |
+| Killer Sudoku | Fill the grid like a sudoku so that every dashed cage adds up to its sum without repeating a number. |
+| Knight's Tour | Move a chess knight so that it visits every square of the board exactly once. |
 | Kurodoko | Blacken cells so that no two touch, the white cells stay connected, and every number sees that many white cells. |
 | Lights Off | Press cells to switch off every light; each press flips the cell and its four neighbours. |
 | LITS | Shade one tetromino in every region so that all shaded cells connect, no 2×2 block is shaded and equal shapes never touch. |
@@ -49,6 +54,7 @@ rather than stored. It shares no code with it. What is different here:
 | Nonogram | Fill cells so that every row and column shows the lengths of its runs of filled cells. |
 | Norinori | Shade two cells in every region so that the shaded cells form separate dominoes. |
 | Number Path | Fill the grid with the numbers from 1 upwards so that each number touches the next. |
+| Numberlink | Join each pair of equal numbers with a path; paths never cross or share a cell. |
 | Nurikabe | Shade cells so that every unshaded island holds one number equal to its size and the shaded sea is connected. |
 | Peg Solitaire | Jump pegs over their neighbours into empty holes, removing the jumped pegs, until one peg is left. |
 | Pipes | Rotate the pipe pieces until they all join into one network with no loose ends. |
@@ -61,15 +67,19 @@ rather than stored. It shares no code with it. What is different here:
 | Shikaku | Divide the grid into rectangles so that each holds exactly one number, equal to its area. |
 | Skyscrapers | Place buildings of height 1 to n once in every row and column so that each number outside the grid counts the buildings seen from there. |
 | Slants | Draw a diagonal in every cell so each number touches that many diagonals and no loop closes. |
+| Sliding Blocks | Slide the blocks out of the way and bring the marked block to the exit. |
 | Sliding Pipes | Shift rows and columns of pipe pieces until they join into one network with no loose ends. |
 | Sliding Tiles | Slide the numbered tiles into reading order, with the gap in the last cell. |
 | Slitherlink | Draw one closed loop along the grid lines; each number tells how many of its cell's four sides the loop uses. |
 | Spiral Galaxies | Divide the grid into regions that each hold one dot and look the same when turned half a turn around it. |
 | Star Battle | Place stars so that every row, column and region holds the same number and no two touch. |
 | Sudoku | Fill the grid so that every row, column and box holds each digit exactly once. |
+| Suguru | Fill every region of s cells with 1 to s so that equal numbers never touch, even diagonally. |
 | Tents | Give every tree its own tent next to it, with no two tents touching, and match the counts on the edges. |
 | Thermometers | Fill the thermometers so that every row and column holds the given number of filled cells. |
+| Tower of Hanoi | Move all the discs to the last peg without ever putting a larger disc on a smaller one. |
 | Train Tracks | Lay one track from A to B so that each row and column holds as many track cells as its number. |
+| Tube Sort | Sort the balls until every tube is empty or full of one colour. |
 | Yajilin | Shade cells that never touch and draw one loop through all the other cells; each arrow clue counts the shaded cells in its direction. |
 
 More are on the way: see [ROADMAP.md](ROADMAP.md).

@@ -6,31 +6,44 @@ had. Puzzles are listed under the common name of their genre.
 
 ## Done
 
-- Flood Fill (3 to 10 colours, a move limit set by a greedy solver)
-- Lights Off
-- Map Coloring (3 to 12 colours)
-- Pipes
-- Sliding Tiles
-- Sudoku (any box shape up to 8×8 boxes, two difficulties)
 - Akari
+- Aquarium
 - Arrow Path
+- Battleships
 - Binairo
+- Box Pusher
 - Calcudoku
 - Code Breaker
 - Dominosa
 - Fillomino
+- Five Cells
+- Flood Fill (3 to 10 colours, a move limit set by a greedy solver)
 - Futoshiki
 - Gem Collector
+- Group Table
 - Hashiwokakero
 - Haunted Mirrors
+- Heyawake
 - Hitori
+- Kakurasu
 - Kakuro
+- Killer Sudoku
+- Knight's Tour
 - Kurodoko
+- Lights Off
+- LITS
 - Magnets
+- Map Coloring (3 to 12 colours)
+- Masyu
 - Minesweeper
 - Mosaic
 - Nonogram
+- Norinori
+- Number Path
+- Numberlink
+- Nurikabe
 - Peg Solitaire
+- Pipes
 - Planar Untangle
 - Ray Deduction
 - Rolling Cube
@@ -40,32 +53,25 @@ had. Puzzles are listed under the common name of their genre.
 - Shikaku
 - Skyscrapers
 - Slants
+- Sliding Blocks
 - Sliding Pipes
+- Sliding Tiles
 - Slitherlink
 - Spiral Galaxies
-- Tents
-- Train Tracks
-- Battleships
-- Five Cells
-- Heyawake
-- Kakurasu
-- LITS
-- Masyu
-- Norinori
-- Number Path
-- Nurikabe
 - Star Battle
+- Sudoku (any box shape up to 8×8 boxes, two difficulties)
+- Suguru
+- Tents
 - Thermometers
+- Tower of Hanoi
+- Train Tracks
+- Tube Sort
 - Yajilin
 
 ## Next
 
-From Simon Tatham's genres, the last two: Masyu and Five Cells.
-
-Beyond his collection: Nurikabe, Heyawake, Number Path, Star Battle, Yajilin,
-LITS, Norinori, Battleships, Thermometers, Kakurasu, Suguru, Numberlink,
-Killer Sudoku, Aquarium, Ripple Effect, Box Pusher, Sliding Blocks,
-Tower of Hanoi, Knight's Tour, Tube Sort, Group Table.
+Ripple Effect (in work). After it: the feedback steps (drag-to-copy and more colours in Map
+Coloring, wrapping Pipes, an undo tree, a mobile layout).
 
 ## Engine and client
 
