@@ -1,0 +1,596 @@
+//! Flood Fill: take over the whole board by repeatedly recolouring the area
+//! you own, within a limit on the number of moves.
+//!
+//! You own the connected same-coloured area containing the top-left cell.
+//! A move picks a colour: the owned area takes it and absorbs every adjacent
+//! area of that colour. Everything is kept incrementally, so a move costs the
+//! frontier (the cells next to the owned area) plus the cells it absorbs, and
+//! never the size of the board:
+//!
+//! * `flag` marks each cell free, owned, or on the frontier;
+//! * `frontier` lists the frontier cells, none of which wears the current colour;
+//! * a fill absorbs the frontier cells of the chosen colour and floods on
+//!   through free cells of that colour; the cells it met on the way become
+//!   frontier. Its inverse lists the absorbed cells so that undo can disown
+//!   them and repair the frontier around them.
+//!
+//! Generation colours the board at random, then plays a greedy solver (always
+//! the colour that the most frontier cells wear) and sets the move limit to
+//! the length of its game plus the "extra moves" parameter. The description
+//! carries the cells and the greedy colour sequence.
+
+use crate::game::cell_at;
+use crate::{
+    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
+    Writer,
+};
+
+pub struct Flood;
+
+const MAX_SIDE: usize = 2000;
+const MAX_SLACK: usize = 20;
+/// The mark on the top-left cell; dark in both themes, as it sits on a palette colour.
+const MARK: u32 = 0x1B1C1F;
+
+const FREE: u8 = 0;
+const FRONTIER: u8 = 1;
+const OWNED: u8 = 2;
+
+static SPEC: [ParamSpec; 4] = [
+    ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 12),
+    ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 12),
+    ParamSpec::int("c", "Colours", 3, 10, 6),
+    ParamSpec::int("slack", "Extra moves", 0, MAX_SLACK as i64, 0),
+];
+
+impl Puzzle for Flood {
+    fn id(&self) -> &'static str {
+        "flood"
+    }
+    fn name(&self) -> &'static str {
+        "Flood Fill"
+    }
+    fn blurb(&self) -> &'static str {
+        "Flood the whole board with one colour from the top-left corner, within the move limit."
+    }
+    fn help(&self) -> &'static str {
+        "You own the area of one colour around the top-left cell (marked with a ring). Click any cell, or press a \
+         digit key (1-9, 0 for 10), to turn your area into that colour; it also absorbs every neighbouring area of \
+         that colour. Own the whole board in no more moves than the limit. Going over the limit is not final: undo \
+         or restart."
+    }
+    fn params(&self) -> &'static [ParamSpec] {
+        &SPEC
+    }
+    fn presets(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("Small, 4 colours", "w=8,h=8,c=4,slack=0"),
+            ("Medium, 6 colours", "w=12,h=12,c=6,slack=0"),
+            ("Large, 6 colours", "w=16,h=16,c=6,slack=0"),
+            ("Wide, 8 colours", "w=24,h=24,c=8,slack=0"),
+            ("Huge, 6 colours", "w=60,h=40,c=6,slack=0"),
+            ("Vast, 8 colours", "w=400,h=300,c=8,slack=0"),
+            ("Continental, 6 colours", "w=2000,h=1400,c=6,slack=0"),
+        ]
+    }
+
+    fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
+        let (w, h, c, slack) = (p.usize("w"), p.usize("h"), p.usize("c"), p.usize("slack"));
+        let n = w * h;
+        let mut grid: Vec<u8> = (0..n).map(|_| rng.below(c) as u8).collect();
+        let mut game = Board::new(w, h, c, grid);
+        while game.owned == n {
+            // The start already owns everything: recolour one cell (a corner
+            // cell next to owned ones is then always outside the area).
+            grid = game.grid;
+            grid[n - 1] = (grid[n - 1] + 1) % c as u8;
+            game = Board::new(w, h, c, grid);
+        }
+        let mut seq: Vec<u8> = Vec::new();
+        while game.owned < n {
+            let mut count = [0usize; 10];
+            for &i in &game.frontier {
+                count[game.grid[i as usize] as usize] += 1;
+            }
+            let mut best = 0;
+            for k in 1..c {
+                if count[k] > count[best] {
+                    best = k;
+                }
+            }
+            game.fill(best as u8);
+            seq.push(best as u8);
+        }
+        let mut out = Writer::new();
+        out.var(w as u64);
+        out.var(h as u64);
+        out.var(c as u64);
+        out.var((seq.len() + slack) as u64);
+        out.var(seq.len() as u64);
+        out.bytes(&game.grid);
+        out.bytes(&seq);
+        Ok(out.0)
+    }
+
+    fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
+        Ok(Session::boxed(parse(desc)?))
+    }
+}
+
+fn parse(desc: &[u8]) -> Result<FloodGame, String> {
+    let mut r = Reader::new(desc);
+    let w = r.range(2, MAX_SIDE)?;
+    let h = r.range(2, MAX_SIDE)?;
+    let c = r.range(3, 10)?;
+    let limit = r.range(1, w * h + MAX_SLACK)?;
+    let len = r.range(1, limit)?;
+    if limit - len > MAX_SLACK {
+        return Err("puzzle description is corrupt".into());
+    }
+    let grid = r.take(w * h)?.to_vec();
+    let seq = r.take(len)?.to_vec();
+    if grid.iter().chain(&seq).any(|&k| k as usize >= c) {
+        return Err("puzzle description is corrupt".into());
+    }
+    Ok(FloodGame { board: Board::new(w, h, c, grid), limit, seq })
+}
+
+/// Up to four orthogonal neighbours of cell `i` on a `w`×`h` grid.
+fn nbrs(i: usize, w: usize, h: usize) -> ([usize; 4], usize) {
+    let (x, y) = (i % w, i / w);
+    let mut out = [0usize; 4];
+    let mut m = 0;
+    if x > 0 {
+        out[m] = i - 1;
+        m += 1;
+    }
+    if x + 1 < w {
+        out[m] = i + 1;
+        m += 1;
+    }
+    if y > 0 {
+        out[m] = i - w;
+        m += 1;
+    }
+    if y + 1 < h {
+        out[m] = i + w;
+        m += 1;
+    }
+    (out, m)
+}
+
+/// The mutable position: cells, who owns what, and the frontier.
+struct Board {
+    w: usize,
+    h: usize,
+    c: usize,
+    /// The original colours (0-based); never changed.
+    grid: Vec<u8>,
+    flag: Vec<u8>,
+    frontier: Vec<u32>,
+    cur: u8,
+    owned: usize,
+    moves: usize,
+}
+
+impl Board {
+    /// The start position: the area around the top-left cell is owned.
+    fn new(w: usize, h: usize, c: usize, grid: Vec<u8>) -> Board {
+        let mut flag = vec![FREE; w * h];
+        flag[0] = FRONTIER;
+        let cur = grid[0];
+        let mut b = Board { w, h, c, grid, flag, frontier: vec![0], cur, owned: 0, moves: 0 };
+        b.fill(cur);
+        b.moves = 0;
+        b
+    }
+
+    /// Own colour `k` too. Returns the cells absorbed, each once.
+    fn fill(&mut self, k: u8) -> Vec<u32> {
+        let mut absorbed: Vec<u32> = Vec::new();
+        let mut keep = 0;
+        for j in 0..self.frontier.len() {
+            let i = self.frontier[j];
+            if self.grid[i as usize] == k {
+                self.flag[i as usize] = OWNED;
+                absorbed.push(i);
+            } else {
+                self.frontier[keep] = i;
+                keep += 1;
+            }
+        }
+        self.frontier.truncate(keep);
+        // The list of absorbed cells doubles as the work queue of the flood.
+        let mut head = 0;
+        while head < absorbed.len() {
+            let (list, m) = nbrs(absorbed[head] as usize, self.w, self.h);
+            head += 1;
+            for &nb in &list[..m] {
+                if self.flag[nb] == FREE {
+                    if self.grid[nb] == k {
+                        self.flag[nb] = OWNED;
+                        absorbed.push(nb as u32);
+                    } else {
+                        self.flag[nb] = FRONTIER;
+                        self.frontier.push(nb as u32);
+                    }
+                }
+            }
+        }
+        self.owned += absorbed.len();
+        self.cur = k;
+        self.moves += 1;
+        absorbed
+    }
+
+    fn touches_owned(&self, i: usize) -> bool {
+        let (list, m) = nbrs(i, self.w, self.h);
+        list[..m].iter().any(|&nb| self.flag[nb] == OWNED)
+    }
+
+    /// Undo a fill: disown `absorbed`, restore the colour, repair the frontier.
+    fn revert(&mut self, prev: u8, absorbed: &[u32]) {
+        for &a in absorbed {
+            self.flag[a as usize] = FREE;
+        }
+        self.owned -= absorbed.len();
+        for &a in absorbed {
+            if self.touches_owned(a as usize) {
+                self.flag[a as usize] = FRONTIER;
+                self.frontier.push(a);
+            }
+        }
+        for &a in absorbed {
+            let (list, m) = nbrs(a as usize, self.w, self.h);
+            for &nb in &list[..m] {
+                if self.flag[nb] == FRONTIER && !self.touches_owned(nb) {
+                    self.flag[nb] = FREE;
+                }
+            }
+        }
+        let flag = &self.flag;
+        self.frontier.retain(|&i| flag[i as usize] == FRONTIER);
+        self.cur = prev;
+        self.moves -= 1;
+    }
+}
+
+struct FloodGame {
+    board: Board,
+    /// The most moves allowed.
+    limit: usize,
+    /// The greedy solver's colours; its length is what `limit` is built on.
+    seq: Vec<u8>,
+}
+
+/// Everything a move can change, for the bulk move behind "Solve".
+struct Snap {
+    flag: Vec<u8>,
+    frontier: Vec<u32>,
+    cur: u8,
+    owned: usize,
+    moves: usize,
+}
+
+enum FloodMove {
+    Fill(u8),
+    Revert(u8, Vec<u32>),
+    Restore(Box<Snap>),
+}
+
+impl FloodGame {
+    /// The colour a cell shows right now.
+    fn shown(&self, i: usize) -> u8 {
+        if self.board.flag[i] == OWNED { self.board.cur } else { self.board.grid[i] }
+    }
+
+    fn fill_for(&self, k: u8) -> Act<FloodMove> {
+        if k == self.board.cur || k as usize >= self.board.c { Act::None } else { Act::Move(FloodMove::Fill(k)) }
+    }
+}
+
+impl Rules for FloodGame {
+    type Move = FloodMove;
+
+    fn size(&self) -> (f32, f32) {
+        (self.board.w as f32, self.board.h as f32)
+    }
+
+    fn input(&mut self, input: &Input) -> Act<FloodMove> {
+        match *input {
+            Input::Down { x, y, button: Button::Left } => match cell_at(x, y, self.board.w, self.board.h) {
+                Some(i) => self.fill_for(self.shown(i)),
+                None => Act::None,
+            },
+            Input::Key(k) => match char::from_u32(k).and_then(|ch| ch.to_digit(10)) {
+                Some(0) => self.fill_for(9),
+                Some(d) => self.fill_for(d as u8 - 1),
+                None => Act::None,
+            },
+            _ => Act::None,
+        }
+    }
+
+    fn apply(&mut self, mv: FloodMove) -> FloodMove {
+        match mv {
+            FloodMove::Fill(k) => {
+                let prev = self.board.cur;
+                FloodMove::Revert(prev, self.board.fill(k))
+            }
+            FloodMove::Revert(prev, absorbed) => {
+                let was = self.board.cur;
+                self.board.revert(prev, &absorbed);
+                FloodMove::Fill(was)
+            }
+            FloodMove::Restore(s) => {
+                let b = &mut self.board;
+                let old = Snap {
+                    flag: std::mem::replace(&mut b.flag, s.flag),
+                    frontier: std::mem::replace(&mut b.frontier, s.frontier),
+                    cur: b.cur,
+                    owned: b.owned,
+                    moves: b.moves,
+                };
+                (b.cur, b.owned, b.moves) = (s.cur, s.owned, s.moves);
+                FloodMove::Restore(Box::new(old))
+            }
+        }
+    }
+
+    fn solved(&self) -> bool {
+        self.board.owned == self.board.grid.len() && self.board.moves <= self.limit
+    }
+
+    fn solve_move(&self) -> FloodMove {
+        let n = self.board.grid.len();
+        FloodMove::Restore(Box::new(Snap {
+            flag: vec![OWNED; n],
+            frontier: Vec::new(),
+            cur: *self.seq.last().expect("a description has a colour sequence"),
+            owned: n,
+            moves: self.seq.len(),
+        }))
+    }
+
+    fn status(&self) -> String {
+        let mut s = format!("moves {} of {}", self.board.moves, self.limit);
+        if self.board.moves > self.limit {
+            s.push_str(", over the limit: undo or restart");
+        }
+        s
+    }
+
+    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let (w, h) = (self.board.w, self.board.h);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        // One rectangle per horizontal run of equal shown colour.
+        for y in (y0..y1).step_by(s) {
+            let mut x = x0;
+            while x < x1 {
+                let k = self.shown(y * w + x);
+                let start = x;
+                x += s;
+                while x < x1 && self.shown(y * w + x) == k {
+                    x += s;
+                }
+                c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, PALETTE[k as usize]);
+            }
+        }
+        if s == 1 && v.scale >= 8.0 && x0 == 0 && y0 == 0 {
+            c.ring(0.5, 0.5, 0.26, 0.08, MARK);
+        }
+        c.frame(t, w, h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn make(params: &str, seed: &str) -> (Vec<u8>, FloodGame) {
+        let desc = crate::generate("flood", params, seed).unwrap();
+        let game = parse(&desc).unwrap();
+        (desc, game)
+    }
+
+    /// Whether flags, frontier and counters agree with the colours.
+    fn check(b: &Board) {
+        let (w, h) = (b.w, b.h);
+        let mut owned = 0;
+        let mut listed = HashSet::new();
+        for &i in &b.frontier {
+            assert!(listed.insert(i), "frontier lists {i} twice");
+        }
+        for i in 0..w * h {
+            match b.flag[i] {
+                OWNED => {
+                    owned += 1;
+                }
+                FRONTIER => {
+                    assert!(listed.contains(&(i as u32)), "frontier cell {i} not listed");
+                    assert!(b.touches_owned(i), "frontier cell {i} touches nothing owned");
+                    assert_ne!(b.grid[i], b.cur, "frontier cell {i} wears the current colour");
+                }
+                _ => {
+                    assert!(!listed.contains(&(i as u32)));
+                    assert!(!b.touches_owned(i), "free cell {i} touches the owned area");
+                }
+            }
+        }
+        assert_eq!(owned, b.owned);
+        assert_eq!(listed.len(), b.frontier.len());
+        assert_eq!(b.flag.iter().filter(|&&f| f == FRONTIER).count(), listed.len());
+    }
+
+    fn sorted(b: &Board) -> (Vec<u8>, Vec<u32>, u8, usize, usize) {
+        let mut f = b.frontier.clone();
+        f.sort_unstable();
+        (b.flag.clone(), f, b.cur, b.owned, b.moves)
+    }
+
+    #[test]
+    fn greedy_sequence_owns_the_board_in_exactly_the_limit() {
+        for (params, slack) in
+            [("w=8,h=8,c=4", 0), ("w=12,h=12,c=6", 0), ("w=20,h=14,c=10,slack=5", 5), ("w=2,h=2,c=3", 0)]
+        {
+            for seed in 0..8 {
+                let (_, mut g) = make(params, &seed.to_string());
+                check(&g.board);
+                assert!(!g.solved());
+                assert_eq!(g.limit, g.seq.len() + slack);
+                let n = g.board.grid.len();
+                for (step, &k) in g.seq.clone().iter().enumerate() {
+                    assert!(g.board.owned < n, "owned everything after {step} of {} moves", g.seq.len());
+                    g.board.fill(k);
+                    check(&g.board);
+                }
+                assert_eq!(g.board.owned, n);
+                assert_eq!(g.board.moves, g.seq.len());
+                assert!(g.solved());
+            }
+        }
+    }
+
+    #[test]
+    fn the_start_never_owns_everything() {
+        for seed in 0..60 {
+            let (_, g) = make("w=2,h=2,c=3", &seed.to_string());
+            assert!(g.board.owned < 4);
+        }
+    }
+
+    /// Click on a cell that currently shows colour `k` (a free cell of that colour).
+    fn click_for(g: &FloodGame, k: u8) -> (f32, f32) {
+        let i = (0..g.board.grid.len()).find(|&i| g.board.flag[i] != OWNED && g.board.grid[i] == k).unwrap();
+        ((i % g.board.w) as f32 + 0.5, (i / g.board.w) as f32 + 0.5)
+    }
+
+    fn play(game: &mut dyn Game, mirror: &mut FloodGame, k: u8, how: usize) {
+        if how.is_multiple_of(2) {
+            let (x, y) = click_for(mirror, k);
+            assert!(game.input(&Input::Down { x, y, button: Button::Left }));
+            game.input(&Input::Up { x, y, button: Button::Left });
+        } else {
+            let key = if k == 9 { b'0' } else { b'1' + k };
+            assert!(game.input(&Input::Key(key as u32)));
+        }
+        mirror.apply(FloodMove::Fill(k));
+    }
+
+    #[test]
+    fn playing_the_greedy_sequence_through_input_solves() {
+        for (params, seed) in [("w=12,h=12,c=6", "a"), ("w=16,h=16,c=10", "b"), ("w=9,h=7,c=3,slack=3", "c")] {
+            let (desc, mut mirror) = make(params, seed);
+            let mut game = crate::load("flood", &desc).unwrap();
+            let seq = mirror.seq.clone();
+            for (step, &k) in seq.iter().enumerate() {
+                assert!(!game.solved());
+                assert!(!game.status().contains("over"), "{}", game.status());
+                play(&mut *game, &mut mirror, k, step);
+            }
+            assert!(game.solved(), "{}", game.status());
+            assert_eq!(game.status(), format!("moves {} of {}", seq.len(), mirror.limit));
+        }
+    }
+
+    #[test]
+    fn a_wasted_move_first_ends_unsolved_and_undo_recovers() {
+        let mut found = false;
+        for seed in 0..40 {
+            let (desc, mut mirror) = make("w=16,h=16,c=10", &seed.to_string());
+            let b = &mirror.board;
+            let wasted = (0..10u8).find(|&k| {
+                k != b.cur
+                    && !b.frontier.iter().any(|&i| b.grid[i as usize] == k)
+                    && (0..b.grid.len()).any(|i| b.flag[i] != OWNED && b.grid[i] == k)
+            });
+            let Some(wasted) = wasted else { continue };
+            found = true;
+            let mut game = crate::load("flood", &desc).unwrap();
+            play(&mut *game, &mut mirror, wasted, 0);
+            let seq = mirror.seq.clone();
+            for (step, &k) in seq.iter().enumerate() {
+                play(&mut *game, &mut mirror, k, step);
+            }
+            assert_eq!(mirror.board.owned, mirror.board.grid.len());
+            assert!(!game.solved());
+            assert!(game.status().contains("over the limit: undo or restart"), "{}", game.status());
+            assert!(game.undo());
+            assert!(!game.status().contains("over"));
+            break;
+        }
+        assert!(found, "no seed had a colour absent from the frontier");
+    }
+
+    #[test]
+    fn fill_then_undo_restores_flags_and_frontier() {
+        let (_, mut g) = make("w=24,h=24,c=6", "undo");
+        let mut rng = Rng::new(7);
+        for _ in 0..40 {
+            let before = sorted(&g.board);
+            let k = (g.board.cur + 1 + rng.below(g.board.c - 1) as u8) % g.board.c as u8;
+            let inv = g.apply(FloodMove::Fill(k));
+            check(&g.board);
+            let FloodMove::Revert(_, ref absorbed) = inv else { panic!("a fill's inverse is a revert") };
+            let mut first = absorbed.clone();
+            first.sort_unstable();
+            // Revert and fill again: the same cells are absorbed.
+            let again = g.apply(inv);
+            check(&g.board);
+            assert_eq!(sorted(&g.board), before);
+            let FloodMove::Fill(k2) = again else { panic!("a revert's inverse is a fill") };
+            assert_eq!(k2, k);
+            let FloodMove::Revert(_, absorbed) = g.apply(FloodMove::Fill(k2)) else { panic!() };
+            let mut second = absorbed;
+            second.sort_unstable();
+            assert_eq!(first, second);
+        }
+    }
+
+    #[test]
+    fn a_long_game_undone_step_by_step_matches_every_earlier_state() {
+        let (_, mut g) = make("w=30,h=20,c=5", "walk");
+        let mut states = Vec::new();
+        let mut inverses = Vec::new();
+        for &k in &g.seq.clone() {
+            states.push(sorted(&g.board));
+            inverses.push(g.apply(FloodMove::Fill(k)));
+        }
+        while let Some(inv) = inverses.pop() {
+            g.apply(inv);
+            check(&g.board);
+            assert_eq!(sorted(&g.board), states.pop().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_move_on_the_largest_board_does_not_scan_it() {
+        let (w, h, c) = (2000, 1400, 6);
+        let mut rng = Rng::new(3);
+        let grid: Vec<u8> = (0..w * h).map(|_| rng.below(c) as u8).collect();
+        let mut g = Board::new(w, h, c, grid);
+        let scan = std::time::Instant::now();
+        let ones = g.flag.iter().filter(|&&f| f == OWNED).count();
+        let scan = scan.elapsed();
+        assert!(ones < 1000);
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            let k = (g.cur + 1) % c as u8;
+            let absorbed = g.fill(k);
+            assert!(absorbed.len() < 10_000);
+        }
+        assert!(start.elapsed() < scan, "20 fills took {:?}, one pass over the board {scan:?}", start.elapsed());
+    }
+
+    #[test]
+    fn corrupt_descriptions_are_refused() {
+        let (desc, _) = make("w=8,h=8,c=4", "x");
+        assert!(parse(&desc).is_ok());
+        assert!(parse(&desc[..desc.len() - 1]).is_err());
+        let mut bad = desc.clone();
+        *bad.last_mut().unwrap() = 9;
+        assert!(parse(&bad).is_err());
+        assert!(cell_at(-1.0, 0.0, 8, 8).is_none());
+    }
+}

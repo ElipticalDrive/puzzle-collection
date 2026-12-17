@@ -4,6 +4,7 @@
 use crate::Puzzle;
 
 pub mod lights;
+pub mod flood;
 pub mod map;
 pub mod sliding;
 
@@ -14,6 +15,7 @@ pub mod sliding;
 pub fn all() -> &'static [&'static dyn Puzzle] {
     &[
         &lights::Lights,
+        &flood::Flood,
         &map::Map,
         &sliding::Sliding,
     ]
