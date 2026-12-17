@@ -45,6 +45,18 @@ had. Puzzles are listed under the common name of their genre.
 - Spiral Galaxies
 - Tents
 - Train Tracks
+- Battleships
+- Five Cells
+- Heyawake
+- Kakurasu
+- LITS
+- Masyu
+- Norinori
+- Number Path
+- Nurikabe
+- Star Battle
+- Thermometers
+- Yajilin
 
 ## Next
 
