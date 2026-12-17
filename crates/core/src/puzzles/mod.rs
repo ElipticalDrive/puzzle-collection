@@ -18,6 +18,7 @@ pub mod galaxies;
 pub mod gems;
 pub mod haunted;
 pub mod hitori;
+pub mod kakuro;
 pub mod kurodoko;
 pub mod lights;
 pub mod magnets;
@@ -63,6 +64,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &gems::Gems,
         &haunted::Haunted,
         &hitori::Hitori,
+        &kakuro::Kakuro,
         &kurodoko::Kurodoko,
         &lights::Lights,
         &magnets::Magnets,
