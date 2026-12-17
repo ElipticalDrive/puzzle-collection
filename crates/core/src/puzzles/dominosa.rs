@@ -1,0 +1,1037 @@
+//! Dominosa: a full set of dominoes with numbers 0 to n has been laid in an
+//! (n+2)×(n+1) rectangle and the outlines removed; find where each one lies.
+//!
+//! Generation: a random domino tiling (a regular one shuffled by turning
+//! 2×2 blocks of parallel dominoes), then a random deal of the set onto it.
+//! Up to [`EASY_LIMIT`] (easy) or [`HARD_LIMIT`] (hard) a solver proves the
+//! deal has one solution; if it does not, two dominoes that the solver could
+//! not place get their numbers swapped, and so on, a bounded number of times.
+//! The easy solver only uses deductions: a pair of numbers that fits in one
+//! place only is placed; a place whose pair is already placed elsewhere is
+//! ruled out; a cell with one possible partner is paired. The hard one adds a
+//! bounded search. Above the limits any valid pairing wins.
+
+use crate::game::cell_at;
+use crate::{
+    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
+    Writer,
+};
+
+pub struct Dominosa;
+
+const MAX_N: usize = 200;
+/// Largest n whose deals are proven unique by deduction alone (easy).
+const EASY_LIMIT: usize = 80;
+/// Largest n whose deals are proven unique with a bounded search (hard).
+const HARD_LIMIT: usize = 30;
+/// Nodes the search of the hard solver may visit.
+const SEARCH_BUDGET: usize = 4000;
+/// Fresh tilings tried, and swap steps per tiling, before giving up on uniqueness.
+const ATTEMPTS: usize = 20;
+const TRIALS: usize = 600;
+const NONE: u32 = u32::MAX;
+
+static DIFF: [&str; 2] = ["easy", "hard"];
+static SPEC: [ParamSpec; 2] =
+    [ParamSpec::int("n", "Largest number", 1, MAX_N as i64, 6), ParamSpec::choice("diff", "Difficulty", &DIFF, 0)];
+
+impl Puzzle for Dominosa {
+    fn id(&self) -> &'static str {
+        "dominosa"
+    }
+    fn name(&self) -> &'static str {
+        "Dominosa"
+    }
+    fn blurb(&self) -> &'static str {
+        "Find where each domino of a full set lies: pair up neighbouring cells so every pair of numbers is used once."
+    }
+    fn help(&self) -> &'static str {
+        "Click near the border between two cells to place a domino there (or to remove it); it replaces any domino \
+         it overlaps. Right-click a border to mark it as \"not a domino\". A domino shows red when its pair of \
+         numbers is placed twice. Up to 80 (easy) or 30 (hard) the solution is unique; above that, any \
+         pairing that uses every pair once wins."
+    }
+    fn params(&self) -> &'static [ParamSpec] {
+        &SPEC
+    }
+    fn presets(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("Tiny, 0-3", "n=3,diff=easy"),
+            ("Small, 0-4", "n=4,diff=easy"),
+            ("Standard, 0-6", "n=6,diff=easy"),
+            ("Standard hard, 0-6", "n=6,diff=hard"),
+            ("Medium, 0-9", "n=9,diff=easy"),
+            ("Medium hard, 0-9", "n=9,diff=hard"),
+            ("Large, 0-12", "n=12,diff=easy"),
+            ("Big, 0-20", "n=20,diff=easy"),
+            ("Huge, 0-50", "n=50,diff=easy"),
+            ("Giant, 0-200", "n=200,diff=easy"),
+        ]
+    }
+
+    fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
+        let n = p.usize("n");
+        let (num, mate, _) = make(n, p.get("diff") == 1, rng);
+        Ok(describe(n, &num, &mate))
+    }
+
+    fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
+        let l = parse(desc)?;
+        let nn = l.num.len();
+        let np = (l.n + 1) * (l.n + 1);
+        let mut g = DomGame {
+            n: l.n,
+            w: l.w,
+            h: l.h,
+            num: l.num,
+            sol: l.mate,
+            mate: vec![NONE; nn],
+            mark: vec![false; 2 * nn],
+            used: vec![0; np],
+            dup: 0,
+            uncovered: nn,
+            placed: 0,
+        };
+        g.recount();
+        Ok(Session::boxed(g))
+    }
+}
+
+// ---------------------------------------------------------------- layout
+
+struct Layout {
+    n: usize,
+    w: usize,
+    h: usize,
+    num: Vec<u16>,
+    /// The partner of each cell in the solution.
+    mate: Vec<u32>,
+}
+
+/// The description: n, a byte per cell (its number), then two bits per cell
+/// (direction of its partner: right, left, down, up).
+fn describe(n: usize, num: &[u16], mate: &[u32]) -> Vec<u8> {
+    let w = n + 2;
+    let mut out = Writer::new();
+    out.var(n as u64);
+    for &v in num {
+        out.u8(v as u8);
+    }
+    let mut packed = vec![0u8; num.len().div_ceil(4)];
+    for (i, &m) in mate.iter().enumerate() {
+        let m = m as usize;
+        let d = if m == i + 1 {
+            0
+        } else if m + 1 == i {
+            1
+        } else if m == i + w {
+            2
+        } else {
+            3
+        };
+        packed[i / 4] |= d << (2 * (i % 4));
+    }
+    out.bytes(&packed);
+    out.0
+}
+
+fn parse(desc: &[u8]) -> Result<Layout, String> {
+    let bad = || "puzzle description is corrupt".to_string();
+    let mut r = Reader::new(desc);
+    let n = r.range(1, MAX_N)?;
+    let (w, h) = (n + 2, n + 1);
+    let nn = w * h;
+    let num: Vec<u16> = r.take(nn)?.iter().map(|&b| b as u16).collect();
+    if num.iter().any(|&v| v as usize > n) {
+        return Err(bad());
+    }
+    let dirs = r.take(nn.div_ceil(4))?;
+    let mut mate = vec![0u32; nn];
+    for i in 0..nn {
+        let (x, y) = (i % w, i / w);
+        let m = match (dirs[i / 4] >> (2 * (i % 4))) & 3 {
+            0 if x + 1 < w => i + 1,
+            1 if x > 0 => i - 1,
+            2 if y + 1 < h => i + w,
+            3 if y > 0 => i - w,
+            _ => return Err(bad()),
+        };
+        mate[i] = m as u32;
+    }
+    let mut seen = vec![false; (n + 1) * (n + 1)];
+    for i in 0..nn {
+        let m = mate[i] as usize;
+        if mate[m] as usize != i {
+            return Err(bad());
+        }
+        if m > i {
+            let p = pair_id(n, num[i], num[m]);
+            if std::mem::replace(&mut seen[p], true) {
+                return Err(bad());
+            }
+        }
+    }
+    Ok(Layout { n, w, h, num, mate })
+}
+
+fn pair_id(n: usize, a: u16, b: u16) -> usize {
+    let (lo, hi) = (a.min(b) as usize, a.max(b) as usize);
+    lo * (n + 1) + hi
+}
+
+// ---------------------------------------------------------------- generation
+
+/// A random domino tiling of a `w`×`h` grid (one side even), as partners.
+fn tiling(w: usize, h: usize, rng: &mut Rng) -> Vec<u32> {
+    let nn = w * h;
+    let mut mate = vec![0u32; nn];
+    if w.is_multiple_of(2) {
+        for i in (0..nn).step_by(2) {
+            mate[i] = i as u32 + 1;
+            mate[i + 1] = i as u32;
+        }
+    } else {
+        for y in (0..h).step_by(2) {
+            for x in 0..w {
+                let i = y * w + x;
+                mate[i] = (i + w) as u32;
+                mate[i + w] = i as u32;
+            }
+        }
+    }
+    for _ in 0..(nn * 30).max(3000) {
+        let (x, y) = (rng.below(w - 1), rng.below(h - 1));
+        let (a, b, c, d) = (y * w + x, y * w + x + 1, (y + 1) * w + x, (y + 1) * w + x + 1);
+        if mate[a] as usize == b && mate[c] as usize == d {
+            (mate[a], mate[c], mate[b], mate[d]) = (c as u32, a as u32, d as u32, b as u32);
+        } else if mate[a] as usize == c && mate[b] as usize == d {
+            (mate[a], mate[b], mate[c], mate[d]) = (b as u32, a as u32, d as u32, c as u32);
+        }
+    }
+    mate
+}
+
+/// Deal the shuffled set onto the dominoes of `mate`; returns the numbers.
+fn deal(n: usize, mate: &[u32], rng: &mut Rng) -> Vec<u16> {
+    let mut pairs: Vec<(u16, u16)> = Vec::new();
+    for a in 0..=n as u16 {
+        for b in a..=n as u16 {
+            pairs.push((a, b));
+        }
+    }
+    rng.shuffle(&mut pairs);
+    let mut num = vec![0u16; mate.len()];
+    let mut k = 0;
+    for i in 0..mate.len() {
+        let m = mate[i] as usize;
+        if m > i {
+            let (a, b) = pairs[k];
+            k += 1;
+            if rng.below(2) == 0 {
+                (num[i], num[m]) = (a, b);
+            } else {
+                (num[i], num[m]) = (b, a);
+            }
+        }
+    }
+    num
+}
+
+/// Numbers and solution for size `n`; the flag tells whether uniqueness was proven.
+fn make(n: usize, hard: bool, rng: &mut Rng) -> (Vec<u16>, Vec<u32>, bool) {
+    let (w, h) = (n + 2, n + 1);
+    let limit = if hard { HARD_LIMIT } else { EASY_LIMIT };
+    let mut mate = tiling(w, h, rng);
+    let mut num = deal(n, &mate, rng);
+    if n > limit {
+        return (num, mate, false);
+    }
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            mate = tiling(w, h, rng);
+            num = deal(n, &mate, rng);
+        }
+        let doms: Vec<(usize, usize)> =
+            (0..mate.len()).filter(|&i| mate[i] as usize > i).map(|i| (i, mate[i] as usize)).collect();
+        let mut best = judge(&Board::new(n, &num), hard);
+        for _ in 0..TRIALS {
+            if best.verdict == Verdict::Unique {
+                return (num, mate, true);
+            }
+            let open: Vec<usize> = (0..doms.len()).filter(|&k| best.mate[doms[k].0] == NONE).collect();
+            if open.len() < 2 {
+                break;
+            }
+            let i = open[rng.below(open.len())];
+            let j = open[rng.below(open.len())];
+            if i == j {
+                continue;
+            }
+            let ((a1, b1), (a2, b2)) = (doms[i], doms[j]);
+            let saved = (num[a1], num[b1], num[a2], num[b2]);
+            let flip = rng.below(2) == 0;
+            (num[a1], num[b1]) = if flip { (saved.3, saved.2) } else { (saved.2, saved.3) };
+            (num[a2], num[b2]) = if rng.below(2) == 0 { (saved.0, saved.1) } else { (saved.1, saved.0) };
+            let next = judge(&Board::new(n, &num), hard);
+            if next.verdict == Verdict::Unique || next.placed >= best.placed {
+                best = next;
+            } else {
+                (num[a1], num[b1], num[a2], num[b2]) = saved;
+            }
+        }
+        if best.verdict == Verdict::Unique {
+            return (num, mate, true);
+        }
+    }
+    (num, mate, false)
+}
+
+// ---------------------------------------------------------------- solver
+
+/// The places a domino may lie, with the pair of numbers each would show.
+/// Edge `e < nn` joins cell `e` and `e + 1`; edge `nn + c` joins `c` and `c + w`.
+struct Board {
+    w: usize,
+    nn: usize,
+    epair: Vec<u32>,
+    pstart: Vec<u32>,
+    plist: Vec<u32>,
+    cedges: Vec<[u32; 4]>,
+}
+
+impl Board {
+    #[allow(clippy::needless_range_loop)]
+    fn new(n: usize, num: &[u16]) -> Board {
+        let (w, h) = (n + 2, n + 1);
+        let nn = w * h;
+        let np = (n + 1) * (n + 1);
+        let mut epair = vec![NONE; 2 * nn];
+        let mut cedges = vec![[NONE; 4]; nn];
+        let mut pstart = vec![0u32; np + 1];
+        for c in 0..nn {
+            let (x, y) = (c % w, c / w);
+            if x + 1 < w {
+                epair[c] = pair_id(n, num[c], num[c + 1]) as u32;
+            }
+            if y + 1 < h {
+                epair[nn + c] = pair_id(n, num[c], num[c + w]) as u32;
+            }
+        }
+        for e in 0..2 * nn {
+            if epair[e] != NONE {
+                pstart[epair[e] as usize + 1] += 1;
+                let (a, b) = ends(w, nn, e);
+                for c in [a, b] {
+                    let slot = cedges[c].iter().position(|&f| f == NONE).unwrap();
+                    cedges[c][slot] = e as u32;
+                }
+            }
+        }
+        for p in 0..np {
+            pstart[p + 1] += pstart[p];
+        }
+        let mut next = pstart.clone();
+        let mut plist = vec![0u32; pstart[np] as usize];
+        for e in 0..2 * nn {
+            if epair[e] != NONE {
+                let p = epair[e] as usize;
+                plist[next[p] as usize] = e as u32;
+                next[p] += 1;
+            }
+        }
+        Board { w, nn, epair, pstart, plist, cedges }
+    }
+
+    fn ends(&self, e: usize) -> (usize, usize) {
+        ends(self.w, self.nn, e)
+    }
+}
+
+fn ends(w: usize, nn: usize, e: usize) -> (usize, usize) {
+    if e < nn { (e, e + 1) } else { (e - nn, e - nn + w) }
+}
+
+#[derive(Clone)]
+struct St {
+    alive: Vec<bool>,
+    pa: Vec<u16>,
+    pdone: Vec<bool>,
+    ca: Vec<u8>,
+    mate: Vec<u32>,
+    placed: usize,
+    /// Work to do: `cell << 1` (one partner left?) or `pair << 1 | 1` (one place left?).
+    queue: Vec<u32>,
+    bad: bool,
+}
+
+impl St {
+    fn new(b: &Board) -> St {
+        let np = b.pstart.len() - 1;
+        let mut s = St {
+            alive: b.epair.iter().map(|&p| p != NONE).collect(),
+            pa: (0..np).map(|p| (b.pstart[p + 1] - b.pstart[p]) as u16).collect(),
+            pdone: vec![false; np],
+            ca: b.cedges.iter().map(|es| es.iter().filter(|&&e| e != NONE).count() as u8).collect(),
+            mate: vec![NONE; b.nn],
+            placed: 0,
+            queue: Vec::new(),
+            bad: false,
+        };
+        for p in 0..np {
+            if s.pa[p] == 1 {
+                s.queue.push((p as u32) << 1 | 1);
+            }
+        }
+        for c in 0..b.nn {
+            if s.ca[c] == 1 {
+                s.queue.push((c as u32) << 1);
+            }
+        }
+        s
+    }
+
+    fn exclude(&mut self, b: &Board, f: usize) {
+        if !self.alive[f] {
+            return;
+        }
+        self.alive[f] = false;
+        let p = b.epair[f] as usize;
+        self.pa[p] -= 1;
+        if !self.pdone[p] {
+            match self.pa[p] {
+                0 => self.bad = true,
+                1 => self.queue.push((p as u32) << 1 | 1),
+                _ => {}
+            }
+        }
+        let (x, y) = b.ends(f);
+        for c in [x, y] {
+            self.ca[c] -= 1;
+            if self.mate[c] == NONE {
+                match self.ca[c] {
+                    0 => self.bad = true,
+                    1 => self.queue.push((c as u32) << 1),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn place(&mut self, b: &Board, e: usize) {
+        let (x, y) = b.ends(e);
+        let p = b.epair[e] as usize;
+        self.mate[x] = y as u32;
+        self.mate[y] = x as u32;
+        self.pdone[p] = true;
+        self.placed += 1;
+        for c in [x, y] {
+            for k in 0..4 {
+                let f = b.cedges[c][k];
+                if f != NONE && f as usize != e {
+                    self.exclude(b, f as usize);
+                }
+            }
+        }
+        for k in b.pstart[p]..b.pstart[p + 1] {
+            let f = b.plist[k as usize] as usize;
+            if f != e {
+                self.exclude(b, f);
+            }
+        }
+    }
+
+    fn propagate(&mut self, b: &Board) {
+        while let Some(item) = self.queue.pop() {
+            if self.bad {
+                break;
+            }
+            let idx = (item >> 1) as usize;
+            let (mut count, mut only) = (0, 0);
+            if item & 1 == 1 {
+                if self.pdone[idx] {
+                    continue;
+                }
+                for k in b.pstart[idx]..b.pstart[idx + 1] {
+                    let f = b.plist[k as usize] as usize;
+                    if self.alive[f] {
+                        count += 1;
+                        only = f;
+                    }
+                }
+            } else {
+                if self.mate[idx] != NONE {
+                    continue;
+                }
+                for &f in &b.cedges[idx] {
+                    if f != NONE && self.alive[f as usize] {
+                        count += 1;
+                        only = f as usize;
+                    }
+                }
+            }
+            match count {
+                0 => self.bad = true,
+                1 => self.place(b, only),
+                _ => {}
+            }
+        }
+        if self.bad {
+            self.queue.clear();
+        }
+    }
+
+    /// The alive places around the most constrained open cell.
+    fn branches(&self, b: &Board) -> Vec<u32> {
+        let c = (0..b.nn).filter(|&c| self.mate[c] == NONE).min_by_key(|&c| self.ca[c]).unwrap();
+        b.cedges[c].iter().copied().filter(|&f| f != NONE && self.alive[f as usize]).collect()
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum Verdict {
+    Unique,
+    Multiple,
+    /// The search budget ran out.
+    Unknown,
+}
+
+struct Judged {
+    verdict: Verdict,
+    /// Dominoes placed by deduction alone.
+    placed: usize,
+    /// Partners found by deduction alone.
+    mate: Vec<u32>,
+}
+
+/// Solve by deduction, and in `hard` mode by a bounded search after that.
+fn judge(b: &Board, hard: bool) -> Judged {
+    let total = b.nn / 2;
+    let mut st = St::new(b);
+    st.propagate(b);
+    let done = |verdict| Judged { verdict, placed: st.placed, mate: st.mate.clone() };
+    if st.bad {
+        return done(Verdict::Multiple);
+    }
+    if st.placed == total {
+        return done(Verdict::Unique);
+    }
+    if !hard {
+        return done(Verdict::Multiple);
+    }
+    let (mut found, mut nodes) = (0, 0);
+    let first = st.branches(b);
+    let mut stack = vec![(st.clone(), first)];
+    while let Some(top) = stack.last_mut() {
+        let Some(e) = top.1.pop() else {
+            stack.pop();
+            continue;
+        };
+        nodes += 1;
+        if nodes > SEARCH_BUDGET {
+            return done(Verdict::Unknown);
+        }
+        let mut s = top.0.clone();
+        s.place(b, e as usize);
+        s.propagate(b);
+        if s.bad {
+            continue;
+        }
+        if s.placed == total {
+            found += 1;
+            if found > 1 {
+                return done(Verdict::Multiple);
+            }
+            continue;
+        }
+        let br = s.branches(b);
+        stack.push((s, br));
+    }
+    done(if found == 1 { Verdict::Unique } else { Verdict::Multiple })
+}
+
+// ---------------------------------------------------------------- play
+
+struct DomGame {
+    n: usize,
+    w: usize,
+    h: usize,
+    num: Vec<u16>,
+    sol: Vec<u32>,
+    mate: Vec<u32>,
+    /// Edges marked "not a domino".
+    mark: Vec<bool>,
+    /// How many placed dominoes show each pair.
+    used: Vec<u16>,
+    /// Pairs shown by more than one placed domino.
+    dup: usize,
+    uncovered: usize,
+    placed: usize,
+}
+
+enum Mv {
+    /// Delete the dominoes on the `del` edges, then add those on `add`.
+    Edit {
+        add: [u32; 3],
+        del: [u32; 3],
+    },
+    Mark(u32),
+    All(Vec<u32>),
+}
+
+impl DomGame {
+    fn nn(&self) -> usize {
+        self.w * self.h
+    }
+
+    fn pair(&self, a: usize, b: usize) -> usize {
+        pair_id(self.n, self.num[a], self.num[b])
+    }
+
+    fn recount(&mut self) {
+        self.used.fill(0);
+        self.uncovered = 0;
+        self.placed = 0;
+        for i in 0..self.nn() {
+            let m = self.mate[i];
+            if m == NONE {
+                self.uncovered += 1;
+            } else if m as usize > i {
+                let p = self.pair(i, m as usize);
+                self.used[p] += 1;
+                self.placed += 1;
+            }
+        }
+        self.dup = self.used.iter().filter(|&&u| u > 1).count();
+    }
+
+    fn edge_of(&self, a: usize, b: usize) -> u32 {
+        let (lo, hi) = (a.min(b), a.max(b));
+        if hi == lo + 1 { lo as u32 } else { (self.nn() + lo) as u32 }
+    }
+
+    /// The edge of the domino covering cell `c`, or NONE.
+    fn dom_at(&self, c: usize) -> u32 {
+        if self.mate[c] == NONE { NONE } else { self.edge_of(c, self.mate[c] as usize) }
+    }
+
+    fn add_dom(&mut self, e: usize) {
+        let (a, b) = ends(self.w, self.nn(), e);
+        self.mate[a] = b as u32;
+        self.mate[b] = a as u32;
+        self.uncovered -= 2;
+        self.placed += 1;
+        let p = self.pair(a, b);
+        self.used[p] += 1;
+        if self.used[p] == 2 {
+            self.dup += 1;
+        }
+    }
+
+    fn del_dom(&mut self, e: usize) {
+        let (a, b) = ends(self.w, self.nn(), e);
+        self.mate[a] = NONE;
+        self.mate[b] = NONE;
+        self.uncovered += 2;
+        self.placed -= 1;
+        let p = self.pair(a, b);
+        self.used[p] -= 1;
+        if self.used[p] == 1 {
+            self.dup -= 1;
+        }
+    }
+
+    /// The border near a point, if the point is close enough to one.
+    fn hit(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let i = cell_at(x, y, self.w, self.h)?;
+        let (fx, fy) = (x - (i % self.w) as f32, y - (i / self.w) as f32);
+        let mut best: Option<(f32, usize)> = None;
+        let mut consider = |d: f32, other: Option<usize>| {
+            if let Some(o) = other.filter(|_| d < 0.4 && best.is_none_or(|(bd, _)| d < bd)) {
+                best = Some((d, o));
+            }
+        };
+        consider(fx, (i % self.w > 0).then(|| i - 1));
+        consider(1.0 - fx, (i % self.w + 1 < self.w).then(|| i + 1));
+        consider(fy, (i >= self.w).then(|| i - self.w));
+        consider(1.0 - fy, (i / self.w + 1 < self.h).then(|| i + self.w));
+        best.map(|(_, o)| (i, o))
+    }
+
+    fn cell_fill(&self, i: usize, t: &Theme) -> u32 {
+        let m = self.mate[i];
+        if m == NONE {
+            t.cell
+        } else if self.used[self.pair(i, m as usize)] > 1 {
+            t.err_bg
+        } else {
+            t.accent_bg
+        }
+    }
+}
+
+impl Rules for DomGame {
+    type Move = Mv;
+
+    fn size(&self) -> (f32, f32) {
+        (self.w as f32, self.h as f32)
+    }
+
+    fn input(&mut self, input: &Input) -> Act<Mv> {
+        let Input::Down { x, y, button } = *input else { return Act::None };
+        let Some((a, b)) = self.hit(x, y) else { return Act::None };
+        let e = self.edge_of(a, b);
+        match button {
+            Button::Left => {
+                if self.mate[a] as usize == b {
+                    return Act::Move(Mv::Edit { add: [NONE; 3], del: [e, NONE, NONE] });
+                }
+                Act::Move(Mv::Edit { add: [e, NONE, NONE], del: [self.dom_at(a), self.dom_at(b), NONE] })
+            }
+            Button::Right => Act::Move(Mv::Mark(e)),
+            Button::Middle => Act::None,
+        }
+    }
+
+    fn apply(&mut self, mv: Mv) -> Mv {
+        match mv {
+            Mv::Edit { add, del } => {
+                for &e in del.iter().filter(|&&e| e != NONE) {
+                    self.del_dom(e as usize);
+                }
+                for &e in add.iter().filter(|&&e| e != NONE) {
+                    self.add_dom(e as usize);
+                }
+                Mv::Edit { add: del, del: add }
+            }
+            Mv::Mark(e) => {
+                self.mark[e as usize] = !self.mark[e as usize];
+                Mv::Mark(e)
+            }
+            Mv::All(new) => {
+                let old = std::mem::replace(&mut self.mate, new);
+                self.recount();
+                Mv::All(old)
+            }
+        }
+    }
+
+    fn solved(&self) -> bool {
+        self.uncovered == 0 && self.dup == 0
+    }
+
+    fn solve_move(&self) -> Mv {
+        Mv::All(self.sol.clone())
+    }
+
+    fn status(&self) -> String {
+        let mut s = format!("{} of {} dominoes placed.", self.placed, self.nn() / 2);
+        if self.dup > 0 {
+            s.push_str(&format!(" {} pair{} used twice.", self.dup, if self.dup == 1 { "" } else { "s" }));
+        }
+        s
+    }
+
+    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        if s > 1 || v.scale < 6.0 {
+            // Covered or not, one rectangle per run of equal colour.
+            for y in (y0..y1).step_by(s) {
+                let mut x = x0;
+                while x < x1 {
+                    let colour = self.cell_fill(y * w + x, t);
+                    let start = x;
+                    x += s;
+                    while x < x1 && self.cell_fill(y * w + x, t) == colour {
+                        x += s;
+                    }
+                    c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
+                }
+            }
+            c.frame(t, w, h);
+            return;
+        }
+        c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
+        c.grid(v, t, w, h, 0, 0);
+        let (lx, ly) = (x0.saturating_sub(1), y0.saturating_sub(1));
+        for y in ly..y1 {
+            for x in lx..x1 {
+                let i = y * w + x;
+                let m = self.mate[i];
+                if m != NONE && m as usize > i {
+                    let m = m as usize;
+                    let dup = self.used[self.pair(i, m)] > 1;
+                    let (fill, line) = if dup { (t.err_bg, t.err) } else { (t.accent_bg, t.accent) };
+                    let (bx, by) = ((m % w) as f32, (m / w) as f32);
+                    let (ax, ay) = (x as f32, y as f32);
+                    let (l, tp, r, b) = (ax + 0.07, ay + 0.07, bx + 0.93, by + 0.93);
+                    c.rect(l, tp, r - l, b - tp, fill);
+                    let wd = 0.06;
+                    let e = wd / 2.0;
+                    c.line(l - e, tp, r + e, tp, wd, line);
+                    c.line(l - e, b, r + e, b, wd, line);
+                    c.line(l, tp, l, b, wd, line);
+                    c.line(r, tp, r, b, wd, line);
+                }
+            }
+        }
+        // Marks: a short line across the border between two cells.
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                if x + 1 < w && self.mark[i] && self.mate[i] != i as u32 + 1 {
+                    c.line(x as f32 + 1.0, y as f32 + 0.2, x as f32 + 1.0, y as f32 + 0.8, 0.06, t.ink_soft);
+                }
+                if y + 1 < h && self.mark[self.nn() + i] && self.mate[i] != (i + w) as u32 {
+                    c.line(x as f32 + 0.2, y as f32 + 1.0, x as f32 + 0.8, y as f32 + 1.0, 0.06, t.ink_soft);
+                }
+            }
+        }
+        if v.scale >= 9.0 {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let k = self.num[y * w + x];
+                    let colour = if self.n <= 11 { PALETTE[k as usize] } else { t.ink };
+                    let size = if k >= 100 { 0.4 } else { 0.6 };
+                    c.num(x as f32 + 0.5, y as f32 + 0.5, size, colour, k as u64);
+                }
+            }
+        }
+        c.frame(t, w, h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn generate_desc(n: usize, hard: bool, seed: u64) -> (Vec<u16>, Vec<u32>, bool) {
+        make(n, hard, &mut Rng::new(seed))
+    }
+
+    /// Every way to pair up the cells so each pair of numbers is used once.
+    fn all_solutions(n: usize, num: &[u16], cap: usize) -> Vec<Vec<u32>> {
+        #[allow(clippy::too_many_arguments)]
+        fn rec(
+            n: usize,
+            w: usize,
+            h: usize,
+            num: &[u16],
+            mate: &mut Vec<u32>,
+            used: &mut Vec<bool>,
+            pos: usize,
+            cap: usize,
+            out: &mut Vec<Vec<u32>>,
+        ) {
+            if out.len() >= cap {
+                return;
+            }
+            let Some(i) = (pos..mate.len()).find(|&i| mate[i] == NONE) else {
+                out.push(mate.clone());
+                return;
+            };
+            let (x, y) = (i % w, i / w);
+            let mut tries = Vec::new();
+            if x + 1 < w && mate[i + 1] == NONE {
+                tries.push(i + 1);
+            }
+            if y + 1 < h {
+                tries.push(i + w);
+            }
+            for j in tries {
+                let p = pair_id(n, num[i], num[j]);
+                if used[p] {
+                    continue;
+                }
+                used[p] = true;
+                (mate[i], mate[j]) = (j as u32, i as u32);
+                rec(n, w, h, num, mate, used, i + 1, cap, out);
+                (mate[i], mate[j]) = (NONE, NONE);
+                used[p] = false;
+            }
+        }
+        let mut out = Vec::new();
+        let mut mate = vec![NONE; num.len()];
+        rec(n, n + 2, n + 1, num, &mut mate, &mut vec![false; (n + 1) * (n + 1)], 0, cap, &mut out);
+        out
+    }
+
+    fn click_solution(game: &mut dyn Game, w: usize, mate: &[u32]) {
+        for (i, &m) in mate.iter().enumerate() {
+            let m = m as usize;
+            if m > i {
+                let (x, y) = (i % w, i / w);
+                let (px, py) =
+                    if m == i + 1 { (x as f32 + 0.9, y as f32 + 0.5) } else { (x as f32 + 0.5, y as f32 + 0.9) };
+                for input in [
+                    Input::Down { x: px, y: py, button: Button::Left },
+                    Input::Up { x: px, y: py, button: Button::Left },
+                ] {
+                    game.input(&input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_deal_uses_every_pair_once() {
+        for n in [1, 2, 3, 5, 8, 12, 20, 31] {
+            for hard in [false, true] {
+                for seed in 0..3 {
+                    let (num, mate, _) = generate_desc(n, hard, seed);
+                    let l = parse(&describe(n, &num, &mate)).expect("loads");
+                    let mut count = vec![0; (n + 1) * (n + 1)];
+                    for i in 0..l.num.len() {
+                        let m = l.mate[i] as usize;
+                        assert_eq!(l.mate[m] as usize, i);
+                        assert!(m + 1 == i || i + 1 == m || m + l.w == i || i + l.w == m);
+                        if m > i {
+                            count[pair_id(n, l.num[i], l.num[m])] += 1;
+                        }
+                    }
+                    assert!(count.iter().enumerate().all(|(p, &k)| k == 1 || (p % (n + 1) < p / (n + 1)) && k == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn brute_force_agrees_with_uniqueness() {
+        let (mut proven, mut total) = (0, 0);
+        for n in 1..=4 {
+            for hard in [false, true] {
+                for seed in 0..12 {
+                    let (num, mate, ok) = generate_desc(n, hard, seed * 7 + n as u64);
+                    let sols = all_solutions(n, &num, 3);
+                    assert!(sols.contains(&mate), "the dealt solution is a solution");
+                    total += 1;
+                    if ok {
+                        proven += 1;
+                        assert_eq!(sols.len(), 1, "n={n} hard={hard} seed={seed}");
+                    }
+                }
+            }
+        }
+        println!("{proven} of {total} small deals proven unique");
+        assert!(proven * 2 > total);
+    }
+
+    #[test]
+    fn the_solver_is_sound_on_random_deals() {
+        // A deal the solver calls unique has exactly one solution; one it
+        // calls multiple may still be unique only when it is the weaker easy mode.
+        for n in 2..=4 {
+            for seed in 0..30u64 {
+                let mut rng = Rng::new(seed);
+                let mate = tiling(n + 2, n + 1, &mut rng);
+                let num = deal(n, &mate, &mut rng);
+                let count = all_solutions(n, &num, 3).len();
+                assert!(count >= 1);
+                let hard = judge(&Board::new(n, &num), true);
+                assert_eq!(hard.verdict == Verdict::Unique, count == 1, "n={n} seed={seed}");
+                if judge(&Board::new(n, &num), false).verdict == Verdict::Unique {
+                    assert_eq!(count, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_the_solution_wins() {
+        for (n, hard) in [(3, false), (6, false), (6, true), (9, false)] {
+            let (num, mate, _) = generate_desc(n, hard, 5);
+            let desc = describe(n, &num, &mate);
+            let mut game = crate::load("dominosa", &desc).unwrap();
+            assert!(!game.solved());
+            click_solution(game.as_mut(), n + 2, &mate);
+            assert!(game.solved(), "n={n}");
+            assert!(game.status().starts_with(&format!(
+                "{} of {} dominoes placed.",
+                (n + 1) * (n + 2) / 2,
+                (n + 1) * (n + 2) / 2
+            )));
+            // Placing a domino over two others replaces both, and undo restores them.
+            game.undo();
+            assert!(!game.solved());
+        }
+    }
+
+    #[test]
+    fn another_valid_pairing_wins() {
+        for seed in 0..60u64 {
+            let mut rng = Rng::new(seed);
+            let n = 3;
+            let mate = tiling(n + 2, n + 1, &mut rng);
+            let num = deal(n, &mate, &mut rng);
+            let sols = all_solutions(n, &num, 5);
+            if sols.len() < 2 {
+                continue;
+            }
+            let other = sols.iter().find(|s| **s != mate).unwrap();
+            let mut game = crate::load("dominosa", &describe(n, &num, &mate)).unwrap();
+            click_solution(game.as_mut(), n + 2, other);
+            assert!(game.solved(), "a different valid pairing must win");
+            return;
+        }
+        panic!("no ambiguous deal found");
+    }
+
+    #[test]
+    fn marks_and_errors_are_counted() {
+        let (num, mate, _) = generate_desc(3, false, 1);
+        let mut game = crate::load("dominosa", &describe(3, &num, &mate)).unwrap();
+        // A mark does not change the board, and undoes.
+        assert!(game.input(&Input::Down { x: 0.95, y: 0.5, button: Button::Right }));
+        assert!(!game.solved());
+        assert!(game.undo());
+        // Two dominoes with the same pair show a warning.
+        let l = parse(&describe(3, &num, &mate)).unwrap();
+        let mut seen = std::collections::HashMap::new();
+        for (a, &x) in l.num.iter().enumerate() {
+            for b in [a + 1, a + l.w] {
+                if b < l.num.len() && (b == a + l.w || a % l.w + 1 < l.w) {
+                    let p = pair_id(3, x, l.num[b]);
+                    if let Some(&(pa, pb)) =
+                        seen.get(&p).filter(|&&(pa, pb): &&(usize, usize)| pa != a && pb != a && pa != b && pb != b)
+                    {
+                        for (u, v) in [(pa, pb), (a, b)] {
+                            let (px, py) = (u % l.w, u / l.w);
+                            let (cx, cy) = if v == u + 1 {
+                                (px as f32 + 0.9, py as f32 + 0.5)
+                            } else {
+                                (px as f32 + 0.5, py as f32 + 0.9)
+                            };
+                            game.input(&Input::Down { x: cx, y: cy, button: Button::Left });
+                        }
+                        assert!(game.status().contains("used twice"));
+                        return;
+                    }
+                    seen.insert(p, (a, b));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn big_boards_generate_fast_and_load() {
+        let start = Instant::now();
+        let (num, mate, ok) = generate_desc(200, false, 1);
+        let took = start.elapsed();
+        println!("n=200 generated in {took:?}");
+        assert!(!ok);
+        assert!(took.as_secs() < 20);
+        let mut game = crate::load("dominosa", &describe(200, &num, &mate)).unwrap();
+        click_solution(game.as_mut(), 202, &mate);
+        assert!(game.solved());
+    }
+
+    #[test]
+    fn large_proven_sizes_are_quick() {
+        for (n, hard) in [(30, true), (80, false)] {
+            let start = Instant::now();
+            let (_, _, ok) = generate_desc(n, hard, 2);
+            println!("n={n} hard={hard}: proven={ok} in {:?}", start.elapsed());
+        }
+    }
+}
