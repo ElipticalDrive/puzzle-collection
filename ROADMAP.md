@@ -12,19 +12,48 @@ had. Puzzles are listed under the common name of their genre.
 - Pipes
 - Sliding Tiles
 - Sudoku (any box shape up to 8×8 boxes, two difficulties)
+- Akari
+- Arrow Path
+- Binairo
+- Calcudoku
+- Code Breaker
+- Dominosa
+- Fillomino
+- Futoshiki
+- Gem Collector
+- Hashiwokakero
+- Haunted Mirrors
+- Hitori
+- Kakuro
+- Kurodoko
+- Magnets
+- Minesweeper
+- Mosaic
+- Nonogram
+- Peg Solitaire
+- Planar Untangle
+- Ray Deduction
+- Rolling Cube
+- Rotating Blocks
+- Row Shift
+- Same Game
+- Shikaku
+- Skyscrapers
+- Slants
+- Sliding Pipes
+- Slitherlink
+- Spiral Galaxies
+- Tents
+- Train Tracks
 
 ## Next
 
-Grid deduction: Minesweeper (never needing a guess), Nonogram, Slitherlink,
-Akari, Hitori, Kurodoko, Masyu, Shikaku, Fillomino, Futoshiki, Calcudoku,
-Skyscrapers, Binairo, Tents, Train Tracks, Magnets, Dominosa, Slants,
-Mosaic, Spiral Galaxies, Five Cells, Hashiwokakero, Arrow Path,
-Haunted Mirrors.
+From Simon Tatham's genres, the last two: Masyu and Five Cells.
 
-Movement and arrangement: Row Shift, Rotating Blocks, Sliding Pipes,
-Peg Solitaire, Same Game, Rolling Cube, Gem Collector, Planar Untangle.
-
-Deduction games: Code Breaker, Ray Deduction.
+Beyond his collection: Nurikabe, Heyawake, Number Path, Star Battle, Yajilin,
+LITS, Norinori, Battleships, Thermometers, Kakurasu, Suguru, Numberlink,
+Killer Sudoku, Aquarium, Ripple Effect, Box Pusher, Sliding Blocks,
+Tower of Hanoi, Knight's Tour, Tube Sort, Group Table.
 
 ## Engine and client
 
@@ -34,3 +63,4 @@ Deduction games: Code Breaker, Ray Deduction.
   cross-origin isolation headers this needs).
 - Per-puzzle difficulty grading shared between generators.
 - Keyboard cursor for every grid puzzle.
+- A menu grouped by kind, with search, now that the list is long.
