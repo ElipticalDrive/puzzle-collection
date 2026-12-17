@@ -3,6 +3,7 @@
 
 use crate::Puzzle;
 
+pub mod akari;
 pub mod flood;
 pub mod lights;
 pub mod map;
@@ -19,6 +20,7 @@ pub mod sudoku;
 #[rustfmt::skip]
 pub fn all() -> &'static [&'static dyn Puzzle] {
     &[
+        &akari::Akari,
         &flood::Flood,
         &lights::Lights,
         &map::Map,
