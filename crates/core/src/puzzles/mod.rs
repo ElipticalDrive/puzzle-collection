@@ -20,6 +20,7 @@ pub mod flood;
 pub mod futoshiki;
 pub mod galaxies;
 pub mod gems;
+pub mod hanoi;
 pub mod haunted;
 pub mod heyawake;
 pub mod hitori;
@@ -84,6 +85,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &futoshiki::Futoshiki,
         &galaxies::Galaxies,
         &gems::Gems,
+        &hanoi::Hanoi,
         &haunted::Haunted,
         &heyawake::Heyawake,
         &hitori::Hitori,
