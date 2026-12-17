@@ -27,6 +27,7 @@ pub mod rowshift;
 pub mod shikaku;
 pub mod skyscrapers;
 pub mod slants;
+pub mod slidepipes;
 pub mod sliding;
 pub mod slither;
 pub mod sudoku;
@@ -64,6 +65,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &shikaku::Shikaku,
         &skyscrapers::Skyscrapers,
         &slants::Slants,
+        &slidepipes::SlidePipes,
         &sliding::Sliding,
         &slither::Slither,
         &sudoku::Sudoku,
