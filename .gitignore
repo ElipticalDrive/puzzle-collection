@@ -1,0 +1,9 @@
+/target
+/dist
+/web/pkg/
+.idea/
+__pycache__/
+/.agent
+/notes
+/CLAUDE.local.md
+/.claude/

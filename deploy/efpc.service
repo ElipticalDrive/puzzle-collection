@@ -1,0 +1,20 @@
+# systemd unit for Elijah Furrer's Puzzle Collection.
+# Copy dist/ to /opt/efpc, then:
+#   sudo cp efpc.service /etc/systemd/system/ && sudo systemctl enable --now efpc
+[Unit]
+Description=Elijah Furrer's Puzzle Collection
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/efpc
+ExecStart=/opt/efpc/efpc-server --listen 0.0.0.0:8080 --web /opt/efpc/web
+Restart=on-failure
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

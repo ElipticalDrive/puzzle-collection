@@ -1,0 +1,9 @@
+[package]
+name = "efpc-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Puzzle engine for Elijah Furrer's Puzzle Collection: generators, rules and drawing"
+
+[dependencies]

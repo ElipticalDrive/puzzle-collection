@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""shot: screenshots of the real client in headless Chromium, to look at what a puzzle draws.
+
+  shot.py NAME HASH [--light|--dark] [--size WxH] [--wait MS]
+
+Builds the engine (cargo xtask web), serves the site on a free local port, opens
+`/#HASH` (e.g. `map/w=30,h=20,n=40,c=4/demo`) and writes target/shots/NAME.png; prints the
+path and anything the page logged to the console as an error. The page generates on its own
+thread here (`?noworker`), because headless Chromium does not wait for a worker. The picture is the puzzle as
+generated; there is no way to click from here (drive moves through the tests instead).
+Needs Chromium: the flatpak org.chromium.Chromium, or `chromium` / `google-chrome` on PATH."""
+import argparse
+import pathlib
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+SHOTS = REPO / "target/shots"
+
+
+def browser():
+    for exe in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        if shutil.which(exe):
+            return [exe]
+    if shutil.which("flatpak") and subprocess.run(["flatpak", "info", "org.chromium.Chromium"],
+                                                  capture_output=True).returncode == 0:
+        return ["flatpak", "run", f"--filesystem={SHOTS}", "org.chromium.Chromium"]
+    sys.exit("shot.py: no Chromium found")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("name")
+    ap.add_argument("hash")
+    ap.add_argument("--light", action="store_true")
+    ap.add_argument("--dark", action="store_true")
+    ap.add_argument("--size", default="1280x800")
+    ap.add_argument("--wait", type=int, default=4000, help="milliseconds to let the page run before the picture")
+    a = ap.parse_args()
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["cargo", "xtask", "web"], cwd=REPO, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("shot.py: cargo xtask web failed:\n" + (r.stdout + r.stderr)[-2000:])
+    r = subprocess.run(["cargo", "build", "-q", "-p", "efpc-server"], cwd=REPO, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("shot.py: server build failed:\n" + r.stderr[-2000:])
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = subprocess.Popen([REPO / "target/debug/efpc-server", "--listen", f"127.0.0.1:{port}", "--web",
+                               REPO / "web"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.4)
+        theme = "?noworker" + ("&theme=light" if a.light else "&theme=dark" if a.dark else "")
+        out = SHOTS / f"{a.name}.png"
+        out.unlink(missing_ok=True)
+        r = subprocess.run([*browser(), "--headless", "--disable-gpu", "--no-first-run",
+                            f"--user-data-dir={SHOTS / '.profile'}", f"--window-size={a.size.replace('x', ',')}",
+                            f"--virtual-time-budget={a.wait}", "--enable-logging=stderr", "--v=0",
+                            f"--screenshot={out}", f"http://127.0.0.1:{port}/{theme}#{a.hash}"],
+                           capture_output=True, text=True, timeout=120)
+        for line in r.stderr.splitlines():
+            if "CONSOLE" in line and ("rror" in line or "Uncaught" in line):
+                print("console: " + line.split("CONSOLE", 1)[1][:300])
+        print(out if out.exists() else "shot.py: no screenshot was written")
+        return 0 if out.exists() else 1
+    finally:
+        server.terminate()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

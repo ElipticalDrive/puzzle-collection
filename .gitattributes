@@ -1,0 +1,2 @@
+# The puzzle registry is a list every new puzzle adds a line to: keep both sides.
+crates/core/src/puzzles/mod.rs merge=union

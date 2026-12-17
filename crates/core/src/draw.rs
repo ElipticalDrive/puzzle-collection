@@ -1,0 +1,197 @@
+//! Drawing: puzzles emit a flat command buffer for the part of the board
+//! that is on screen, and the client replays it onto a canvas.
+//!
+//! Coordinates are in world units (one grid cell is 1×1). The buffer is a
+//! `Vec<f32>` so the browser can read it straight out of WebAssembly memory
+//! with no copying or parsing. Colours are `0xRRGGBB`, exact in an `f32`.
+//!
+//! Wire format, one command after another:
+//!
+//! | op | fields                              |
+//! |----|-------------------------------------|
+//! | 1  | rect: x y w h colour                |
+//! | 2  | line: x1 y1 x2 y2 width colour      |
+//! | 3  | disc: cx cy r colour                |
+//! | 4  | text: x y size colour offset length |
+//! | 5  | ring: cx cy r width colour          |
+//!
+//! Text is centred on (x, y); offset/length index the separate text buffer.
+
+/// Shared colours for puzzles that need "colour 1, colour 2, ...".
+pub const PALETTE: [u32; 12] = [
+    0xE5564B, 0x4A8FE0, 0x5DB761, 0xF0C53E, 0x9D62C4, 0xF08B3A, 0x3EC1C1, 0xE884B8, 0x8E6F52, 0xA9D650, 0x5C6FDD,
+    0x9AA3AD,
+];
+
+pub struct Theme {
+    /// Page background, outside the board.
+    pub bg: u32,
+    /// An empty cell.
+    pub cell: u32,
+    /// A cell that is part of the puzzle as given.
+    pub given: u32,
+    pub grid: u32,
+    pub grid_bold: u32,
+    pub ink: u32,
+    pub ink_soft: u32,
+    pub accent: u32,
+    pub accent_bg: u32,
+    pub good: u32,
+    pub good_bg: u32,
+    pub err: u32,
+    pub err_bg: u32,
+}
+
+impl Theme {
+    pub const LIGHT: Theme = Theme {
+        bg: 0xF3F1EC,
+        cell: 0xFFFFFF,
+        given: 0xE9E6DF,
+        grid: 0xC9C5BB,
+        grid_bold: 0x3A3833,
+        ink: 0x23221F,
+        ink_soft: 0x8B877D,
+        accent: 0x2F6FDB,
+        accent_bg: 0xD6E4FB,
+        good: 0x2E9E5B,
+        good_bg: 0xD5F0DF,
+        err: 0xD23C3C,
+        err_bg: 0xF9D6D3,
+    };
+    pub const DARK: Theme = Theme {
+        bg: 0x17181B,
+        cell: 0x24262B,
+        given: 0x33363D,
+        grid: 0x44474F,
+        grid_bold: 0xC9CBD1,
+        ink: 0xECEDEF,
+        ink_soft: 0x8A8E98,
+        accent: 0x6FA4F5,
+        accent_bg: 0x263A5C,
+        good: 0x56C482,
+        good_bg: 0x1F4532,
+        err: 0xF06A64,
+        err_bg: 0x5A2826,
+    };
+}
+
+/// The visible part of the board.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    /// Screen pixels per world unit.
+    pub scale: f32,
+}
+
+impl View {
+    /// Level of detail: 1 when cells are big enough to draw individually,
+    /// otherwise how many cells to step over per sample. This bounds the work
+    /// per frame by the size of the screen, never by the size of the puzzle.
+    pub fn stride(&self) -> usize {
+        if self.scale >= 2.0 { 1 } else { (2.0 / self.scale.max(1e-6)).ceil() as usize }
+    }
+
+    /// Visible cell range of a `w`×`h` grid as `(x0, y0, x1, y1, stride)`,
+    /// with the start aligned to the stride so sampling is stable under
+    /// panning.
+    pub fn cells(&self, w: usize, h: usize) -> (usize, usize, usize, usize, usize) {
+        let s = self.stride();
+        let lo = |v: f32, max: usize| (v.floor().max(0.0) as usize).min(max) / s * s;
+        let hi = |v: f32, max: usize| (v.ceil().max(0.0) as usize).min(max);
+        (lo(self.x0, w), lo(self.y0, h), hi(self.x1, w), hi(self.y1, h), s)
+    }
+}
+
+#[derive(Default)]
+pub struct Canvas {
+    pub cmds: Vec<f32>,
+    pub text: Vec<u8>,
+}
+
+impl Canvas {
+    pub fn clear(&mut self) {
+        self.cmds.clear();
+        self.text.clear();
+    }
+
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
+        self.cmds.extend_from_slice(&[1.0, x, y, w, h, color as f32]);
+    }
+
+    /// A line `width` world units wide (never thinner than one pixel).
+    pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: u32) {
+        self.cmds.extend_from_slice(&[2.0, x1, y1, x2, y2, width, color as f32]);
+    }
+
+    pub fn disc(&mut self, cx: f32, cy: f32, r: f32, color: u32) {
+        self.cmds.extend_from_slice(&[3.0, cx, cy, r, color as f32]);
+    }
+
+    pub fn ring(&mut self, cx: f32, cy: f32, r: f32, width: f32, color: u32) {
+        self.cmds.extend_from_slice(&[5.0, cx, cy, r, width, color as f32]);
+    }
+
+    pub fn text(&mut self, x: f32, y: f32, size: f32, color: u32, s: &str) {
+        let off = self.text.len();
+        self.text.extend_from_slice(s.as_bytes());
+        self.cmds.extend_from_slice(&[4.0, x, y, size, color as f32, off as f32, s.len() as f32]);
+    }
+
+    /// A number, without allocating.
+    pub fn num(&mut self, x: f32, y: f32, size: f32, color: u32, mut n: u64) {
+        let mut buf = [0u8; 20];
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let off = self.text.len();
+        self.text.extend_from_slice(&buf[i..]);
+        self.cmds.extend_from_slice(&[4.0, x, y, size, color as f32, off as f32, (buf.len() - i) as f32]);
+    }
+
+    /// The heavy outer frame of a `w`×`h` board.
+    pub fn frame(&mut self, t: &Theme, w: usize, h: usize) {
+        let (w, h, width) = (w as f32, h as f32, 0.07);
+        let e = width / 2.0;
+        self.line(-e, 0.0, w + e, 0.0, width, t.grid_bold);
+        self.line(-e, h, w + e, h, width, t.grid_bold);
+        self.line(0.0, -e, 0.0, h + e, width, t.grid_bold);
+        self.line(w, -e, w, h + e, width, t.grid_bold);
+    }
+
+    /// Thin grid lines for the visible part of a `w`×`h` grid, with every
+    /// `bold_x`-th vertical and `bold_y`-th horizontal line drawn heavy
+    /// (0 for none). The outer frame is always heavy.
+    pub fn grid(&mut self, v: &View, t: &Theme, w: usize, h: usize, bold_x: usize, bold_y: usize) {
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        let (fx0, fy0, fx1, fy1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+        let is_bold = |i: usize, n: usize, every: usize| i == 0 || i == n || (every > 0 && i.is_multiple_of(every));
+        for pass in 0..2 {
+            let bold = pass == 1;
+            if !bold && (s > 1 || v.scale < 5.0) {
+                continue;
+            }
+            let (width, color) = if bold { (0.07, t.grid_bold) } else { (0.0, t.grid) };
+            // Heavy lines overshoot by half their width so corners are square.
+            let e = width / 2.0;
+            for x in x0..=x1 {
+                if is_bold(x, w, bold_x) == bold {
+                    self.line(x as f32, fy0 - e, x as f32, fy1 + e, width, color);
+                }
+            }
+            for y in y0..=y1 {
+                if is_bold(y, h, bold_y) == bold {
+                    self.line(fx0 - e, y as f32, fx1 + e, y as f32, width, color);
+                }
+            }
+        }
+    }
+}

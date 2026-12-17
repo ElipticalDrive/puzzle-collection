@@ -1,0 +1,130 @@
+// The puzzle engine: a thin wrapper over the WebAssembly module's C ABI
+// (crates/wasm). Used by the page to play and by the worker to generate.
+
+const WASM_URL = new URL('./pkg/efpc.wasm', import.meta.url);
+
+export async function loadEngine() {
+  let instance;
+  try {
+    ({ instance } = await WebAssembly.instantiateStreaming(fetch(WASM_URL), {}));
+  } catch (err) {
+    // Hosts that serve .wasm with the wrong content type refuse to stream.
+    const response = await fetch(WASM_URL);
+    if (!response.ok) throw new Error(`could not load the puzzle engine (HTTP ${response.status})`);
+    ({ instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {}));
+  }
+  return new Engine(instance.exports);
+}
+
+export class Engine {
+  #x;
+  #encoder = new TextEncoder();
+  #decoder = new TextDecoder();
+
+  constructor(exports) {
+    this.#x = exports;
+  }
+
+  // Memory can grow (and its buffer be replaced) on any call: never keep a view.
+  #view(ptr, len) {
+    return new Uint8Array(this.#x.memory.buffer, ptr, len);
+  }
+
+  #out() {
+    return this.#view(this.#x.efpc_out_ptr(), this.#x.efpc_out_len());
+  }
+
+  #outText() {
+    return this.#decoder.decode(this.#out());
+  }
+
+  /** Call a fallible export, passing each part (string or bytes) as pointer + length. */
+  #call(fn, ...parts) {
+    const given = parts.map((part) => {
+      const data = typeof part === 'string' ? this.#encoder.encode(part) : part;
+      const ptr = this.#x.efpc_alloc(data.length);
+      this.#view(ptr, data.length).set(data);
+      return [ptr, data.length];
+    });
+    try {
+      if (fn(...given.flat()) !== 0) throw new Error(this.#outText());
+    } finally {
+      for (const [ptr, len] of given) this.#x.efpc_free(ptr, len);
+    }
+  }
+
+  catalog() {
+    this.#x.efpc_catalog();
+    return JSON.parse(this.#outText());
+  }
+
+  /** Canonical parameter string: defaults filled in, numbers clamped. */
+  normalize(id, params) {
+    this.#call(this.#x.efpc_normalize, id, params);
+    return this.#outText();
+  }
+
+  /** A new puzzle description (a copy, safe to transfer). */
+  generate(id, params, seed) {
+    this.#call(this.#x.efpc_generate, id, params, seed);
+    return this.#out().slice();
+  }
+
+  load(id, desc) {
+    this.#call(this.#x.efpc_load, id, desc);
+  }
+
+  size() {
+    return [this.#x.efpc_width(), this.#x.efpc_height()];
+  }
+
+  /** kind: 0 down, 1 drag, 2 up. button: 0 left, 1 right, 2 middle. True if the display changed. */
+  pointer(kind, button, x, y) {
+    return this.#x.efpc_input(kind, button, x, y) !== 0;
+  }
+
+  key(code) {
+    return this.#x.efpc_input(3, code, 0, 0) !== 0;
+  }
+
+  undo() { return this.#x.efpc_command(0) !== 0; }
+  redo() { return this.#x.efpc_command(1) !== 0; }
+  restart() { return this.#x.efpc_command(2) !== 0; }
+  solve() { return this.#x.efpc_command(3) !== 0; }
+
+  flags() {
+    const f = this.#x.efpc_flags();
+    return { solved: (f & 1) !== 0, canUndo: (f & 2) !== 0, canRedo: (f & 4) !== 0 };
+  }
+
+  status() {
+    this.#x.efpc_status();
+    return this.#outText();
+  }
+
+  tools() {
+    this.#x.efpc_tools();
+    return this.#outText().split('\n').filter(Boolean).map((line) => {
+      const tab = line.indexOf('\t');
+      const color = Number(line.slice(0, tab));
+      return { color: color < 0 ? null : color, label: line.slice(tab + 1) };
+    });
+  }
+
+  tool() { return this.#x.efpc_tool(); }
+  setTool(index) { this.#x.efpc_set_tool(index); }
+
+  background(dark) { return this.#x.efpc_background(dark ? 1 : 0); }
+
+  /**
+   * Draw the world rectangle at `scale` device pixels per unit. The returned
+   * views alias engine memory and are valid only until the next engine call.
+   */
+  draw(x0, y0, x1, y1, scale, dark) {
+    const count = this.#x.efpc_draw(x0, y0, x1, y1, scale, dark ? 1 : 0);
+    return {
+      cmds: new Float32Array(this.#x.memory.buffer, this.#x.efpc_draw_ptr(), count),
+      text: this.#view(this.#x.efpc_text_ptr(), this.#x.efpc_text_len()),
+    };
+  }
+}

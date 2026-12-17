@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""check: the gate. Prints only problems and totals; full output in target/logs/.
+
+  check.py [fmt] [clippy] [test [FILTER...]] [wasm]     the named checks, in that order
+  check.py all                                          every check
+
+  fmt      cargo fmt --all --check
+  clippy   cargo clippy on the whole workspace, warnings are errors
+  test     cargo test on the whole workspace; with FILTERs (words after `test` that are not
+           check names), only efpc-core tests whose name contains one of them
+  wasm     the engine builds for wasm32-unknown-unknown (release)
+
+Exit 0 when everything named passed. Run it alone, never through a pipe: a pipe's exit code
+is the last command's, so `check.py ... | tail && git commit` commits on a failure."""
+import pathlib
+import subprocess
+import sys
+import time
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+LOGS = REPO / "target/logs"
+CHECKS = ("fmt", "clippy", "test", "wasm")
+
+
+def run(name, *cmd):
+    LOGS.mkdir(parents=True, exist_ok=True)
+    start = time.time()
+    r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
+    out = r.stdout + r.stderr
+    (LOGS / f"{name}.log").write_text(out)
+    secs = time.time() - start
+    if r.returncode:
+        lines = [l for l in out.splitlines() if l.strip()]
+        print(f"{name}: FAILED ({secs:.0f} s), log target/logs/{name}.log")
+        print("    " + "\n    ".join(lines[-40:]))
+        return False
+    total = ""
+    if name.startswith("test"):
+        passed = sum(int(l.split("ok. ")[1].split(" passed")[0]) for l in out.splitlines() if "test result: ok." in l)
+        total = f", {passed} tests"
+    print(f"{name}: ok ({secs:.0f} s{total})")
+    return True
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if args else 2
+    if args == ["all"]:
+        args = list(CHECKS)
+    wanted, filters = [], []
+    for a in args:
+        if a in CHECKS:
+            wanted.append(a)
+        elif "test" in wanted:
+            filters.append(a)
+        else:
+            print(f"check.py: unknown check '{a}' (checks: {' '.join(CHECKS)}, all)")
+            return 2
+    ok = True
+    for name in CHECKS:
+        if name not in wanted:
+            continue
+        if name == "fmt":
+            ok &= run("fmt", "cargo", "fmt", "--all", "--check")
+        elif name == "clippy":
+            ok &= run("clippy", "cargo", "clippy", "-q", "--workspace", "--all-targets", "--", "-D", "warnings")
+        elif name == "test" and filters:
+            for f in filters:
+                ok &= run(f"test-{f}", "cargo", "test", "-q", "-p", "efpc-core", f)
+        elif name == "test":
+            ok &= run("test", "cargo", "test", "-q", "--workspace")
+        elif name == "wasm":
+            ok &= run("wasm", "cargo", "build", "-q", "-p", "efpc-wasm", "--lib", "--target",
+                      "wasm32-unknown-unknown", "--release")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

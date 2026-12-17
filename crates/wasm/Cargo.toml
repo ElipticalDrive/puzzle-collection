@@ -1,0 +1,13 @@
+[package]
+name = "efpc-wasm"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "WebAssembly bridge for Elijah Furrer's Puzzle Collection"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+efpc-core.workspace = true

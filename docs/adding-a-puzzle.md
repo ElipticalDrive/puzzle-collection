@@ -1,0 +1,97 @@
+# Adding a puzzle
+
+A puzzle is one file, `crates/core/src/puzzles/<id>.rs`, plus two lines in
+`crates/core/src/puzzles/mod.rs` (a `pub mod` and an entry in `all`, both in
+alphabetical order of the puzzle's name). No JavaScript changes: the page
+builds its menu, parameter form and toolbar from what the puzzle reports.
+
+`crates/core/src/puzzles/map.rs` is the reference. Read it first; it shows
+every part below in about 600 lines.
+
+## What to implement
+
+`Puzzle` (the kind) on a unit struct:
+
+| Method | Notes |
+|---|---|
+| `id` | Lowercase letters and digits. Appears in URLs; never change it later. |
+| `name`, `blurb`, `help` | The genre's common name; one sentence on the goal; one short paragraph on the controls. |
+| `params` | A `static [ParamSpec; N]`. Use `w` and `h` for grid size. |
+| `presets` | Named parameter strings in **canonical form**: every key, in spec order. Small to huge. |
+| `generate` | Parameters and an `Rng` to a description (`Vec<u8>`). |
+| `load` | A description to `Session::boxed(your_rules)`. |
+
+`Rules` (one game) on your state struct: `size`, `input`, `apply`, `solved`,
+`solve_move`, `draw`, `status`, and optionally `tools` / `tool` / `set_tool`.
+
+## The rules every puzzle keeps
+
+1. **Deterministic generation.** Use only the `Rng` you are given. No
+   `HashMap` iteration order, no time, no threads.
+2. **The description is self-contained** and carries the solution, so
+   "Solve" needs no search at play time. Write it with `Writer`, read it
+   with `Reader`. `load` must return `Err` for anything malformed and never
+   panic or allocate without bound: check every count against the board
+   size (`Reader::range`) before allocating or indexing.
+3. **A move costs what it changes.** `apply(mv)` performs the move and
+   returns its inverse. No full-board scans or copies in `apply` for an
+   ordinary move; keep "is it solved" as counters you update. A bulk move
+   (such as the one `solve_move` returns, holding a whole new state) may be
+   linear, and its inverse holds the old state.
+4. **Undo is exact.** After undoing everything, `draw` must emit exactly
+   what it did at the start. Selection or cursor state that is not part of a
+   move is fine as long as it is not drawn differently after a full undo
+   (the harness restores the tool before comparing).
+5. **Drawing costs what is on screen.** Use `view.cells(w, h)` for the
+   visible range and stride. With stride 1 draw cells properly; with a
+   larger stride draw one flat rectangle per sample and skip all detail
+   (text, lines, marks). Skip text when `view.scale` is too small to read
+   it (below about 9 pixels per cell). Merge runs of equal colour into one
+   rectangle where that is easy.
+6. **Colours come from the `Theme`** (and `PALETTE` for "colour 1, colour
+   2, ..."), never literals, so light and dark both work. `theme.cell` is an
+   empty cell, `given` a fixed one, `ink` text, `accent` the player's own
+   entries, `err`/`err_bg` mistakes, `good`/`good_bg` things in place.
+7. **Any size.** No fixed-size arrays sized by the board, no recursion
+   whose depth grows with the board (use an explicit stack), no algorithm
+   worse than about O(n log n) in the number of cells on the path every
+   board takes. A stronger but slower step (pruning clues, say) is fine
+   when it is skipped above a size limit: see `PRUNE_LIMIT` in `map.rs`.
+8. **Generated puzzles are fair.** Where the genre promises a unique
+   solution, the generator proves it (by solving with the deductions a
+   player would use), or the puzzle's `help` says plainly that any valid
+   answer wins.
+
+## Conventions for input
+
+- Left click or tap is the main action, right click (or press and hold on
+  touch) the secondary one: clear, mark, rotate the other way.
+- Dragging repeats the action across cells where that makes sense. Moves
+  made in one press-drag-release are undone together, automatically.
+- The middle button never reaches a puzzle (the page pans with it).
+- If the player chooses among values (colours, digits), offer them as
+  `tools` so they work by mouse and touch, and accept digit keys too.
+- Keys arrive as Unicode code points, or the constants in `efpc_core::key`
+  for arrows, Backspace and Enter. Space never arrives (the page uses it).
+- Return `Act::None` for input that does nothing, `Act::Redraw` when only
+  display state changed, `Act::Move` otherwise.
+
+## Checking it
+
+```sh
+scripts/check.py fmt clippy test        # the gate
+cargo run --release -p efpc-core --example gen -- <id> "w=2000,h=2000"   # time a big one
+scripts/shot.py mypuzzle "<id>/w=10,h=10/seed" --light                   # look at it
+```
+
+The harness in `crates/core/tests/all_puzzles.rs` covers a new puzzle as
+soon as it is registered: determinism, solve / undo / redo / restart, 600
+random inputs followed by a full undo, and corrupted descriptions. Add unit
+tests in your file for what the harness cannot know: that generated puzzles
+obey the genre's rules, that the solution is unique where promised, and
+that `solved()` is true exactly when it should be. A handy pattern is to
+play real moves through `efpc_core::load` and `Game::input` at known
+coordinates.
+
+Finally, list the puzzle in the table in `README.md` and move it to "Done"
+in `ROADMAP.md`.

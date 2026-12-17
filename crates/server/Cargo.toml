@@ -1,0 +1,12 @@
+[package]
+name = "efpc-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Static host for Elijah Furrer's Puzzle Collection, sized for a very small machine"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt", "net", "signal", "macros"] }
+tower-http = { version = "0.7", features = ["fs", "set-header"] }

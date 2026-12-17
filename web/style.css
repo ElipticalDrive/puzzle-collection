@@ -1,0 +1,266 @@
+/* Colours mirror crates/core/src/draw.rs (Theme::LIGHT / Theme::DARK) so the
+   page and the board read as one surface. */
+:root {
+  --bg: #f3f1ec;
+  --panel: #ffffff;
+  --line: #dcd8ce;
+  --ink: #23221f;
+  --ink-soft: #6f6b62;
+  --accent: #2f6fdb;
+  --accent-ink: #ffffff;
+  --hover: #ebe8e0;
+  --good: #2e9e5b;
+  --err: #c23434;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #17181b;
+    --panel: #202226;
+    --line: #34373e;
+    --ink: #ecedef;
+    --ink-soft: #9ea2ab;
+    --accent: #6fa4f5;
+    --accent-ink: #10141c;
+    --hover: #2a2d33;
+    --good: #56c482;
+    --err: #f06a64;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #17181b;
+  --panel: #202226;
+  --line: #34373e;
+  --ink: #ecedef;
+  --ink-soft: #9ea2ab;
+  --accent: #6fa4f5;
+  --accent-ink: #10141c;
+  --hover: #2a2d33;
+  --good: #56c482;
+  --err: #f06a64;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 15rem minmax(0, 1fr);
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  overflow: hidden;
+}
+
+button, select, input {
+  font: inherit;
+  color: inherit;
+}
+
+button, select {
+  height: 2.1rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+button:hover:not(:disabled), select:hover { background: var(--hover); }
+button:disabled { opacity: 0.45; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Sidebar */
+
+#sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+}
+
+#sidebar header {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.9rem 1rem;
+  border-bottom: 1px solid var(--line);
+}
+
+#sidebar header div { display: flex; flex-direction: column; line-height: 1.2; }
+#sidebar header span { color: var(--ink-soft); font-size: 0.85rem; }
+
+#puzzles {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+#puzzles a {
+  display: block;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  color: inherit;
+  text-decoration: none;
+}
+
+#puzzles a:hover { background: var(--hover); }
+#puzzles a[aria-current="page"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+
+#sidebar footer { padding: 0.6rem; border-top: 1px solid var(--line); }
+#sidebar footer button { width: 100%; }
+
+/* Main column */
+
+main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100vh;
+  height: 100dvh;
+}
+
+#bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  padding: 0.6rem 0.9rem;
+  border-bottom: 1px solid var(--line);
+}
+
+#title { margin: 0 auto 0 0; font-size: 1.15rem; font-weight: 650; }
+#menu { display: none; padding: 0 0.6rem; }
+.group { display: flex; gap: 0.35rem; }
+
+#custom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.6rem;
+  padding: 0.7rem 0.9rem;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+#custom[hidden], #tools[hidden], #busy[hidden], #fatal[hidden] { display: none; }
+#fields { display: contents; }
+#custom label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; color: var(--ink-soft); }
+#custom input, #custom label select {
+  width: 7.5rem;
+  height: 2.1rem;
+  padding: 0 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+}
+#custom-error { flex-basis: 100%; margin: 0; color: var(--err); font-size: 0.9rem; }
+#custom-error:empty { display: none; }
+
+#tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  padding: 0.5rem 0.9rem;
+  border-bottom: 1px solid var(--line);
+  max-height: 6.2rem;
+  overflow-y: auto;
+}
+
+#tools button {
+  min-width: 2.1rem;
+  padding: 0 0.5rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A colour tool is a swatch; its label sits on a readable chip. */
+#tools button[data-color] { color: #16171a; border-color: rgb(0 0 0 / 0.25); }
+#tools button[data-color]:hover { filter: brightness(1.06); }
+#tools button[aria-pressed="true"] { outline: 3px solid var(--ink); outline-offset: 1px; }
+
+#stage { position: relative; flex: 1; min-height: 0; }
+
+#board {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  outline: none;
+  cursor: default;
+}
+
+#board.panning { cursor: grabbing; }
+
+#busy, #fatal {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.8rem;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  text-align: center;
+  padding: 1.5rem;
+}
+
+#busy p { margin: 0; font-size: 1.05rem; }
+#fatal { color: var(--err); background: var(--bg); }
+
+#foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 1rem;
+  padding: 0.5rem 0.9rem;
+  border-top: 1px solid var(--line);
+  font-size: 0.92rem;
+}
+
+#status { flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
+#status.solved { color: var(--good); font-weight: 650; }
+#how { max-width: 34rem; color: var(--ink-soft); }
+#how summary { cursor: pointer; text-align: right; }
+#how p { margin: 0.4rem 0 0; }
+#how #blurb { color: var(--ink); }
+
+/* Narrow screens: the puzzle list becomes a drawer. */
+@media (max-width: 760px) {
+  body { grid-template-columns: minmax(0, 1fr); }
+  #menu { display: inline-block; }
+  #sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(17rem, 85vw);
+    z-index: 10;
+    transform: translateX(-100%);
+    transition: transform 0.18s ease;
+    box-shadow: 0 0 2rem rgb(0 0 0 / 0.3);
+  }
+  body.drawer #sidebar { transform: none; }
+  #title { flex-basis: calc(100% - 3.5rem); }
+  #foot { flex-direction: column; gap: 0.3rem; }
+  #how summary { text-align: left; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #sidebar { transition: none; }
+}

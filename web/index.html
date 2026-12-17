@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Elijah Furrer's Puzzle Collection: logic puzzles of any size, generated and played in your browser.">
+  <title>Elijah Furrer's Puzzle Collection</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script>
+    // Before first paint, so a dark-theme visitor never sees a white flash.
+    // `?theme=light` or `?theme=dark` forces one without remembering it.
+    try {
+      const t = new URLSearchParams(location.search).get('theme') || localStorage.getItem('efpc.theme');
+      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+    } catch {}
+  </script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <aside id="sidebar">
+    <header>
+      <img src="icon.svg" alt="" width="28" height="28">
+      <div>
+        <strong>Puzzle Collection</strong>
+        <span>Elijah Furrer</span>
+      </div>
+    </header>
+    <nav id="puzzles" aria-label="Puzzles"></nav>
+    <footer>
+      <button id="theme" type="button" title="Switch between light and dark">Theme</button>
+    </footer>
+  </aside>
+
+  <main>
+    <div id="bar">
+      <button id="menu" type="button" aria-label="Puzzles" title="Puzzles">☰</button>
+      <h1 id="title">&nbsp;</h1>
+      <div class="group">
+        <button id="new" type="button" class="primary" title="A new puzzle of the same kind">New game</button>
+        <select id="preset" aria-label="Size and difficulty" title="Size and difficulty"></select>
+      </div>
+      <div class="group">
+        <button id="undo" type="button" disabled title="Undo (Ctrl+Z)">Undo</button>
+        <button id="redo" type="button" disabled title="Redo (Ctrl+Y)">Redo</button>
+        <button id="restart" type="button" disabled title="Undo everything">Restart</button>
+        <button id="solve" type="button" disabled title="Show the solution">Solve</button>
+      </div>
+      <div class="group">
+        <button id="fit" type="button" title="Fit the board to the window">Fit</button>
+        <button id="share" type="button" title="Copy a link to this exact puzzle">Copy link</button>
+      </div>
+    </div>
+
+    <form id="custom" hidden>
+      <div id="fields"></div>
+      <label>Seed <input id="seed" type="text" autocomplete="off" spellcheck="false" placeholder="random"></label>
+      <button type="submit" class="primary">Create</button>
+      <button id="custom-cancel" type="button">Cancel</button>
+      <p id="custom-error" role="alert"></p>
+    </form>
+
+    <div id="tools" role="toolbar" aria-label="Tools" hidden></div>
+
+    <div id="stage">
+      <canvas id="board" tabindex="0" aria-label="Puzzle board"></canvas>
+      <div id="busy" hidden>
+        <p id="busy-text">Generating…</p>
+        <button id="cancel" type="button">Cancel</button>
+      </div>
+      <div id="fatal" role="alert" hidden></div>
+    </div>
+
+    <div id="foot">
+      <span id="status" role="status"></span>
+      <details id="how">
+        <summary>How to play</summary>
+        <p id="blurb"></p>
+        <p id="help"></p>
+        <p>Scroll to zoom. Drag with the middle button, or hold Space and drag, to move around. On touch screens, pinch to zoom, drag with two fingers to move, and press and hold for a right-click.</p>
+      </details>
+    </div>
+  </main>
+</body>
+</html>
