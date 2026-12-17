@@ -4,6 +4,7 @@
 use crate::Puzzle;
 
 pub mod akari;
+pub mod arrowpath;
 pub mod binairo;
 pub mod bridges;
 pub mod calcudoku;
@@ -37,6 +38,7 @@ pub mod tracks;
 pub fn all() -> &'static [&'static dyn Puzzle] {
     &[
         &akari::Akari,
+        &arrowpath::ArrowPath,
         &binairo::Binairo,
         &bridges::Bridges,
         &calcudoku::Calcudoku,

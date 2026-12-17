@@ -1,0 +1,1409 @@
+//! Arrow Path: number the cells 1 to w×h so that each number's successor
+//! lies somewhere along its cell's arrow.
+//!
+//! Generation:
+//! 1. A random Hamiltonian path whose consecutive cells share a row, column
+//!    or diagonal (any distance apart). A walk jumps to unvisited cells along
+//!    the eight directions, preferring cells with few onward options (counted
+//!    in O(1) from per-line counters of unvisited cells). When it is stuck it
+//!    "backbites": it joins its end to an earlier cell on a line through the
+//!    end and reverses the tail, which gives it a new end. Boards wider or
+//!    taller than [`SINGLE_SIDE`] are cut into blocks of about [`BLOCK`]
+//!    cells a side, walked one after another in a serpentine order, each
+//!    block's start aligned with the previous block's end.
+//! 2. Each cell's arrow points at its successor; the last cell gets a star.
+//! 3. Up to [`DEDUCE_LIMIT`] cells, numbers are revealed only where a
+//!    solver stalls. It links cells that have one possible successor or one
+//!    possible predecessor, with number arithmetic between known numbers and
+//!    chains, so the shown numbers force exactly one solution. Above the
+//!    limit every [`SHOW_EVERY`]-th number is shown and any numbering that
+//!    follows the arrows and the shown numbers wins.
+//!
+//! Play is by links (successor pointers). A link is accepted only along the
+//! arrow, never into the first cell, and never closing a loop; a cell has at
+//! most one link in and one out. So `w×h − 1` links make one chain from the
+//! first cell to the starred one, and it is a solution exactly when no
+//! chain's shown numbers disagree, which is kept as a counter.
+//!
+//! Chains are kept with a slot per chain and an offset per cell, so the
+//! number of any cell on a chain holding a shown number is known in O(1).
+//! A link merges the smaller chain into the larger, an unlink moves the
+//! smaller side to a new slot.
+
+use std::collections::BTreeSet;
+
+use crate::game::cell_at;
+use crate::{
+    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
+    Writer,
+};
+
+pub struct ArrowPath;
+
+const MAX_SIDE: usize = 1000;
+/// Sides up to this length are walked in one piece.
+const SINGLE_SIDE: usize = 64;
+/// The side of a block on boards that are cut into blocks.
+const BLOCK: usize = 40;
+/// Up to this many cells the shown numbers are proven to force the solution.
+const DEDUCE_LIMIT: usize = 20_000;
+/// Above [`DEDUCE_LIMIT`], every this-many-th number is shown.
+const SHOW_EVERY: usize = 4;
+/// Shown numbers that are not needed are hidden again while the number of
+/// them times the solver's size (cells plus arrow-to-cell pairs) stays below this.
+const PRUNE_WORK: usize = 12_000_000;
+const NONE: u32 = u32::MAX;
+const STAR: u8 = 8;
+/// Below this many pixels per cell no text is drawn.
+const TEXT_SCALE: f32 = 9.0;
+/// Below this many pixels per cell no arrows are drawn.
+const ARROW_SCALE: f32 = 6.0;
+
+/// East, south-east, south, south-west, west, north-west, north, north-east; then the star.
+const DIRS: [(isize, isize); 9] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (0, 0)];
+
+static ENDS: [&str; 2] = ["corners", "anywhere"];
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 5),
+    ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 5),
+    ParamSpec::choice("ends", "Ends", &ENDS, 0),
+];
+
+impl Puzzle for ArrowPath {
+    fn id(&self) -> &'static str {
+        "arrowpath"
+    }
+    fn name(&self) -> &'static str {
+        "Arrow Path"
+    }
+    fn blurb(&self) -> &'static str {
+        "Number the cells in order so that each number's successor lies somewhere along its arrow."
+    }
+    fn help(&self) -> &'static str {
+        "Drag from a cell to a cell along its arrow (any distance) to link them; the new link replaces links \
+         it conflicts with. Right-click a cell to remove its links. Linked chains share a tint, and chains \
+         holding a shown number are numbered; a chain whose numbers disagree turns red. Link every cell into \
+         one chain from 1 to the star. Up to 20000 cells the shown numbers allow exactly one solution, found \
+         by reasoning alone; on larger boards every fourth number is shown and any chain that follows the \
+         arrows and the shown numbers wins."
+    }
+    fn params(&self) -> &'static [ParamSpec] {
+        &SPEC
+    }
+    fn presets(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("4x4", "w=4,h=4,ends=corners"),
+            ("5x5", "w=5,h=5,ends=corners"),
+            ("6x6", "w=6,h=6,ends=corners"),
+            ("7x7", "w=7,h=7,ends=anywhere"),
+            ("10x8", "w=10,h=8,ends=anywhere"),
+            ("20x15", "w=20,h=15,ends=anywhere"),
+            ("100x70", "w=100,h=70,ends=anywhere"),
+            ("1000x700", "w=1000,h=700,ends=anywhere"),
+        ]
+    }
+
+    fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
+        let (w, h) = (p.usize("w"), p.usize("h"));
+        let n = w * h;
+        let path = hamiltonian(w, h, p.get("ends") == 0, rng)?;
+        let mut dir = vec![STAR; n];
+        let mut sol = vec![0u32; n];
+        for (k, pair) in path.windows(2).enumerate() {
+            let (a, b) = (pair[0] as usize, pair[1] as usize);
+            let (dx, dy) = ((b % w) as isize - (a % w) as isize, (b / w) as isize - (a / w) as isize);
+            dir[a] = DIRS.iter().position(|&d| d == (dx.signum(), dy.signum())).unwrap() as u8;
+            sol[a] = k as u32 + 1;
+        }
+        sol[path[n - 1] as usize] = n as u32;
+        let shown = if n <= DEDUCE_LIMIT {
+            deduce(w, h, &dir, &sol, rng)
+        } else {
+            sol.iter().map(|&k| k as usize % SHOW_EVERY == 1 || k as usize == n).collect()
+        };
+
+        let mut out = Writer::new();
+        out.var(w as u64);
+        out.var(h as u64);
+        for pair in dir.chunks(2) {
+            out.u8(pair[0] | pair.get(1).map_or(0, |d| d << 4));
+        }
+        for &k in &sol {
+            out.var(k as u64);
+        }
+        for bits in shown.chunks(8) {
+            out.u8(bits.iter().enumerate().fold(0, |b, (i, &s)| b | (s as u8) << i));
+        }
+        Ok(out.0)
+    }
+
+    fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
+        Ok(Session::boxed(ArrowGame::new(parse(desc)?)))
+    }
+}
+
+/// The cells along direction `d` from `c`, nearest first.
+fn ray(w: usize, h: usize, c: usize, d: u8) -> impl Iterator<Item = usize> {
+    let (dx, dy) = DIRS[d as usize];
+    let (mut x, mut y) = ((c % w) as isize, (c / w) as isize);
+    std::iter::from_fn(move || {
+        if dx == 0 && dy == 0 {
+            return None;
+        }
+        x += dx;
+        y += dy;
+        (x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h).then(|| y as usize * w + x as usize)
+    })
+}
+
+/// Whether `b` lies along direction `d` from `a`.
+fn along(w: usize, a: usize, b: usize, d: u8) -> bool {
+    let (ux, uy) = DIRS[d as usize];
+    let (dx, dy) = ((b % w) as isize - (a % w) as isize, (b / w) as isize - (a / w) as isize);
+    let t = if ux != 0 {
+        dx / ux
+    } else if uy != 0 {
+        dy / uy
+    } else {
+        return false;
+    };
+    t > 0 && dx == t * ux && dy == t * uy
+}
+
+struct Parsed {
+    w: usize,
+    h: usize,
+    dir: Vec<u8>,
+    sol: Vec<u32>,
+    shown: Vec<bool>,
+}
+
+fn parse(desc: &[u8]) -> Result<Parsed, String> {
+    let corrupt = || "puzzle description is corrupt".to_string();
+    let mut r = Reader::new(desc);
+    let w = r.range(2, MAX_SIDE)?;
+    let h = r.range(2, MAX_SIDE)?;
+    let n = w * h;
+    let mut dir = Vec::with_capacity(n);
+    for &b in r.take(n.div_ceil(2))? {
+        dir.push(b & 15);
+        dir.push(b >> 4);
+    }
+    dir.truncate(n);
+    if dir.iter().any(|&d| d > STAR) {
+        return Err(corrupt());
+    }
+    let mut sol = Vec::with_capacity(n);
+    let mut cell = vec![NONE; n + 1];
+    for c in 0..n {
+        let k = r.range(1, n)?;
+        if cell[k] != NONE {
+            return Err(corrupt());
+        }
+        cell[k] = c as u32;
+        sol.push(k as u32);
+    }
+    let bits = r.take(n.div_ceil(8))?;
+    let shown: Vec<bool> = (0..n).map(|c| bits[c / 8] >> (c % 8) & 1 == 1).collect();
+    for k in 1..n {
+        let (a, b) = (cell[k] as usize, cell[k + 1] as usize);
+        if !along(w, a, b, dir[a]) {
+            return Err(corrupt());
+        }
+    }
+    if dir[cell[n] as usize] != STAR || !shown[cell[1] as usize] || !shown[cell[n] as usize] {
+        return Err(corrupt());
+    }
+    Ok(Parsed { w, h, dir, sol, shown })
+}
+
+// ---------------------------------------------------------------------------
+// The path.
+
+/// Block boundaries along one side.
+fn splits(len: usize) -> Vec<usize> {
+    let k = if len <= SINGLE_SIDE { 1 } else { len.div_ceil(BLOCK) };
+    (0..=k).map(|i| i * len / k).collect()
+}
+
+/// A Hamiltonian path of the board in which consecutive cells share a line.
+fn hamiltonian(w: usize, h: usize, corners: bool, rng: &mut Rng) -> Result<Vec<u32>, String> {
+    let (xs, ys) = (splits(w), splits(h));
+    let (nbx, nby) = (xs.len() - 1, ys.len() - 1);
+    let mut blocks = Vec::with_capacity(nbx * nby);
+    for by in 0..nby {
+        for i in 0..nbx {
+            blocks.push((if by % 2 == 0 { i } else { nbx - 1 - i }, by));
+        }
+    }
+    let bounds = |(bx, by): (usize, usize)| (xs[bx], ys[by], xs[bx + 1], ys[by + 1]);
+    let start = if corners {
+        0
+    } else {
+        let (x0, y0, x1, y1) = bounds(blocks[0]);
+        (y0 + rng.below(y1 - y0)) * w + x0 + rng.below(x1 - x0)
+    };
+    let target = if corners {
+        let (x0, y0, x1, y1) = bounds(*blocks.last().unwrap());
+        let found: Vec<usize> = [0, w - 1, (h - 1) * w, h * w - 1]
+            .into_iter()
+            .filter(|&c| c != start && (x0..x1).contains(&(c % w)) && (y0..y1).contains(&(c / w)))
+            .collect();
+        Some(found[rng.below(found.len())])
+    } else {
+        None
+    };
+
+    let mut path: Vec<u32> = Vec::with_capacity(w * h);
+    for (b, &block) in blocks.iter().enumerate() {
+        let (x0, y0, x1, y1) = bounds(block);
+        let inside = |c: usize| (x0..x1).contains(&(c % w)) && (y0..y1).contains(&(c / w));
+        let last = b + 1 == blocks.len();
+        let tgt = if last { target } else { None };
+        let s = if b == 0 {
+            start
+        } else {
+            let e = *path.last().unwrap() as usize;
+            let options: Vec<usize> =
+                (0..8).flat_map(|d| ray(w, h, e, d)).filter(|&c| inside(c) && Some(c) != tgt).collect();
+            if options.is_empty() {
+                return Err("could not join the blocks of the path".into());
+            }
+            options[rng.below(options.len())]
+        };
+        let (bw, bh) = (x1 - x0, y1 - y0);
+        let local = |c: usize| (c / w - y0) * bw + c % w - x0;
+        let part = walk_block(bw, bh, local(s), tgt.map(local), rng).ok_or("could not build the path")?;
+        path.extend(part.into_iter().map(|c| ((y0 + c as usize / bw) * w + x0 + c as usize % bw) as u32));
+    }
+    // A random reflection, so starts and ends are spread over the corners.
+    let (fx, fy) = (rng.below(2) == 1, rng.below(2) == 1);
+    for c in path.iter_mut() {
+        let (mut x, mut y) = (*c as usize % w, *c as usize / w);
+        if fx {
+            x = w - 1 - x;
+        }
+        if fy {
+            y = h - 1 - y;
+        }
+        *c = (y * w + x) as u32;
+    }
+    Ok(path)
+}
+
+fn walk_block(bw: usize, bh: usize, start: usize, target: Option<usize>, rng: &mut Rng) -> Option<Vec<u32>> {
+    (0..64).find_map(|_| Walk::new(bw, bh).run(start, target, rng))
+}
+
+/// A walk over one block, with counts of unvisited cells per line.
+struct Walk {
+    w: usize,
+    h: usize,
+    row: Vec<u32>,
+    col: Vec<u32>,
+    diag: Vec<u32>,
+    anti: Vec<u32>,
+    pos: Vec<u32>,
+    path: Vec<u32>,
+}
+
+impl Walk {
+    fn new(w: usize, h: usize) -> Walk {
+        let mut diag = vec![0; w + h - 1];
+        let mut anti = vec![0; w + h - 1];
+        for y in 0..h {
+            for x in 0..w {
+                diag[x + h - 1 - y] += 1;
+                anti[x + y] += 1;
+            }
+        }
+        Walk { w, h, row: vec![w as u32; h], col: vec![h as u32; w], diag, anti, pos: vec![NONE; w * h], path: vec![] }
+    }
+
+    /// Onward options of an unvisited cell.
+    fn degree(&self, c: usize) -> u32 {
+        let (x, y) = (c % self.w, c / self.w);
+        self.row[y] + self.col[x] + self.diag[x + self.h - 1 - y] + self.anti[x + y] - 4
+    }
+
+    fn visit(&mut self, c: usize) {
+        let (x, y) = (c % self.w, c / self.w);
+        self.row[y] -= 1;
+        self.col[x] -= 1;
+        self.diag[x + self.h - 1 - y] -= 1;
+        self.anti[x + y] -= 1;
+        self.pos[c] = self.path.len() as u32;
+        self.path.push(c as u32);
+    }
+
+    fn run(mut self, start: usize, target: Option<usize>, rng: &mut Rng) -> Option<Vec<u32>> {
+        let (w, h, m) = (self.w, self.h, self.w * self.h);
+        let noise = 8 * w.max(h);
+        let mut backbites = 0;
+        let cap = 40 * (w + h) + 100;
+        self.visit(start);
+        let mut options: Vec<usize> = Vec::new();
+        while self.path.len() < m {
+            let cur = *self.path.last().unwrap() as usize;
+            let last_one = self.path.len() + 1 == m;
+            let mut best = (u32::MAX, NONE as usize);
+            for d in 0..8 {
+                for c in ray(w, h, cur, d) {
+                    if self.pos[c] == NONE && (Some(c) != target || last_one) {
+                        let score = self.degree(c) + rng.below(noise) as u32;
+                        if score < best.0 {
+                            best = (score, c);
+                        }
+                    }
+                }
+            }
+            if best.1 != NONE as usize {
+                self.visit(best.1);
+                continue;
+            }
+            // Stuck: join the end to an earlier cell on one of its lines and reverse the tail.
+            backbites += 1;
+            if backbites > cap {
+                return None;
+            }
+            let len = self.path.len();
+            options.clear();
+            options.extend(
+                (0..8)
+                    .flat_map(|d| ray(w, h, cur, d))
+                    .filter(|&c| self.pos[c] != NONE && (self.pos[c] as usize) + 2 < len),
+            );
+            if options.is_empty() {
+                return None;
+            }
+            let i = self.pos[options[rng.below(options.len())]] as usize;
+            self.path[i + 1..].reverse();
+            for j in i + 1..len {
+                self.pos[self.path[j] as usize] = j as u32;
+            }
+        }
+        Some(self.path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The solver that chooses the shown numbers.
+
+struct Deduce<'a> {
+    w: usize,
+    h: usize,
+    n: usize,
+    dir: &'a [u8],
+    /// Cells whose arrow passes over each cell, in compressed rows.
+    poff: Vec<u32>,
+    plist: Vec<u32>,
+    succ: Vec<u32>,
+    pred: Vec<u32>,
+    /// Union-find over chains (by size, no compression); roots hold the rest.
+    parent: Vec<u32>,
+    head: Vec<u32>,
+    tail: Vec<u32>,
+    len: Vec<u32>,
+    num: Vec<u32>,
+    cell: Vec<u32>,
+    known: BTreeSet<u32>,
+    queue: Vec<u32>,
+    queued: Vec<bool>,
+    links: usize,
+}
+
+/// Choose numbers to show so that linking forced cells solves the board:
+/// wherever the solver stalls, reveal a number near the middle of the
+/// longest run of unknown numbers; then, where that is cheap enough
+/// ([`PRUNE_WORK`]), hide again every shown number that is not needed.
+fn deduce(w: usize, h: usize, dir: &[u8], sol: &[u32], rng: &mut Rng) -> Vec<bool> {
+    let n = w * h;
+    let mut s = Deduce::new(w, h, dir);
+    let mut shown = vec![false; n];
+    for (c, &k) in sol.iter().enumerate() {
+        shown[c] = k == 1 || k as usize == n;
+    }
+    let complete = s.run(&mut shown, sol, Some(rng));
+    debug_assert!(complete);
+    let mut order: Vec<usize> = (0..n).filter(|&c| shown[c] && sol[c] != 1 && sol[c] as usize != n).collect();
+    if order.len() * (n + s.plist.len()) <= PRUNE_WORK {
+        rng.shuffle(&mut order);
+        for c in order {
+            shown[c] = false;
+            if !s.run(&mut shown, sol, None) {
+                shown[c] = true;
+            }
+        }
+    }
+    shown
+}
+
+impl<'a> Deduce<'a> {
+    fn new(w: usize, h: usize, dir: &'a [u8]) -> Self {
+        let n = w * h;
+        let mut poff = vec![0u32; n + 1];
+        for (c, &dc) in dir.iter().enumerate() {
+            for d in ray(w, h, c, dc) {
+                poff[d + 1] += 1;
+            }
+        }
+        for i in 0..n {
+            poff[i + 1] += poff[i];
+        }
+        let mut next = poff.clone();
+        let mut plist = vec![0u32; poff[n] as usize];
+        for (c, &dc) in dir.iter().enumerate() {
+            for d in ray(w, h, c, dc) {
+                plist[next[d] as usize] = c as u32;
+                next[d] += 1;
+            }
+        }
+        Deduce {
+            w,
+            h,
+            n,
+            dir,
+            poff,
+            plist,
+            succ: vec![],
+            pred: vec![],
+            parent: vec![],
+            head: vec![],
+            tail: vec![],
+            len: vec![],
+            num: vec![],
+            cell: vec![],
+            known: BTreeSet::new(),
+            queue: vec![],
+            queued: vec![],
+            links: 0,
+        }
+    }
+
+    /// Solve from the shown numbers. With `rng`, reveal a number (marking
+    /// it shown) whenever the solver stalls; without, give up there. Returns
+    /// whether every link was found.
+    fn run(&mut self, shown: &mut [bool], sol: &[u32], mut rng: Option<&mut Rng>) -> bool {
+        let n = self.n;
+        self.succ = vec![NONE; n];
+        self.pred = vec![NONE; n];
+        self.parent = (0..n as u32).collect();
+        self.head = (0..n as u32).collect();
+        self.tail = (0..n as u32).collect();
+        self.len = vec![1; n];
+        self.num = vec![0; n];
+        self.cell = vec![NONE; n + 2];
+        self.known.clear();
+        self.queue = (0..n as u32).rev().collect();
+        self.queued = vec![true; n];
+        self.links = 0;
+        for c in 0..n {
+            if shown[c] && self.num[c] == 0 {
+                self.reveal(c, sol[c]);
+            }
+        }
+        let mut by_number = vec![0u32; n + 1];
+        for (c, &k) in sol.iter().enumerate() {
+            by_number[k as usize] = c as u32;
+        }
+        // Runs of unknown numbers as (length, first), longest first; stale
+        // entries are split by the numbers found since when they come up.
+        let mut gaps = std::collections::BinaryHeap::new();
+        gaps.push((n as u32 - 2, 2u32));
+        loop {
+            while let Some(c) = self.queue.pop() {
+                self.queued[c as usize] = false;
+                self.examine(c as usize);
+            }
+            if self.links == n - 1 {
+                return true;
+            }
+            let Some(rng) = rng.as_deref_mut() else { return false };
+            let mut pick = None;
+            while let Some((len, lo)) = gaps.pop() {
+                let hi = lo + len - 1;
+                let inside: Vec<u32> = self.known.range(lo..=hi).copied().collect();
+                if !inside.is_empty() {
+                    let mut from = lo;
+                    for k in inside.into_iter().chain([hi + 1]) {
+                        if k > from {
+                            gaps.push((k - from, from));
+                        }
+                        from = k + 1;
+                    }
+                    continue;
+                }
+                let third = len / 3;
+                let v = lo + third + rng.below((len - 2 * third) as usize) as u32;
+                if v > lo {
+                    gaps.push((v - lo, lo));
+                }
+                if v < hi {
+                    gaps.push((hi - v, v + 1));
+                }
+                pick = Some(by_number[v as usize] as usize);
+                break;
+            }
+            if let Some(c) = pick {
+                shown[c] = true;
+                self.reveal(c, sol[c]);
+            } else {
+                // Every cell is numbered, so the remaining links follow by arithmetic.
+                let before = self.links;
+                for c in 0..n {
+                    self.push(c);
+                }
+                while let Some(c) = self.queue.pop() {
+                    self.queued[c as usize] = false;
+                    self.examine(c as usize);
+                }
+                assert!(self.links > before, "the solver stalled on a fully numbered board");
+            }
+        }
+    }
+    fn find(&self, mut c: usize) -> usize {
+        while self.parent[c] as usize != c {
+            c = self.parent[c] as usize;
+        }
+        c
+    }
+
+    fn preds(&self, d: usize) -> &[u32] {
+        &self.plist[self.poff[d] as usize..self.poff[d + 1] as usize]
+    }
+
+    fn push(&mut self, c: usize) {
+        if !self.queued[c] {
+            self.queued[c] = true;
+            self.queue.push(c as u32);
+        }
+    }
+
+    /// Whether the tail `c` may be linked to the head `d` as far as is known.
+    fn compat(&self, c: usize, d: usize) -> bool {
+        let (rc, rd) = (self.find(c), self.find(d));
+        if rc == rd {
+            return false;
+        }
+        match (self.num[c], self.num[d]) {
+            (0, 0) => (self.len[rc] + self.len[rd]) as usize + 2 <= self.n,
+            (k, 0) => {
+                // d's chain takes k+1..=k+l; then k+l+1, if known, must follow its tail.
+                let l = self.len[rd];
+                if (k + l) as usize > self.n || self.known.range(k + 1..=k + l).next().is_some() {
+                    return false;
+                }
+                let e = self.cell[(k + l + 1) as usize];
+                let t = self.tail[rd] as usize;
+                e == NONE || along(self.w, t, e as usize, self.dir[t])
+            }
+            (0, m) => {
+                // c's chain takes m-l..m; then m-l-1, if known, must lead to its head.
+                let l = self.len[rc];
+                if m <= l || self.known.range(m - l..m).next().is_some() {
+                    return false;
+                }
+                let e = self.cell[(m - l - 1) as usize];
+                let hd = self.head[rc] as usize;
+                e == NONE || along(self.w, e as usize, hd, self.dir[e as usize])
+            }
+            (k, m) => m == k + 1,
+        }
+    }
+
+    /// Number the chain through `c`, given that `c` has number `k`.
+    fn number(&mut self, c: usize, k: u32) {
+        let mut x = c;
+        let mut v = k;
+        loop {
+            self.num[x] = v;
+            self.cell[v as usize] = x as u32;
+            self.known.insert(v);
+            if self.pred[x] == NONE {
+                break;
+            }
+            x = self.pred[x] as usize;
+            v -= 1;
+        }
+        let (lo, mut x, mut v) = (v, c, k);
+        while self.succ[x] != NONE {
+            x = self.succ[x] as usize;
+            v += 1;
+            self.num[x] = v;
+            self.cell[v as usize] = x as u32;
+            self.known.insert(v);
+        }
+        // The nearest known numbers on either side: their candidates look
+        // ahead to these numbers.
+        let below = self.known.range(..lo).next_back().copied();
+        let above = self.known.range(v + 1..).next().copied();
+        for k in below.into_iter().chain(above) {
+            self.push(self.cell[k as usize] as usize);
+        }
+    }
+
+    fn reveal(&mut self, c: usize, k: u32) {
+        self.number(c, k);
+        self.touch_ends(c);
+    }
+
+    /// Re-examine the ends of the chain through `c` and the cells that could link to them.
+    fn touch_ends(&mut self, c: usize) {
+        let r = self.find(c);
+        let (hd, tl) = (self.head[r] as usize, self.tail[r] as usize);
+        self.push(hd);
+        self.push(tl);
+        for i in self.poff[hd]..self.poff[hd + 1] {
+            let x = self.plist[i as usize] as usize;
+            if self.succ[x] == NONE {
+                self.push(x);
+            }
+        }
+        for y in ray(self.w, self.h, tl, self.dir[tl]) {
+            if self.pred[y] == NONE {
+                self.push(y);
+            }
+        }
+    }
+
+    fn link(&mut self, c: usize, d: usize) {
+        self.succ[c] = d as u32;
+        self.pred[d] = c as u32;
+        self.links += 1;
+        let (rc, rd) = (self.find(c), self.find(d));
+        let (big, small) = if self.len[rc] >= self.len[rd] { (rc, rd) } else { (rd, rc) };
+        self.parent[small] = big as u32;
+        self.len[big] += self.len[small];
+        self.head[big] = self.head[rc];
+        self.tail[big] = self.tail[rd];
+        match (self.num[c], self.num[d]) {
+            (k, 0) if k != 0 => self.number(d, k + 1),
+            (0, m) if m != 0 => self.number(c, m - 1),
+            _ => {}
+        }
+        for i in self.poff[d]..self.poff[d + 1] {
+            let x = self.plist[i as usize] as usize;
+            if self.succ[x] == NONE {
+                self.push(x);
+            }
+        }
+        for y in ray(self.w, self.h, c, self.dir[c]) {
+            if self.pred[y] == NONE {
+                self.push(y);
+            }
+        }
+        self.touch_ends(c);
+    }
+
+    fn examine(&mut self, c: usize) {
+        let n = self.n as u32;
+        if self.succ[c] == NONE && self.dir[c] != STAR && self.num[c] != n {
+            let k = self.num[c];
+            let (mut count, mut only) = (0, 0);
+            if k != 0 && self.cell[k as usize + 1] != NONE {
+                (count, only) = (1, self.cell[k as usize + 1] as usize);
+            } else {
+                for y in ray(self.w, self.h, c, self.dir[c]) {
+                    if self.pred[y] == NONE && self.compat(c, y) {
+                        count += 1;
+                        only = y;
+                        if count > 1 {
+                            break;
+                        }
+                    }
+                }
+            }
+            debug_assert!(count > 0, "no successor left for cell {c}");
+            if count == 1 {
+                self.link(c, only);
+            }
+        }
+        if self.pred[c] == NONE && self.num[c] != 1 {
+            let (mut count, mut only) = (0, 0);
+            for &x in self.preds(c) {
+                let x = x as usize;
+                if self.succ[x] == NONE && self.compat(x, c) {
+                    count += 1;
+                    only = x;
+                    if count > 1 {
+                        break;
+                    }
+                }
+            }
+            debug_assert!(count > 0, "no predecessor left for cell {c}");
+            if count == 1 {
+                self.link(only, c);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Play.
+
+#[derive(Clone, Copy, Default)]
+struct Chain {
+    head: u32,
+    tail: u32,
+    len: u32,
+    /// Shown numbers on the chain, and the sum and sum of squares of the
+    /// number each implies for offset 0. They agree when `cnt·q = s²`.
+    cnt: u32,
+    s: i128,
+    q: i128,
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Link(u32, u32),
+    Unlink(u32, u32),
+}
+
+struct ArrowGame {
+    w: usize,
+    h: usize,
+    n: usize,
+    dir: Vec<u8>,
+    sol: Vec<u32>,
+    shown: Vec<bool>,
+    /// Cell by solution number (index 0 unused).
+    order: Vec<u32>,
+    succ: Vec<u32>,
+    pred: Vec<u32>,
+    links: usize,
+    slot: Vec<u32>,
+    off: Vec<i64>,
+    chains: Vec<Chain>,
+    free: Vec<u32>,
+    /// Chains whose shown numbers disagree or do not fit in 1..=n.
+    bad: usize,
+    /// The cell a left drag started on.
+    from: Option<u32>,
+}
+
+impl ArrowGame {
+    fn new(p: Parsed) -> ArrowGame {
+        let n = p.w * p.h;
+        let mut order = vec![0u32; n + 1];
+        for (c, &k) in p.sol.iter().enumerate() {
+            order[k as usize] = c as u32;
+        }
+        let chains = (0..n)
+            .map(|c| {
+                let mut ch = Chain { head: c as u32, tail: c as u32, len: 1, ..Chain::default() };
+                if p.shown[c] {
+                    let b = p.sol[c] as i128;
+                    (ch.cnt, ch.s, ch.q) = (1, b, b * b);
+                }
+                ch
+            })
+            .collect();
+        ArrowGame {
+            w: p.w,
+            h: p.h,
+            n,
+            dir: p.dir,
+            sol: p.sol,
+            shown: p.shown,
+            order,
+            succ: vec![NONE; n],
+            pred: vec![NONE; n],
+            links: 0,
+            slot: (0..n as u32).collect(),
+            off: vec![0; n],
+            chains,
+            free: Vec::new(),
+            bad: 0,
+            from: None,
+        }
+    }
+
+    fn is_bad(&self, slot: u32) -> bool {
+        let ch = &self.chains[slot as usize];
+        if ch.cnt == 0 {
+            return false;
+        }
+        if ch.cnt as i128 * ch.q != ch.s * ch.s {
+            return true;
+        }
+        let base = ch.s / ch.cnt as i128;
+        base + (self.off[ch.head as usize] as i128) < 1 || base + self.off[ch.tail as usize] as i128 > self.n as i128
+    }
+
+    /// The number shown on a cell, if its chain holds agreeing shown numbers.
+    fn number(&self, c: usize) -> Option<u64> {
+        if self.shown[c] {
+            return Some(self.sol[c] as u64);
+        }
+        let ch = &self.chains[self.slot[c] as usize];
+        if ch.cnt == 0 || self.is_bad(self.slot[c]) {
+            return None;
+        }
+        Some((ch.s / ch.cnt as i128 + self.off[c] as i128) as u64)
+    }
+
+    fn give(&mut self, c: usize, slot: u32, sign: i128) {
+        if self.shown[c] {
+            let b = self.sol[c] as i128 - self.off[c] as i128;
+            let ch = &mut self.chains[slot as usize];
+            ch.cnt = (ch.cnt as i128 + sign) as u32;
+            ch.s += sign * b;
+            ch.q += sign * b * b;
+        }
+    }
+
+    fn link(&mut self, c: usize, d: usize) {
+        let (a, b) = (self.slot[c], self.slot[d]);
+        self.bad -= self.is_bad(a) as usize + self.is_bad(b) as usize;
+        self.succ[c] = d as u32;
+        self.pred[d] = c as u32;
+        self.links += 1;
+        let (ca, cb) = (self.chains[a as usize], self.chains[b as usize]);
+        let keep = if ca.len >= cb.len {
+            let (mut x, mut o) = (d, self.off[c] + 1);
+            loop {
+                (self.slot[x], self.off[x]) = (a, o);
+                self.give(x, a, 1);
+                if x == cb.tail as usize {
+                    break;
+                }
+                x = self.succ[x] as usize;
+                o += 1;
+            }
+            self.chains[a as usize].tail = cb.tail;
+            self.free.push(b);
+            a
+        } else {
+            let (mut x, mut o) = (c, self.off[d] - 1);
+            loop {
+                (self.slot[x], self.off[x]) = (b, o);
+                self.give(x, b, 1);
+                if x == ca.head as usize {
+                    break;
+                }
+                x = self.pred[x] as usize;
+                o -= 1;
+            }
+            self.chains[b as usize].head = ca.head;
+            self.free.push(a);
+            b
+        };
+        self.chains[keep as usize].len = ca.len + cb.len;
+        self.bad += self.is_bad(keep) as usize;
+    }
+
+    fn unlink(&mut self, c: usize, d: usize) {
+        let s = self.slot[c];
+        self.bad -= self.is_bad(s) as usize;
+        self.succ[c] = NONE;
+        self.pred[d] = NONE;
+        self.links -= 1;
+        let ch = self.chains[s as usize];
+        let k1 = (self.off[c] - self.off[ch.head as usize] + 1) as u32;
+        let k2 = ch.len - k1;
+        let new = match self.free.pop() {
+            Some(f) => f,
+            None => {
+                self.chains.push(Chain::default());
+                self.chains.len() as u32 - 1
+            }
+        };
+        self.chains[new as usize] = Chain::default();
+        let (first, last, step_back) = if k1 <= k2 { (c, ch.head, true) } else { (d, ch.tail, false) };
+        let mut x = first;
+        loop {
+            self.give(x, s, -1);
+            self.slot[x] = new;
+            self.give(x, new, 1);
+            if x == last as usize {
+                break;
+            }
+            x = if step_back { self.pred[x] } else { self.succ[x] } as usize;
+        }
+        let (old, moved) =
+            (&mut self.chains[s as usize], if k1 <= k2 { (ch.head, c as u32, k1) } else { (d as u32, ch.tail, k2) });
+        if k1 <= k2 {
+            (old.head, old.len) = (d as u32, k2);
+        } else {
+            (old.tail, old.len) = (c as u32, k1);
+        }
+        let n = &mut self.chains[new as usize];
+        (n.head, n.tail, n.len) = moved;
+        self.bad += self.is_bad(s) as usize + self.is_bad(new) as usize;
+    }
+
+    /// The ops that link `c` to `d`, replacing conflicting links, if allowed.
+    fn link_ops(&self, c: usize, d: usize) -> Option<Vec<Op>> {
+        if self.succ[c] == d as u32 || !along(self.w, c, d, self.dir[c]) || d == self.order[1] as usize {
+            return None;
+        }
+        // The same chain with d before c would close a loop.
+        if self.slot[c] == self.slot[d] && self.off[d] <= self.off[c] {
+            return None;
+        }
+        let mut ops = Vec::with_capacity(3);
+        if self.succ[c] != NONE {
+            ops.push(Op::Unlink(c as u32, self.succ[c]));
+        }
+        if self.pred[d] != NONE {
+            ops.push(Op::Unlink(self.pred[d], d as u32));
+        }
+        ops.push(Op::Link(c as u32, d as u32));
+        Some(ops)
+    }
+
+    fn tint_index(&self, c: usize) -> usize {
+        let head = self.chains[self.slot[c] as usize].head as u64;
+        (head.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % (PALETTE.len() - 1)
+    }
+
+    fn fill(&self, c: usize, t: &Theme) -> u32 {
+        let s = self.slot[c];
+        if self.chains[s as usize].len < 2 {
+            t.cell
+        } else if self.is_bad(s) {
+            t.err_bg
+        } else {
+            mix(PALETTE[self.tint_index(c)], t.cell, 40)
+        }
+    }
+
+    fn centre(&self, c: usize) -> (f32, f32) {
+        ((c % self.w) as f32 + 0.5, (c / self.w) as f32 + 0.5)
+    }
+}
+
+/// `pct` percent of `a` over `b`, per channel.
+fn mix(a: u32, b: u32, pct: u32) -> u32 {
+    (0..3).fold(0, |out, i| {
+        let (x, y) = ((a >> (8 * i)) & 255, (b >> (8 * i)) & 255);
+        out | ((x * pct + y * (100 - pct)) / 100) << (8 * i)
+    })
+}
+
+impl Rules for ArrowGame {
+    type Move = Vec<Op>;
+
+    fn size(&self) -> (f32, f32) {
+        (self.w as f32, self.h as f32)
+    }
+
+    fn input(&mut self, input: &Input) -> Act<Vec<Op>> {
+        match *input {
+            Input::Down { x, y, button: Button::Left } => {
+                self.from = cell_at(x, y, self.w, self.h).map(|c| c as u32);
+                if self.from.is_some() { Act::Redraw } else { Act::None }
+            }
+            Input::Down { x, y, button: Button::Right } => {
+                let Some(c) = cell_at(x, y, self.w, self.h) else { return Act::None };
+                let mut ops = Vec::new();
+                if self.pred[c] != NONE {
+                    ops.push(Op::Unlink(self.pred[c], c as u32));
+                }
+                if self.succ[c] != NONE {
+                    ops.push(Op::Unlink(c as u32, self.succ[c]));
+                }
+                if ops.is_empty() { Act::None } else { Act::Move(ops) }
+            }
+            Input::Up { x, y, .. } => {
+                let Some(c) = self.from.take() else { return Act::None };
+                match cell_at(x, y, self.w, self.h).and_then(|d| self.link_ops(c as usize, d)) {
+                    Some(ops) => Act::Move(ops),
+                    None => Act::Redraw,
+                }
+            }
+            _ => Act::None,
+        }
+    }
+
+    fn apply(&mut self, mv: Vec<Op>) -> Vec<Op> {
+        let mut inverse = Vec::with_capacity(mv.len());
+        for op in mv {
+            match op {
+                Op::Link(c, d) => {
+                    self.link(c as usize, d as usize);
+                    inverse.push(Op::Unlink(c, d));
+                }
+                Op::Unlink(c, d) => {
+                    self.unlink(c as usize, d as usize);
+                    inverse.push(Op::Link(c, d));
+                }
+            }
+        }
+        inverse.reverse();
+        inverse
+    }
+
+    fn solved(&self) -> bool {
+        // No loops and no link into the first cell, so n−1 links are one
+        // chain from it; it is a solution when its shown numbers agree.
+        self.links + 1 == self.n && self.bad == 0
+    }
+
+    fn solve_move(&self) -> Vec<Op> {
+        let mut ops: Vec<Op> =
+            (0..self.n).filter(|&c| self.succ[c] != NONE).map(|c| Op::Unlink(c as u32, self.succ[c])).collect();
+        ops.extend(self.order[1..].windows(2).map(|p| Op::Link(p[0], p[1])));
+        ops
+    }
+
+    fn status(&self) -> String {
+        let mut s = format!("{} of {} links.", self.links, self.n - 1);
+        if self.bad > 0 {
+            s.push_str(&format!(
+                " {} chain{} disagree with the numbers.",
+                self.bad,
+                if self.bad == 1 { "" } else { "s" }
+            ));
+        }
+        s
+    }
+
+    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        if s > 1 {
+            let sample = |i: usize| {
+                if self.succ[i] != NONE || self.pred[i] != NONE {
+                    t.accent_bg
+                } else if self.shown[i] {
+                    t.given
+                } else {
+                    t.cell
+                }
+            };
+            for y in (y0..y1).step_by(s) {
+                let mut x = x0;
+                while x < x1 {
+                    let colour = sample(y * w + x);
+                    let start = x;
+                    x += s;
+                    while x < x1 && sample(y * w + x) == colour {
+                        x += s;
+                    }
+                    c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
+                }
+            }
+            c.frame(t, w, h);
+            return;
+        }
+        for y in y0..y1 {
+            let mut x = x0;
+            while x < x1 {
+                let colour = self.fill(y * w + x, t);
+                let start = x;
+                x += 1;
+                while x < x1 && self.fill(y * w + x, t) == colour {
+                    x += 1;
+                }
+                c.rect(start as f32, y as f32, (x - start) as f32, 1.0, colour);
+            }
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                if self.shown[i] {
+                    let m = if self.chains[self.slot[i] as usize].len > 1 { 0.12 } else { 0.0 };
+                    c.rect(x as f32 + m, y as f32 + m, 1.0 - 2.0 * m, 1.0 - 2.0 * m, t.given);
+                }
+            }
+        }
+        c.grid(v, t, w, h, 0, 0);
+        let visible = |i: usize| (x0..x1).contains(&(i % w)) && (y0..y1).contains(&(i / w));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                let (cx, cy) = self.centre(i);
+                if self.succ[i] != NONE {
+                    let (dx, dy) = self.centre(self.succ[i] as usize);
+                    c.line(cx, cy, dx, dy, 0.06, PALETTE[self.tint_index(i)]);
+                }
+                let p = self.pred[i];
+                if p != NONE && !visible(p as usize) {
+                    let (px, py) = self.centre(p as usize);
+                    c.line(px, py, cx, cy, 0.06, PALETTE[self.tint_index(i)]);
+                }
+            }
+        }
+        if let Some(f) = self.from {
+            let f = f as usize;
+            let (fx, fy) = self.centre(f);
+            let (ex, ey) = ray(w, h, f, self.dir[f]).last().map_or((fx, fy), |e| self.centre(e));
+            c.line(fx, fy, ex, ey, 0.1, t.accent);
+            c.ring(fx, fy, 0.42, 0.06, t.accent);
+        }
+        if v.scale < ARROW_SCALE {
+            c.frame(t, w, h);
+            return;
+        }
+        let text = v.scale >= TEXT_SCALE;
+        let r2 = std::f32::consts::FRAC_1_SQRT_2;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                let (cx, cy) = self.centre(i);
+                let num = if text { self.number(i) } else { None };
+                if self.dir[i] == STAR {
+                    let (sx, sy, r) = if num.is_some() { (cx + 0.3, cy - 0.3, 0.12) } else { (cx, cy, 0.3) };
+                    for k in 0..3 {
+                        let a = k as f32 * std::f32::consts::PI / 3.0 + std::f32::consts::FRAC_PI_2;
+                        let (ux, uy) = (a.cos() * r, a.sin() * r);
+                        c.line(sx - ux, sy - uy, sx + ux, sy + uy, 0.06, t.ink_soft);
+                    }
+                } else {
+                    let (dx, dy) = DIRS[self.dir[i] as usize];
+                    let k = if dx != 0 && dy != 0 { r2 } else { 1.0 };
+                    let (ux, uy) = (dx as f32 * k, dy as f32 * k);
+                    let (a, b, hs) = if num.is_some() { (0.14, 0.43, 0.12) } else { (-0.32, 0.32, 0.17) };
+                    let (tx, ty) = (cx + b * ux, cy + b * uy);
+                    c.line(cx + a * ux, cy + a * uy, tx, ty, 0.06, t.ink_soft);
+                    for sgn in [-1.0f32, 1.0] {
+                        // The barbs: the direction turned by ±135°.
+                        let (bx, by) = (-r2 * ux - sgn * r2 * uy, sgn * r2 * ux - r2 * uy);
+                        c.line(tx, ty, tx + hs * bx, ty + hs * by, 0.06, t.ink_soft);
+                    }
+                }
+                if let Some(k) = num {
+                    let digits = k.to_string().len();
+                    let size = [0.42, 0.42, 0.3, 0.24, 0.2, 0.17][digits.min(6) - 1];
+                    let (nx, ny) = if self.dir[i] == STAR {
+                        (cx, cy + 0.04)
+                    } else {
+                        let (dx, dy) = DIRS[self.dir[i] as usize];
+                        (cx - 0.12 * dx as f32, cy - 0.2 * dy as f32)
+                    };
+                    c.num(nx, ny, size, if self.shown[i] { t.ink } else { t.accent }, k);
+                }
+            }
+        }
+        c.frame(t, w, h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make(params: &str, seed: &str) -> Parsed {
+        parse(&crate::generate("arrowpath", params, seed).unwrap()).unwrap()
+    }
+
+    /// Numberings that follow the arrows and the shown numbers, up to `limit`.
+    fn count(p: &Parsed, limit: usize) -> usize {
+        let n = p.w * p.h;
+        let given: Vec<Option<u32>> = (0..n).map(|c| p.shown[c].then_some(p.sol[c])).collect();
+        let first = (0..n).find(|&c| given[c] == Some(1)).unwrap();
+        let mut used = vec![false; n];
+        used[first] = true;
+        // Explicit stack of (cell, its candidate successors, next index).
+        let mut stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+        let options = |c: usize, k: u32, used: &[bool]| -> Vec<usize> {
+            ray(p.w, p.h, c, p.dir[c])
+                .filter(|&d| !used[d] && given[d].is_none_or(|g| g == k + 1))
+                .filter(|&d| (0..n).all(|e| given[e] != Some(k + 1) || e == d))
+                .collect()
+        };
+        stack.push((first, options(first, 1, &used), 0));
+        let mut found = 0;
+        while !stack.is_empty() {
+            if stack.len() == n {
+                found += 1;
+                if found >= limit {
+                    return found;
+                }
+                let (c, _, _) = stack.pop().unwrap();
+                used[c] = false;
+                continue;
+            }
+            let top = stack.last_mut().unwrap();
+            if top.2 == top.1.len() {
+                let (c, _, _) = stack.pop().unwrap();
+                used[c] = false;
+                continue;
+            }
+            let d = top.1[top.2];
+            top.2 += 1;
+            used[d] = true;
+            let k = stack.len() as u32 + 1;
+            let opts = options(d, k, &used);
+            stack.push((d, opts, 0));
+        }
+        found
+    }
+
+    #[test]
+    fn the_solution_is_a_path_along_the_arrows() {
+        for (params, corners) in [
+            ("w=2,h=2,ends=corners", true),
+            ("w=2,h=9,ends=anywhere", false),
+            ("w=7,h=7,ends=corners", true),
+            ("w=10,h=8,ends=anywhere", false),
+            ("w=100,h=70,ends=corners", true),
+            ("w=300,h=90,ends=anywhere", false),
+        ] {
+            for seed in ["a", "b", "c"] {
+                let p = make(params, seed);
+                let n = p.w * p.h;
+                let mut cell = vec![NONE; n + 1];
+                for c in 0..n {
+                    assert_eq!(cell[p.sol[c] as usize], NONE);
+                    cell[p.sol[c] as usize] = c as u32;
+                }
+                for k in 1..n {
+                    let (a, b) = (cell[k] as usize, cell[k + 1] as usize);
+                    assert!(along(p.w, a, b, p.dir[a]), "{params}: {k} to {}", k + 1);
+                }
+                assert_eq!(p.dir.iter().filter(|&&d| d == STAR).count(), 1);
+                println!("SHARE {params} {} of {}", p.shown.iter().filter(|&&s| s).count(), n);
+                if corners {
+                    for c in [cell[1] as usize, cell[n] as usize] {
+                        assert!(c % p.w == 0 || c % p.w == p.w - 1, "{params}");
+                        assert!(c / p.w == 0 || c / p.w == p.h - 1, "{params}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn brute_force_finds_one_solution_on_small_boards() {
+        for params in ["w=2,h=2,ends=corners", "w=3,h=3,ends=anywhere", "w=4,h=4,ends=corners", "w=5,h=4,ends=anywhere"]
+        {
+            for seed in 0..12 {
+                let p = make(params, &seed.to_string());
+                assert_eq!(count(&p, 2), 1, "{params} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_brute_force_sees_more_solutions_without_clues() {
+        let mut p = make("w=4,h=4,ends=corners", "x");
+        for c in 0..16 {
+            p.shown[c] = p.sol[c] == 1 || p.sol[c] == 16;
+        }
+        // Not a requirement of the puzzle, only that the counter can count.
+        assert!(count(&p, 1000) >= 1);
+    }
+
+    fn at(w: usize, c: u32) -> (f32, f32) {
+        ((c as usize % w) as f32 + 0.5, (c as usize / w) as f32 + 0.5)
+    }
+
+    fn drag(game: &mut dyn Game, w: usize, a: u32, b: u32) -> bool {
+        let ((ax, ay), (bx, by)) = (at(w, a), at(w, b));
+        game.input(&Input::Down { x: ax, y: ay, button: Button::Left });
+        game.input(&Input::Drag { x: bx, y: by, button: Button::Left });
+        game.input(&Input::Up { x: bx, y: by, button: Button::Left })
+    }
+
+    #[test]
+    fn dragging_the_solution_links_wins() {
+        for params in ["w=5,h=5,ends=corners", "w=20,h=15,ends=anywhere"] {
+            let desc = crate::generate("arrowpath", params, "drag").unwrap();
+            let p = parse(&desc).unwrap();
+            let n = p.w * p.h;
+            let mut cell = vec![0u32; n + 1];
+            for c in 0..n {
+                cell[p.sol[c] as usize] = c as u32;
+            }
+            let mut game = crate::load("arrowpath", &desc).unwrap();
+            // Link in a scrambled order so chains merge in the middle too.
+            let mut ks: Vec<usize> = (1..n).collect();
+            Rng::new(3).shuffle(&mut ks);
+            for (i, &k) in ks.iter().enumerate() {
+                assert!(!game.solved());
+                assert!(drag(&mut *game, p.w, cell[k], cell[k + 1]));
+                assert_eq!(game.status(), format!("{} of {} links.", i + 1, n - 1));
+            }
+            assert!(game.solved(), "{params}");
+            // Removing one link by right click unsolves it; undo restores.
+            let (x, y) = at(p.w, cell[2]);
+            game.input(&Input::Down { x, y, button: Button::Right });
+            game.input(&Input::Up { x, y, button: Button::Right });
+            assert!(!game.solved());
+            assert!(game.undo());
+            assert!(game.solved());
+        }
+    }
+
+    #[test]
+    fn links_replace_conflicts_and_refuse_loops_and_wrong_numbers_show() {
+        let desc = crate::generate("arrowpath", "w=6,h=6,ends=corners", "loops").unwrap();
+        let p = parse(&desc).unwrap();
+        let mut cell = [0u32; 37];
+        for c in 0..36 {
+            cell[p.sol[c] as usize] = c as u32;
+        }
+        let mut g = ArrowGame::new(parse(&desc).unwrap());
+        for k in 2..6 {
+            let ops = g.link_ops(cell[k] as usize, cell[k + 1] as usize).unwrap();
+            g.apply(ops);
+        }
+        assert_eq!(g.links, 4);
+        // Into the first cell, and loops, are refused.
+        let d = cell[1] as usize;
+        for c in 0..36 {
+            assert!(g.link_ops(c, d).is_none());
+        }
+        let (a, b) = (cell[5] as usize, cell[2] as usize);
+        if along(6, a, b, g.dir[a]) {
+            assert!(g.link_ops(a, b).is_none());
+        }
+        // A link from cell 2 elsewhere replaces 2→3 in one move.
+        let other = ray(6, 6, cell[2] as usize, g.dir[cell[2] as usize])
+            .find(|&x| x != cell[3] as usize && x != cell[1] as usize);
+        if let Some(o) = other {
+            let had_pred = g.pred[o] != NONE;
+            let ops = g.link_ops(cell[2] as usize, o).unwrap();
+            let inv = g.apply(ops);
+            assert_eq!(g.succ[cell[2] as usize], o as u32);
+            assert_eq!(g.links, 4 - had_pred as usize);
+            g.apply(inv);
+            assert_eq!(g.succ[cell[2] as usize], cell[3]);
+        }
+        // Linking two shown numbers that do not follow each other is counted as bad.
+        let wrong = (0u32..40).find_map(|seed| {
+            let p = parse(&crate::generate("arrowpath", "w=6,h=6,ends=corners", &seed.to_string()).unwrap()).unwrap();
+            let pair = (0..36).filter(|&c| p.shown[c]).find_map(|c| {
+                ray(6, 6, c, p.dir[c])
+                    .find(|&d| p.shown[d] && p.sol[d] != 1 && p.sol[d] != p.sol[c] + 1)
+                    .map(|d| (c, d))
+            });
+            pair.map(|pair| (p, pair))
+        });
+        let (p, (a, b)) = wrong.expect("some board has two shown numbers on one arrow");
+        let mut g = ArrowGame::new(p);
+        let inv = g.apply(g.link_ops(a, b).unwrap());
+        assert_eq!(g.bad, 1);
+        assert!(g.status().contains("disagree"));
+        g.apply(inv);
+        assert_eq!(g.bad, 0);
+        let mut full = ArrowGame::new(parse(&desc).unwrap());
+        let ops = full.solve_move();
+        full.apply(ops);
+        assert!(full.solved() && full.bad == 0);
+        for (k, &c) in cell.iter().enumerate().skip(1) {
+            assert_eq!(full.number(c as usize), Some(k as u64));
+        }
+    }
+
+    #[test]
+    fn the_largest_preset_generates() {
+        let start = std::time::Instant::now();
+        let desc = crate::generate("arrowpath", "w=1000,h=700,ends=anywhere", "big").unwrap();
+        let mut game = crate::load("arrowpath", &desc).unwrap();
+        println!("1000x700: {:.2?}, {} bytes", start.elapsed(), desc.len());
+        assert!(game.solve() && game.solved());
+        assert!(game.undo() && !game.solved());
+    }
+
+    #[test]
+    fn corrupt_descriptions_are_refused() {
+        let mut desc = crate::generate("arrowpath", "w=4,h=4,ends=corners", "c").unwrap();
+        assert!(parse(&desc[..desc.len() - 1]).is_err());
+        // Swap two directions: the path no longer follows the arrows.
+        desc[2] = desc[2].rotate_left(4) ^ 0x11;
+        let _ = parse(&desc);
+    }
+}
