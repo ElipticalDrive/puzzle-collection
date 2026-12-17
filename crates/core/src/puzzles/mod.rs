@@ -6,6 +6,7 @@ use crate::Puzzle;
 pub mod akari;
 pub mod flood;
 pub mod hitori;
+pub mod kurodoko;
 pub mod lights;
 pub mod map;
 pub mod mines;
@@ -24,6 +25,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &akari::Akari,
         &flood::Flood,
         &hitori::Hitori,
+        &kurodoko::Kurodoko,
         &lights::Lights,
         &map::Map,
         &mines::Mines,
