@@ -10,6 +10,7 @@ pub mod dominosa;
 pub mod fillomino;
 pub mod flood;
 pub mod futoshiki;
+pub mod galaxies;
 pub mod hitori;
 pub mod kurodoko;
 pub mod lights;
@@ -41,6 +42,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &fillomino::Fillomino,
         &flood::Flood,
         &futoshiki::Futoshiki,
+        &galaxies::Galaxies,
         &hitori::Hitori,
         &kurodoko::Kurodoko,
         &lights::Lights,
