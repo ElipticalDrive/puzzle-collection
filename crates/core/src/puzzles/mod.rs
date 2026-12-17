@@ -44,6 +44,7 @@ pub mod sliding;
 pub mod slither;
 pub mod sudoku;
 pub mod tents;
+pub mod thermometers;
 pub mod tracks;
 pub mod twiddle;
 pub mod untangle;
@@ -95,6 +96,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &slither::Slither,
         &sudoku::Sudoku,
         &tents::Tents,
+        &thermometers::Thermometers,
         &tracks::Tracks,
         &twiddle::Twiddle,
         &untangle::Untangle,
