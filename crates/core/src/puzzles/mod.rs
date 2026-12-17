@@ -21,6 +21,7 @@ pub mod skyscrapers;
 pub mod sliding;
 pub mod slither;
 pub mod sudoku;
+pub mod tents;
 
 /// Every puzzle in the collection, in menu order.
 // One entry per line (and `merge=union` in .gitattributes), so branches that
@@ -46,5 +47,6 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &sliding::Sliding,
         &slither::Slither,
         &sudoku::Sudoku,
+        &tents::Tents,
     ]
 }
