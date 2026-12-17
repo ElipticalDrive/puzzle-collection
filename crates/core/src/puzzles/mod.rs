@@ -12,6 +12,7 @@ pub mod futoshiki;
 pub mod hitori;
 pub mod kurodoko;
 pub mod lights;
+pub mod magnets;
 pub mod map;
 pub mod mines;
 pub mod nonogram;
@@ -39,6 +40,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &hitori::Hitori,
         &kurodoko::Kurodoko,
         &lights::Lights,
+        &magnets::Magnets,
         &map::Map,
         &mines::Mines,
         &nonogram::Nonogram,
