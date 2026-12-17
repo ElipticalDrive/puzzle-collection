@@ -8,6 +8,7 @@ pub mod arrowpath;
 pub mod binairo;
 pub mod bridges;
 pub mod calcudoku;
+pub mod codebreaker;
 pub mod cube;
 pub mod dominosa;
 pub mod fillomino;
@@ -51,6 +52,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &binairo::Binairo,
         &bridges::Bridges,
         &calcudoku::Calcudoku,
+        &codebreaker::CodeBreaker,
         &cube::Cube,
         &dominosa::Dominosa,
         &fillomino::Fillomino,
