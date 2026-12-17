@@ -1,0 +1,1085 @@
+//! Hashiwokakero: join numbered islands with bridges.
+//!
+//! Islands sit on a grid. Two islands that see each other along a row or a
+//! column with no island between them form a *link*; a link carries 0 to
+//! `max` bridges. A bridge never crosses another and every island ends up
+//! with exactly as many bridge ends as its number, all in one network. Any
+//! network that obeys the rules wins (up to `UNIQUE_LIMIT` islands the
+//! generator also proves the answer unique).
+//!
+//! The links are derived from the island cells when a game loads, together
+//! with two lookups from a cell to the horizontal and the vertical link
+//! that runs under it, so that crossings are found in time proportional to
+//! the length of the link being changed. The game input refuses a bridge
+//! that would cross, so crossings never exist and need no counter. The
+//! number of islands whose count is off is kept up to date by every move;
+//! only when it is zero is a flood fill needed to test connectivity.
+//!
+//! Generation grows the network from one island, so all numbers come from a
+//! real solution. No two islands are ever side neighbours, so every link has
+//! at least one cell under it.
+
+use crate::game::cell_at;
+use crate::{
+    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+};
+
+pub struct Bridges;
+
+const MAX_SIDE: usize = 1500;
+const NONE: u32 = u32::MAX;
+/// Up to this many islands the generator proves the solution unique.
+const UNIQUE_LIMIT: usize = 250;
+/// Regrowth attempts while looking for a provably unique network.
+const TRIES: usize = 400;
+/// Search nodes the solver may spend on one network.
+const NODE_BUDGET: i32 = 3000;
+/// Below this many pixels per cell the board is drawn as flat samples.
+const DETAIL_SCALE: f32 = 5.0;
+/// Longest bridge the generator grows in one step.
+const MAX_STEP: usize = 10;
+
+static SPEC: [ParamSpec; 4] = [
+    ParamSpec::int("w", "Width", 4, MAX_SIDE as i64, 7),
+    ParamSpec::int("h", "Height", 4, MAX_SIDE as i64, 7),
+    ParamSpec::int("max", "Bridges per link", 1, 4, 2),
+    ParamSpec::int("islands", "Islands (% of cells)", 10, 40, 25),
+];
+
+impl Puzzle for Bridges {
+    fn id(&self) -> &'static str {
+        "bridges"
+    }
+    fn name(&self) -> &'static str {
+        "Hashiwokakero"
+    }
+    fn blurb(&self) -> &'static str {
+        "Connect the numbered islands with bridges so every island has its number of bridges and all are joined."
+    }
+    fn help(&self) -> &'static str {
+        "Left-click between two islands that face each other (or drag from one to the other) to add a bridge; \
+         after the most allowed it wraps to none. Right-click removes one. Bridges may not cross, so a click \
+         that would cross does nothing. Each island needs exactly its number of bridges and all islands must \
+         form one network. Any such network wins. Up to about 250 islands the puzzle is proved to have exactly \
+         one solution; larger boards are made from a random network and any valid answer wins. Islands turn \
+         green when their number is met and red when it is exceeded."
+    }
+    fn params(&self) -> &'static [ParamSpec] {
+        &SPEC
+    }
+    fn presets(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("7x7", "w=7,h=7,max=2,islands=25"),
+            ("10x10", "w=10,h=10,max=2,islands=25"),
+            ("15x15", "w=15,h=15,max=2,islands=25"),
+            ("25x25", "w=25,h=25,max=2,islands=25"),
+            ("50x40", "w=50,h=40,max=2,islands=25"),
+            ("300x200", "w=300,h=200,max=2,islands=25"),
+            ("1500x1000", "w=1500,h=1000,max=2,islands=25"),
+        ]
+    }
+
+    fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
+        let (w, h, max) = (p.usize("w"), p.usize("h"), p.usize("max"));
+        let target = (w * h * p.usize("islands") / 100).max(2);
+        let proving = target <= UNIQUE_LIMIT;
+        let tries = if proving { TRIES } else { 1 };
+        let mut best: Option<(Layout, Vec<u8>)> = None;
+        for _ in 0..tries {
+            let (cells, edges) = grow(w, h, max, target, rng);
+            if cells.len() < 2 {
+                continue;
+            }
+            let (lay, sol) = Layout::with_solution(w, h, max, cells, &edges);
+            let unique = !proving || Solver::new(&lay, &sol).proves_unique();
+            if unique {
+                best = Some((lay, sol));
+                break;
+            }
+            if best.is_none() {
+                best = Some((lay, sol));
+            }
+        }
+        let (lay, sol) = best.ok_or("could not grow a network")?;
+        let mut out = Writer::new();
+        out.var(w as u64);
+        out.var(h as u64);
+        out.var(max as u64);
+        out.var(lay.cells.len() as u64);
+        let mut prev = 0u32;
+        for (k, &c) in lay.cells.iter().enumerate() {
+            out.var(if k == 0 { c as u64 } else { (c - prev) as u64 });
+            prev = c;
+        }
+        out.bytes(&sol);
+        Ok(out.0)
+    }
+
+    fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
+        let mut r = Reader::new(desc);
+        let w = r.range(4, MAX_SIDE)?;
+        let h = r.range(4, MAX_SIDE)?;
+        let max = r.range(1, 4)?;
+        let n = r.range(2, w * h)?;
+        let mut cells = Vec::with_capacity(n);
+        let mut prev = 0usize;
+        for k in 0..n {
+            let c = if k == 0 { r.range(0, w * h - 1)? } else { prev + r.range(1, w * h)? };
+            if c >= w * h {
+                return Err("puzzle description is corrupt".into());
+            }
+            cells.push(c as u32);
+            prev = c;
+        }
+        let lay = Layout::build(w, h, max, cells);
+        let sol = r.take(lay.links.len())?.to_vec();
+        if sol.iter().any(|&k| k as usize > max) {
+            return Err("puzzle description is corrupt".into());
+        }
+        Ok(Session::boxed(BridgesGame::new(lay, sol)))
+    }
+}
+
+/// The islands, the links between them and the cell lookups.
+struct Layout {
+    w: usize,
+    h: usize,
+    max: usize,
+    /// Island cells, increasing.
+    cells: Vec<u32>,
+    island_at: Vec<u32>,
+    links: Vec<Link>,
+    /// Per island the link in each direction (0 right, 1 down, 2 left, 3 up).
+    nb: Vec<[u32; 4]>,
+    /// Per cell the horizontal / vertical link running under it.
+    hl: Vec<u32>,
+    vl: Vec<u32>,
+}
+
+struct Link {
+    a: u32,
+    b: u32,
+    horiz: bool,
+}
+
+impl Layout {
+    fn build(w: usize, h: usize, max: usize, cells: Vec<u32>) -> Layout {
+        let n = w * h;
+        let mut island_at = vec![NONE; n];
+        for (i, &c) in cells.iter().enumerate() {
+            island_at[c as usize] = i as u32;
+        }
+        let mut lay = Layout {
+            w,
+            h,
+            max,
+            nb: vec![[NONE; 4]; cells.len()],
+            cells,
+            island_at,
+            links: Vec::new(),
+            hl: vec![NONE; n],
+            vl: vec![NONE; n],
+        };
+        for i in 0..lay.cells.len() {
+            let c = lay.cells[i] as usize;
+            let (x, y) = (c % w, c / w);
+            // Right, then down: the first island met.
+            let mut k = c + 1;
+            while k < c - x + w && lay.island_at[k] == NONE {
+                k += 1;
+            }
+            if k < c - x + w {
+                lay.add_link(i, lay.island_at[k] as usize, true, c + 1, k, 1);
+            }
+            let mut k = c + w;
+            while k < n && lay.island_at[k] == NONE {
+                k += w;
+            }
+            if k < n {
+                lay.add_link(i, lay.island_at[k] as usize, false, c + w, k, w);
+            }
+            let _ = y;
+        }
+        lay
+    }
+
+    fn add_link(&mut self, a: usize, b: usize, horiz: bool, from: usize, to: usize, step: usize) {
+        let id = self.links.len() as u32;
+        self.links.push(Link { a: a as u32, b: b as u32, horiz });
+        let (da, db) = if horiz { (0, 2) } else { (1, 3) };
+        self.nb[a][da] = id;
+        self.nb[b][db] = id;
+        let mut k = from;
+        while k < to {
+            if horiz {
+                self.hl[k] = id;
+            } else {
+                self.vl[k] = id;
+            }
+            k += step;
+        }
+    }
+
+    /// Cells strictly between the ends of a link, as (first, step, count).
+    fn between(&self, l: usize) -> (usize, usize, usize) {
+        let lk = &self.links[l];
+        let (a, b) = (self.cells[lk.a as usize] as usize, self.cells[lk.b as usize] as usize);
+        if lk.horiz { (a + 1, 1, b - a - 1) } else { (a + self.w, self.w, (b - a) / self.w - 1) }
+    }
+
+    /// Builds the layout of grown islands, and the per-link bridge counts
+    /// from the edges (cell, cell, count) the generator made.
+    fn with_solution(
+        w: usize,
+        h: usize,
+        max: usize,
+        mut cells: Vec<u32>,
+        edges: &[(u32, u32, u8)],
+    ) -> (Layout, Vec<u8>) {
+        cells.sort_unstable();
+        let lay = Layout::build(w, h, max, cells);
+        let mut sol = vec![0u8; lay.links.len()];
+        for &(a, b, k) in edges {
+            let (a, b) = (a.min(b), a.max(b));
+            let dir = if a as usize / w == b as usize / w { 0 } else { 1 };
+            let l = lay.nb[lay.island_at[a as usize] as usize][dir];
+            sol[l as usize] = k;
+        }
+        (lay, sol)
+    }
+}
+
+fn neighbour(w: usize, h: usize, i: usize, d: usize) -> Option<usize> {
+    let (x, y) = (i % w, i / w);
+    match d {
+        0 => (x + 1 < w).then(|| i + 1),
+        1 => (y + 1 < h).then(|| i + w),
+        2 => (x > 0).then(|| i - 1),
+        _ => (y > 0).then(|| i - w),
+    }
+}
+
+/// Grows a network of islands. Returns the island cells and the bridges.
+fn grow(w: usize, h: usize, max: usize, target: usize, rng: &mut Rng) -> (Vec<u32>, Vec<(u32, u32, u8)>) {
+    // 0 free, 1 island, 2 horizontal bridge, 3 vertical bridge.
+    let mut occ = vec![0u8; w * h];
+    let mut cells = vec![rng.below(w * h) as u32];
+    occ[cells[0] as usize] = 1;
+    let mut edges = Vec::new();
+    let mut attempts = target * 40 + 200;
+    while cells.len() < target && attempts > 0 {
+        attempts -= 1;
+        let c = cells[rng.below(cells.len())] as usize;
+        let d = rng.below(4);
+        let join = rng.below(6) == 0;
+        let limit = if join { 12 } else { MAX_STEP };
+        // Walk over free cells.
+        let (mut cur, mut free, mut hit) = (c, 0usize, None);
+        while free < limit {
+            let Some(nx) = neighbour(w, h, cur, d) else { break };
+            match occ[nx] {
+                0 => {
+                    free += 1;
+                    cur = nx;
+                }
+                1 => {
+                    hit = Some(nx);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let horiz = d.is_multiple_of(2);
+        let mark = if horiz { 2 } else { 3 };
+        let k = (rng.below(max) + 1) as u8;
+        if join {
+            let Some(other) = hit.filter(|_| free >= 1) else { continue };
+            let mut p = c;
+            for _ in 0..free {
+                p = neighbour(w, h, p, d).unwrap();
+                occ[p] = mark;
+            }
+            edges.push((c as u32, other as u32, k));
+            continue;
+        }
+        if free < 2 {
+            continue;
+        }
+        let dist = 2 + rng.below(free - 1);
+        let mut path = c;
+        for _ in 0..dist {
+            path = neighbour(w, h, path, d).unwrap();
+        }
+        // The new island may touch nothing but the bridge that reaches it.
+        let back = (d + 2) % 4;
+        if (0..4).any(|e| e != back && neighbour(w, h, path, e).is_some_and(|q| occ[q] == 1)) {
+            continue;
+        }
+        let mut p = c;
+        for _ in 0..dist - 1 {
+            p = neighbour(w, h, p, d).unwrap();
+            occ[p] = mark;
+        }
+        occ[path] = 1;
+        cells.push(path as u32);
+        edges.push((c as u32, path as u32, k));
+    }
+    (cells, edges)
+}
+
+// ---------------------------------------------------------------- solver
+
+/// Deduces bridge counts per link from ranges, like a player would, with a
+/// bounded search on top.
+struct Solver<'a> {
+    lay: &'a Layout,
+    num: Vec<i32>,
+    cross: Vec<Vec<u32>>,
+}
+
+impl<'a> Solver<'a> {
+    fn new(lay: &'a Layout, sol: &[u8]) -> Self {
+        let mut num = vec![0i32; lay.cells.len()];
+        for (l, lk) in lay.links.iter().enumerate() {
+            num[lk.a as usize] += sol[l] as i32;
+            num[lk.b as usize] += sol[l] as i32;
+        }
+        let mut cross = vec![Vec::new(); lay.links.len()];
+        for (l, lk) in lay.links.iter().enumerate() {
+            if !lk.horiz {
+                continue;
+            }
+            let (first, step, count) = lay.between(l);
+            for k in 0..count {
+                let v = lay.vl[first + k * step];
+                if v != NONE {
+                    cross[l].push(v);
+                    cross[v as usize].push(l as u32);
+                }
+            }
+        }
+        Solver { lay, num, cross }
+    }
+
+    /// True when exactly one network satisfies the numbers, and the solver
+    /// found that out within its budget.
+    fn proves_unique(&self) -> bool {
+        let m = self.lay.links.len();
+        let lo = vec![0u8; m];
+        let hi = vec![self.lay.max as u8; m];
+        let (mut budget, mut found) = (NODE_BUDGET, 0);
+        let complete = self.search(lo, hi, &mut budget, &mut found, 0);
+        complete && found == 1
+    }
+
+    /// Counts solutions (up to two). False when the budget ran out.
+    fn search(&self, mut lo: Vec<u8>, mut hi: Vec<u8>, budget: &mut i32, found: &mut u32, depth: usize) -> bool {
+        *budget -= 1;
+        if *budget < 0 || depth > 60 {
+            return false;
+        }
+        if !self.propagate(&mut lo, &mut hi) {
+            return true;
+        }
+        let Some(l) = (0..lo.len()).filter(|&l| hi[l] > lo[l]).min_by_key(|&l| hi[l] - lo[l]) else {
+            *found += 1;
+            return true;
+        };
+        for v in lo[l]..=hi[l] {
+            let (mut lo2, mut hi2) = (lo.clone(), hi.clone());
+            lo2[l] = v;
+            hi2[l] = v;
+            if !self.search(lo2, hi2, budget, found, depth + 1) {
+                return false;
+            }
+            if *found >= 2 {
+                return true;
+            }
+        }
+        true
+    }
+
+    /// Tightens the ranges to a fixed point. False on a contradiction.
+    fn propagate(&self, lo: &mut [u8], hi: &mut [u8]) -> bool {
+        let lay = self.lay;
+        let n = lay.cells.len();
+        loop {
+            let mut changed = false;
+            // An island's number against what its links can still give.
+            for i in 0..n {
+                let (mut slo, mut shi) = (0i32, 0i32);
+                for &l in &lay.nb[i] {
+                    if l != NONE {
+                        slo += lo[l as usize] as i32;
+                        shi += hi[l as usize] as i32;
+                    }
+                }
+                let num = self.num[i];
+                if slo > num || shi < num {
+                    return false;
+                }
+                for &l in &lay.nb[i] {
+                    if l == NONE {
+                        continue;
+                    }
+                    let l = l as usize;
+                    let nlo = (num - (shi - hi[l] as i32)).max(lo[l] as i32);
+                    let nhi = (num - (slo - lo[l] as i32)).min(hi[l] as i32);
+                    if nlo > nhi {
+                        return false;
+                    }
+                    if nlo != lo[l] as i32 || nhi != hi[l] as i32 {
+                        lo[l] = nlo as u8;
+                        hi[l] = nhi as u8;
+                        changed = true;
+                        let _ = (slo, shi);
+                        break;
+                    }
+                }
+            }
+            // A bridge excludes everything that would cross it.
+            for l in 0..lo.len() {
+                if lo[l] > 0 {
+                    for &c in &self.cross[l] {
+                        let c = c as usize;
+                        if lo[c] > 0 {
+                            return false;
+                        }
+                        if hi[c] > 0 {
+                            hi[c] = 0;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            // Never close off a group that is not everything.
+            let mut parent: Vec<u32> = (0..n as u32).collect();
+            fn find(p: &mut [u32], mut x: u32) -> u32 {
+                while p[x as usize] != x {
+                    p[x as usize] = p[p[x as usize] as usize];
+                    x = p[x as usize];
+                }
+                x
+            }
+            for (l, lk) in lay.links.iter().enumerate() {
+                if lo[l] > 0 {
+                    let (ra, rb) = (find(&mut parent, lk.a), find(&mut parent, lk.b));
+                    if ra != rb {
+                        parent[ra as usize] = rb;
+                    }
+                }
+            }
+            let mut need = vec![0i32; n];
+            let mut size = vec![0usize; n];
+            for i in 0..n {
+                let r = find(&mut parent, i as u32) as usize;
+                size[r] += 1;
+                need[r] += self.num[i];
+            }
+            for (l, lk) in lay.links.iter().enumerate() {
+                if lo[l] > 0 {
+                    let r = find(&mut parent, lk.a) as usize;
+                    need[r] -= 2 * lo[l] as i32;
+                }
+            }
+            for r in 0..n {
+                if size[r] > 0 && size[r] < n && parent[r] as usize == r && need[r] == 0 {
+                    return false;
+                }
+            }
+            for (l, lk) in lay.links.iter().enumerate() {
+                if hi[l] > lo[l] {
+                    let (ra, rb) = (find(&mut parent, lk.a) as usize, find(&mut parent, lk.b) as usize);
+                    let (rest, merged) = if ra == rb {
+                        (need[ra] - 2, size[ra])
+                    } else {
+                        (need[ra] + need[rb] - 2, size[ra] + size[rb])
+                    };
+                    if rest == 0 && merged < n {
+                        hi[l] = lo[l];
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return true;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ game
+
+enum BMove {
+    Set(u32, u8),
+    All(Vec<u8>),
+}
+
+struct BridgesGame {
+    lay: Layout,
+    sol: Vec<u8>,
+    cnt: Vec<u8>,
+    num: Vec<u16>,
+    have: Vec<u16>,
+    /// Islands whose bridge count differs from their number.
+    bad: usize,
+    won: bool,
+    from: Option<u32>,
+}
+
+impl BridgesGame {
+    fn new(lay: Layout, sol: Vec<u8>) -> Self {
+        let n = lay.cells.len();
+        let mut num = vec![0u16; n];
+        for (l, lk) in lay.links.iter().enumerate() {
+            num[lk.a as usize] += sol[l] as u16;
+            num[lk.b as usize] += sol[l] as u16;
+        }
+        let bad = num.iter().filter(|&&v| v != 0).count();
+        BridgesGame { cnt: vec![0; sol.len()], have: vec![0; n], lay, sol, num, bad, won: false, from: None }
+    }
+
+    fn set(&mut self, l: usize, v: u8) {
+        let old = self.cnt[l];
+        if old == v {
+            return;
+        }
+        self.cnt[l] = v;
+        let (a, b) = (self.lay.links[l].a as usize, self.lay.links[l].b as usize);
+        for i in [a, b] {
+            let before = self.have[i] != self.num[i];
+            self.have[i] = self.have[i] + v as u16 - old as u16;
+            self.bad = self.bad + (self.have[i] != self.num[i]) as usize - before as usize;
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.won = self.bad == 0 && self.connected();
+    }
+
+    fn connected(&self) -> bool {
+        let n = self.lay.cells.len();
+        let mut seen = vec![false; n];
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        let mut count = 1;
+        while let Some(i) = stack.pop() {
+            for &l in &self.lay.nb[i] {
+                if l == NONE || self.cnt[l as usize] == 0 {
+                    continue;
+                }
+                let lk = &self.lay.links[l as usize];
+                let j = if lk.a as usize == i { lk.b } else { lk.a } as usize;
+                if !seen[j] {
+                    seen[j] = true;
+                    count += 1;
+                    stack.push(j);
+                }
+            }
+        }
+        count == n
+    }
+
+    fn crosses(&self, l: usize) -> bool {
+        let (first, step, count) = self.lay.between(l);
+        let other = if self.lay.links[l].horiz { &self.lay.vl } else { &self.lay.hl };
+        (0..count).any(|k| {
+            let o = other[first + k * step];
+            o != NONE && self.cnt[o as usize] > 0
+        })
+    }
+
+    /// The link under a point of a non-island cell.
+    fn link_under(&self, cell: usize, fx: f32, fy: f32) -> Option<usize> {
+        let (h, v) = (self.lay.hl[cell], self.lay.vl[cell]);
+        let pick = match (h != NONE, v != NONE) {
+            (false, false) => return None,
+            (true, false) => h,
+            (false, true) => v,
+            (true, true) => {
+                if self.cnt[h as usize] > 0 {
+                    h
+                } else if self.cnt[v as usize] > 0 {
+                    v
+                } else if (fy - 0.5).abs() <= (fx - 0.5).abs() {
+                    h
+                } else {
+                    v
+                }
+            }
+        };
+        Some(pick as usize)
+    }
+
+    fn click(&self, l: usize, button: Button) -> Act<BMove> {
+        let old = self.cnt[l];
+        let new = match button {
+            Button::Left if old as usize >= self.lay.max => 0,
+            Button::Left if self.crosses(l) => return Act::None,
+            Button::Left => old + 1,
+            Button::Right if old > 0 => old - 1,
+            _ => return Act::None,
+        };
+        Act::Move(BMove::Set(l as u32, new))
+    }
+
+    fn island_colours(&self, i: usize, t: &Theme) -> (u32, u32) {
+        use std::cmp::Ordering::*;
+        match self.have[i].cmp(&self.num[i]) {
+            Equal => (t.good, t.good_bg),
+            Greater => (t.err, t.err_bg),
+            Less => (t.ink, t.cell),
+        }
+    }
+}
+
+impl Rules for BridgesGame {
+    type Move = BMove;
+
+    fn size(&self) -> (f32, f32) {
+        (self.lay.w as f32, self.lay.h as f32)
+    }
+
+    fn input(&mut self, input: &Input) -> Act<BMove> {
+        let (w, h) = (self.lay.w, self.lay.h);
+        match *input {
+            Input::Down { x, y, button } => {
+                self.from = None;
+                if button == Button::Middle {
+                    return Act::None;
+                }
+                let Some(cell) = cell_at(x, y, w, h) else { return Act::None };
+                let isl = self.lay.island_at[cell];
+                if isl != NONE {
+                    self.from = Some(isl);
+                    return Act::None;
+                }
+                match self.link_under(cell, x.fract(), y.fract()) {
+                    Some(l) => self.click(l, button),
+                    None => Act::None,
+                }
+            }
+            Input::Up { x, y, button } => {
+                let Some(from) = self.from.take() else { return Act::None };
+                let Some(cell) = cell_at(x, y, w, h) else { return Act::None };
+                let isl = self.lay.island_at[cell];
+                let ends_here = |l: u32| {
+                    l != NONE && (self.lay.links[l as usize].a == from || self.lay.links[l as usize].b == from)
+                };
+                let link = if isl != NONE {
+                    self.lay.nb[from as usize].iter().copied().find(|&l| {
+                        l != NONE && (self.lay.links[l as usize].a == isl || self.lay.links[l as usize].b == isl)
+                    })
+                } else if ends_here(self.lay.hl[cell]) {
+                    Some(self.lay.hl[cell])
+                } else if ends_here(self.lay.vl[cell]) {
+                    Some(self.lay.vl[cell])
+                } else {
+                    None
+                };
+                match link {
+                    Some(l) if isl != from => self.click(l as usize, button),
+                    _ => Act::None,
+                }
+            }
+            _ => Act::None,
+        }
+    }
+
+    fn apply(&mut self, mv: BMove) -> BMove {
+        let inverse = match mv {
+            BMove::Set(l, v) => {
+                let old = self.cnt[l as usize];
+                self.set(l as usize, v);
+                BMove::Set(l, old)
+            }
+            BMove::All(new) => {
+                let old = std::mem::take(&mut self.cnt);
+                self.cnt = vec![0; old.len()];
+                self.have.fill(0);
+                self.bad = self.num.iter().filter(|&&v| v != 0).count();
+                for (l, &v) in new.iter().enumerate() {
+                    self.set(l, v);
+                }
+                BMove::All(old)
+            }
+        };
+        self.refresh();
+        inverse
+    }
+
+    fn solved(&self) -> bool {
+        self.won
+    }
+
+    fn solve_move(&self) -> BMove {
+        BMove::All(self.sol.clone())
+    }
+
+    fn status(&self) -> String {
+        let n = self.lay.cells.len();
+        if self.bad == 0 && !self.won {
+            format!("{} of {} islands complete, but not all joined.", n, n)
+        } else {
+            format!("{} of {} islands complete.", n - self.bad, n)
+        }
+    }
+
+    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let lay = &self.lay;
+        let (w, h) = (lay.w, lay.h);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
+        if s > 1 || v.scale < DETAIL_SCALE {
+            let q = s.div_ceil(4).max(1);
+            for y in (y0..y1).step_by(s) {
+                for x in (x0..x1).step_by(s) {
+                    let (mut island, mut bridge) = (NONE, None);
+                    for yy in (0..s).step_by(q) {
+                        for xx in (0..s).step_by(q) {
+                            let (cx, cy) = (x + xx, y + yy);
+                            if cx >= w || cy >= h {
+                                continue;
+                            }
+                            let cell = cy * w + cx;
+                            if lay.island_at[cell] != NONE {
+                                island = lay.island_at[cell];
+                            } else if bridge.is_none() {
+                                let (hl, vl) = (lay.hl[cell], lay.vl[cell]);
+                                if hl != NONE && self.cnt[hl as usize] > 0 {
+                                    bridge = Some(true);
+                                } else if vl != NONE && self.cnt[vl as usize] > 0 {
+                                    bridge = Some(false);
+                                }
+                            }
+                        }
+                    }
+                    let (fx, fy, size) = (x as f32, y as f32, s as f32);
+                    if island != NONE {
+                        c.rect(
+                            fx,
+                            fy,
+                            size.min((w - x) as f32),
+                            size.min((h - y) as f32),
+                            self.island_colours(island as usize, t).0,
+                        );
+                    } else if let Some(horiz) = bridge {
+                        if s > 1 {
+                            c.rect(fx, fy, size.min((w - x) as f32), size.min((h - y) as f32), t.ink_soft);
+                        } else if horiz {
+                            c.rect(fx, fy + 0.3, 1.0, 0.4, t.ink_soft);
+                        } else {
+                            c.rect(fx + 0.3, fy, 0.4, 1.0, t.ink_soft);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let lines = |c: &mut Canvas, horiz: bool, from: f32, to: f32, mid: f32, k: u8| {
+            for i in 0..k {
+                let off = (i as f32 - (k as f32 - 1.0) / 2.0) * 0.15;
+                if horiz {
+                    c.line(from, mid + off, to, mid + off, 0.07, t.ink);
+                } else {
+                    c.line(mid + off, from, mid + off, to, 0.07, t.ink);
+                }
+            }
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let cell = y * w + x;
+                let (fx, fy) = (x as f32, y as f32);
+                let isl = lay.island_at[cell];
+                if isl == NONE {
+                    let (hl, vl) = (lay.hl[cell], lay.vl[cell]);
+                    if hl != NONE && self.cnt[hl as usize] > 0 {
+                        lines(c, true, fx, fx + 1.0, fy + 0.5, self.cnt[hl as usize]);
+                    }
+                    if vl != NONE && self.cnt[vl as usize] > 0 {
+                        lines(c, false, fy, fy + 1.0, fx + 0.5, self.cnt[vl as usize]);
+                    }
+                } else {
+                    // Half bridges from the centre to the cell's edge.
+                    for (d, &l) in lay.nb[isl as usize].iter().enumerate() {
+                        if l == NONE || self.cnt[l as usize] == 0 {
+                            continue;
+                        }
+                        let k = self.cnt[l as usize];
+                        match d {
+                            0 => lines(c, true, fx + 0.5, fx + 1.0, fy + 0.5, k),
+                            2 => lines(c, true, fx, fx + 0.5, fy + 0.5, k),
+                            1 => lines(c, false, fy + 0.5, fy + 1.0, fx + 0.5, k),
+                            _ => lines(c, false, fy, fy + 0.5, fx + 0.5, k),
+                        }
+                    }
+                }
+            }
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let isl = lay.island_at[y * w + x];
+                if isl == NONE {
+                    continue;
+                }
+                let (ring, fill) = self.island_colours(isl as usize, t);
+                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                c.disc(cx, cy, 0.4, fill);
+                c.ring(cx, cy, 0.37, 0.07, ring);
+                if v.scale >= 9.0 {
+                    let n = self.num[isl as usize];
+                    c.num(cx, cy, if n >= 10 { 0.45 } else { 0.58 }, ring, n as u64);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{generate, load};
+
+    fn make(params: &str, seed: &str) -> (Layout, Vec<u8>) {
+        let d = generate("bridges", params, seed).unwrap();
+        let g = parse_for_test(&d);
+        (g.lay, g.sol)
+    }
+
+    pub(super) fn parse_for_test(d: &[u8]) -> BridgesGame {
+        let mut r = Reader::new(d);
+        let (w, h, max, n) = (
+            r.var().unwrap() as usize,
+            r.var().unwrap() as usize,
+            r.var().unwrap() as usize,
+            r.var().unwrap() as usize,
+        );
+        let mut cells = Vec::new();
+        let mut prev = 0;
+        for k in 0..n {
+            let v = r.var().unwrap() as u32;
+            prev = if k == 0 { v } else { prev + v };
+            cells.push(prev);
+        }
+        let lay = Layout::build(w, h, max, cells);
+        let sol = r.take(lay.links.len()).unwrap().to_vec();
+        BridgesGame::new(lay, sol)
+    }
+
+    /// Do these counts obey the rules (numbers, crossings, connectivity)?
+    fn valid(lay: &Layout, num: &[u16], cnt: &[u8]) -> bool {
+        let mut have = vec![0u16; num.len()];
+        for (l, lk) in lay.links.iter().enumerate() {
+            have[lk.a as usize] += cnt[l] as u16;
+            have[lk.b as usize] += cnt[l] as u16;
+        }
+        if have != num {
+            return false;
+        }
+        for (l, lk) in lay.links.iter().enumerate() {
+            if cnt[l] == 0 || !lk.horiz {
+                continue;
+            }
+            let (first, step, count) = lay.between(l);
+            for k in 0..count {
+                let v = lay.vl[first + k * step];
+                if v != NONE && cnt[v as usize] > 0 {
+                    return false;
+                }
+            }
+        }
+        let n = num.len();
+        let mut seen = vec![false; n];
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        while let Some(i) = stack.pop() {
+            for (l, lk) in lay.links.iter().enumerate() {
+                if cnt[l] > 0 && (lk.a as usize == i || lk.b as usize == i) {
+                    let j = if lk.a as usize == i { lk.b } else { lk.a } as usize;
+                    if !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        seen.iter().all(|&s| s)
+    }
+
+    fn brute_count(lay: &Layout, num: &[u16]) -> usize {
+        let m = lay.links.len();
+        let mut cnt = vec![0u8; m];
+        let mut total = 0;
+        loop {
+            if valid(lay, num, &cnt) {
+                total += 1;
+            }
+            let mut k = 0;
+            while k < m {
+                if cnt[k] as usize == lay.max {
+                    cnt[k] = 0;
+                    k += 1;
+                } else {
+                    cnt[k] += 1;
+                    break;
+                }
+            }
+            if k == m {
+                return total;
+            }
+        }
+    }
+
+    #[test]
+    fn solution_obeys_the_rules() {
+        for params in
+            ["w=7,h=7", "w=10,h=10,max=3", "w=15,h=9,max=1,islands=40", "w=25,h=25", "w=60,h=50,max=4,islands=10"]
+        {
+            for seed in 0..5 {
+                let g = parse_for_test(&generate("bridges", params, &format!("s{seed}")).unwrap());
+                assert!(valid(&g.lay, &g.num, &g.sol), "{params} {seed}");
+                assert!(g.sol.iter().all(|&k| k as usize <= g.lay.max));
+                // No two islands are side neighbours.
+                for &c in &g.lay.cells {
+                    let c = c as usize;
+                    assert!(c % g.lay.w + 1 == g.lay.w || g.lay.island_at[c + 1] == NONE);
+                    assert!(c + g.lay.w >= g.lay.w * g.lay.h || g.lay.island_at[c + g.lay.w] == NONE);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_boards_are_unique_by_brute_force() {
+        let mut checked = 0;
+        for params in ["w=5,h=5,max=2", "w=6,h=6,max=2", "w=7,h=5,max=3", "w=6,h=7,max=2,islands=30", "w=7,h=7"] {
+            for seed in 0..25 {
+                let (lay, sol) = make(params, &format!("u{seed}"));
+                if lay.links.len() > 13 {
+                    continue;
+                }
+                let g = BridgesGame::new(Layout::build(lay.w, lay.h, lay.max, lay.cells.clone()), sol);
+                assert_eq!(brute_count(&g.lay, &g.num), 1, "{params} u{seed}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 20, "only {checked} small boards checked");
+    }
+
+    #[test]
+    fn solver_agrees_with_brute_force_on_random_networks() {
+        // Networks that are not necessarily unique: the solver's verdict must match the count.
+        let mut rng = Rng::new(7);
+        let (mut uniq, mut multi) = (0, 0);
+        for _ in 0..300 {
+            let (cells, edges) = grow(6, 6, 2, 7, &mut rng);
+            if cells.len() < 2 {
+                continue;
+            }
+            let (lay, sol) = Layout::with_solution(6, 6, 2, cells, &edges);
+            if lay.links.len() > 12 {
+                continue;
+            }
+            let solver = Solver::new(&lay, &sol);
+            let num: Vec<u16> = solver.num.iter().map(|&v| v as u16).collect();
+            let count = brute_count(&lay, &num);
+            assert!(count >= 1);
+            assert_eq!(solver.proves_unique(), count == 1);
+            if count == 1 { uniq += 1 } else { multi += 1 }
+        }
+        assert!(uniq > 5 && multi > 5, "{uniq} {multi}");
+    }
+
+    fn click_link(game: &mut dyn Game, lay: &Layout, l: usize, button: Button) {
+        let (first, step, count) = lay.between(l);
+        let cell = first + (count / 2) * step;
+        let (x, y) = ((cell % lay.w) as f32 + 0.5, (cell / lay.w) as f32 + 0.5);
+        // Near the line of the link, so a cell shared with a crossing link is read right.
+        let (x, y) = if lay.links[l].horiz { (x - 0.4, y) } else { (x, y - 0.4) };
+        game.input(&Input::Down { x, y, button });
+        game.input(&Input::Up { x, y, button });
+    }
+
+    #[test]
+    fn clicking_the_solution_wins_and_two_groups_do_not() {
+        for seed in 0..10 {
+            let d = generate("bridges", "w=10,h=10", &format!("c{seed}")).unwrap();
+            let g = parse_for_test(&d);
+            let mut game = load("bridges", &d).unwrap();
+            assert!(!game.solved());
+            for (l, &k) in g.sol.iter().enumerate() {
+                for _ in 0..k {
+                    click_link(&mut *game, &g.lay, l, Button::Left);
+                }
+            }
+            assert!(game.solved(), "seed {seed}");
+            assert!(game.status().starts_with(&format!("{n} of {n}", n = g.lay.cells.len())));
+            // One bridge more or less breaks it; a right click takes it back.
+            let l = g.sol.iter().position(|&k| k > 0).unwrap();
+            click_link(&mut *game, &g.lay, l, Button::Right);
+            assert!(!game.solved());
+            click_link(&mut *game, &g.lay, l, Button::Left);
+            assert!(game.solved());
+        }
+    }
+
+    #[test]
+    fn all_met_but_two_groups_is_not_a_win() {
+        // Islands at the corners of a rectangle; links 0: top, 1: left, 2: right, 3: bottom.
+        let cells = vec![0, 3, 21, 24];
+        let mut two = BridgesGame::new(Layout::build(7, 4, 2, cells.clone()), vec![1, 0, 0, 1]);
+        for l in [0, 3] {
+            two.apply(BMove::Set(l, 1));
+        }
+        assert_eq!(two.bad, 0);
+        assert!(!two.solved(), "two separate pairs");
+        let mut ring = BridgesGame::new(Layout::build(7, 4, 2, cells), vec![1; 4]);
+        for l in 0..4 {
+            assert!(!ring.solved());
+            ring.apply(BMove::Set(l, 1));
+        }
+        assert!(ring.solved());
+    }
+
+    #[test]
+    fn crossing_clicks_do_nothing() {
+        let lay = Layout::build(5, 5, 2, vec![2, 10, 14, 22]);
+        // Horizontal 10-14 crosses vertical 2-22 at cell 12.
+        let mut g = BridgesGame::new(lay, vec![0; 2]);
+        let h = g.lay.nb[1][0] as usize;
+        let v = g.lay.nb[0][1] as usize;
+        assert!(g.lay.links[h].horiz && !g.lay.links[v].horiz);
+        g.apply(BMove::Set(v as u32, 1));
+        assert!(matches!(g.click(h, Button::Left), Act::None));
+        g.apply(BMove::Set(v as u32, 0));
+        assert!(matches!(g.click(h, Button::Left), Act::Move(_)));
+    }
+
+    #[test]
+    fn largest_preset_generates_and_loads() {
+        let t = std::time::Instant::now();
+        let d = generate("bridges", "w=1500,h=1000,max=2,islands=25", "big").unwrap();
+        let mut game = load("bridges", &d).unwrap();
+        assert!(game.solve() && game.solved());
+        eprintln!("1500x1000 took {:?}", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use crate::generate;
+
+    #[test]
+    fn generated_boards_up_to_the_limit_are_proved_unique() {
+        for params in ["w=7,h=7", "w=10,h=10", "w=15,h=15", "w=25,h=25", "w=12,h=12,max=3,islands=30", "w=9,h=9,max=1"]
+        {
+            for seed in 0..6 {
+                let d = generate("bridges", params, &format!("p{seed}")).unwrap();
+                let g = tests::parse_for_test(&d);
+                let solver = Solver::new(&g.lay, &g.sol);
+                assert!(solver.proves_unique(), "{params} p{seed}: {} islands", g.lay.cells.len());
+            }
+        }
+    }
+}
