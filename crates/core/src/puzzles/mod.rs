@@ -10,6 +10,7 @@ pub mod mines;
 pub mod nonogram;
 pub mod pipes;
 pub mod sliding;
+pub mod slither;
 pub mod sudoku;
 
 /// Every puzzle in the collection, in menu order.
@@ -25,6 +26,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &nonogram::Nonogram,
         &pipes::Pipes,
         &sliding::Sliding,
+        &slither::Slither,
         &sudoku::Sudoku,
     ]
 }
