@@ -25,6 +25,7 @@ pub mod nonogram;
 pub mod pegs;
 pub mod pipes;
 pub mod rowshift;
+pub mod samegame;
 pub mod shikaku;
 pub mod skyscrapers;
 pub mod slants;
@@ -64,6 +65,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &pegs::Pegs,
         &pipes::Pipes,
         &rowshift::RowShift,
+        &samegame::SameGame,
         &shikaku::Shikaku,
         &skyscrapers::Skyscrapers,
         &slants::Slants,
