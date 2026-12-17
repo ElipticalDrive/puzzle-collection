@@ -24,6 +24,7 @@ pub mod heyawake;
 pub mod hitori;
 pub mod kakurasu;
 pub mod kakuro;
+pub mod killer;
 pub mod kurodoko;
 pub mod lights;
 pub mod lits;
@@ -86,6 +87,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &hitori::Hitori,
         &kakurasu::Kakurasu,
         &kakuro::Kakuro,
+        &killer::Killer,
         &kurodoko::Kurodoko,
         &lights::Lights,
         &lits::Lits,
