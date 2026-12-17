@@ -16,6 +16,7 @@ pub mod mines;
 pub mod nonogram;
 pub mod pipes;
 pub mod shikaku;
+pub mod skyscrapers;
 pub mod sliding;
 pub mod slither;
 pub mod sudoku;
@@ -39,6 +40,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &nonogram::Nonogram,
         &pipes::Pipes,
         &shikaku::Shikaku,
+        &skyscrapers::Skyscrapers,
         &sliding::Sliding,
         &slither::Slither,
         &sudoku::Sudoku,
