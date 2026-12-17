@@ -1,0 +1,1916 @@
+//! Yajilin: shade some cells and draw one closed loop through the centres of
+//! all the others. Shaded cells never touch by a side; a clue cell's number
+//! says how many shaded cells lie in its arrow's direction. Clue cells are
+//! neither shaded nor on the loop.
+//!
+//! Generation:
+//! 1. The loop is the outline of a random set of the squares between cell
+//!    centres, kept a disc: a square joins (or leaves) only where what the
+//!    set (or the rest of the plane) touches of its outline is one stretch
+//!    holding at least one side, so the outline stays one simple loop.
+//!    Squares touching the set by one side go first, which makes thin
+//!    branches whose outline passes nearly every cell; if more than a third
+//!    of the cells are off the loop, any square bringing cells onto it is
+//!    added. Then branch tips are clipped, first where no cell nearby is off
+//!    the loop, until about a quarter of the cells are off it.
+//! 2. Cells off the loop, in random order: shaded if no neighbour is shaded,
+//!    else a clue. Each clue looks the way that tells the most (the fewest
+//!    shadings of that line agree with its count).
+//! 3. Up to [`SOLVE_LIMIT`] cells a solver proves the answer unique (cells:
+//!    shaded / loop / unknown, edges: line / no line / unknown; clue counts
+//!    along a line, shaded cells' neighbours are loop, loop cells have two
+//!    lines, no loop closes early, every row and column cut is crossed an
+//!    even number of times; then a bounded look-ahead of one assumption).
+//!    Where it stalls, shaded cells become clues looking at undecided cells,
+//!    and squares near cells whose lines are undecided are toggled so that
+//!    some cells leave the loop; then it runs again, a bounded number of
+//!    rounds, else a new board. Larger boards accept any valid answer.
+//!
+//! Winning is by the rules: counters of clues whose count is off, of
+//! touching shaded pairs and of cells that are neither shaded nor crossed by
+//! two lines. Only when the last is zero is the loop walked.
+
+use crate::{
+    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+};
+
+pub struct Yajilin;
+
+const MIN_SIDE: usize = 4;
+const MAX_SIDE: usize = 600;
+/// Up to this many cells the answer is proven unique.
+const SOLVE_LIMIT: usize = 1600;
+/// Look-ahead work per proof, in solver steps per cell.
+const STEPS_PER_CELL: u64 = 3000;
+/// Whole boards tried before an unproven one is accepted.
+const ATTEMPTS: usize = 40;
+/// Rounds of adding clues and reshaping the loop per board.
+const ROUNDS: usize = 60;
+/// Below this many pixels per cell the board is drawn as flat samples.
+const DETAIL_SCALE: f32 = 5.0;
+
+static SPEC: [ParamSpec; 2] = [
+    ParamSpec::int("w", "Width", MIN_SIDE as i64, MAX_SIDE as i64, 7),
+    ParamSpec::int("h", "Height", MIN_SIDE as i64, MAX_SIDE as i64, 7),
+];
+
+// Solution cell kinds; a clue is `CLUE + direction`.
+const LOOP_CELL: u8 = 0;
+const SHADED: u8 = 1;
+const CLUE: u8 = 2;
+
+// Edge states (solver and play).
+const UNK: u8 = 0;
+const YES: u8 = 1;
+const NO: u8 = 2;
+// Solver cell states (UNK as above).
+const SH: u8 = 1;
+const LP: u8 = 2;
+const CL: u8 = 3;
+
+/// Directions: right, down, left, up.
+const DIRS: [(isize, isize); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+
+/// The edge id and the neighbour on side `d` of cell `i`, if inside the grid.
+/// The right edge of `i` is `2i`, its down edge `2i + 1`.
+fn side(w: usize, h: usize, i: usize, d: usize) -> Option<(usize, usize)> {
+    let (x, y) = (i % w, i / w);
+    match d {
+        0 if x + 1 < w => Some((2 * i, i + 1)),
+        1 if y + 1 < h => Some((2 * i + 1, i + w)),
+        2 if x > 0 => Some((2 * (i - 1), i - 1)),
+        3 if y > 0 => Some((2 * (i - w) + 1, i - w)),
+        _ => None,
+    }
+}
+
+/// The two cells of edge `e`.
+fn ends(w: usize, e: usize) -> (usize, usize) {
+    let i = e / 2;
+    (i, if e & 1 == 0 { i + 1 } else { i + w })
+}
+
+fn edge_exists(w: usize, h: usize, e: usize) -> bool {
+    let i = e / 2;
+    if e & 1 == 0 { i % w + 1 < w } else { i / w + 1 < h }
+}
+
+/// The cells a clue at `i` looking in direction `d` sees, nearest first.
+fn ray(w: usize, h: usize, i: usize, d: usize) -> impl Iterator<Item = usize> {
+    let (dx, dy) = DIRS[d];
+    let (mut x, mut y) = ((i % w) as isize, (i / w) as isize);
+    std::iter::from_fn(move || {
+        x += dx;
+        y += dy;
+        (x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h).then(|| y as usize * w + x as usize)
+    })
+}
+
+fn is_clue(k: u8) -> bool {
+    k >= CLUE
+}
+
+impl Puzzle for Yajilin {
+    fn id(&self) -> &'static str {
+        "yajilin"
+    }
+    fn name(&self) -> &'static str {
+        "Yajilin"
+    }
+    fn blurb(&self) -> &'static str {
+        "Shade cells that never touch and draw one loop through all the other cells; \
+         each arrow clue counts the shaded cells in its direction."
+    }
+    fn help(&self) -> &'static str {
+        "Click a cell to shade it (again to clear it); right-click it to mark it as not shaded. \
+         Click the border between two cells to draw a line across it, right-click it to mark \"no line\"; \
+         drag from cell to cell to draw the loop (dragging over lines removes them). \
+         Shaded cells may not touch by a side, every other white cell is visited once by a single closed loop, \
+         and a clue counts the shaded cells in its arrow's direction. \
+         Boards up to 1600 cells (40x40) have exactly one solution, found by deduction with some looking ahead; \
+         on larger boards any answer that keeps the rules wins."
+    }
+    fn params(&self) -> &'static [ParamSpec] {
+        &SPEC
+    }
+    fn presets(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("6x6", "w=6,h=6"),
+            ("7x7", "w=7,h=7"),
+            ("10x10", "w=10,h=10"),
+            ("14x12", "w=14,h=12"),
+            ("25x20", "w=25,h=20"),
+            ("100x70", "w=100,h=70"),
+            ("600x400", "w=600,h=400"),
+        ]
+    }
+
+    fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
+        let (w, h) = (p.usize("w"), p.usize("h"));
+        let (kind, sol) = make_board(w, h, rng);
+        let mut out = Writer::new();
+        out.var(w as u64);
+        out.var(h as u64);
+        for i in 0..w * h {
+            let mut b = kind[i];
+            if sol[2 * i] == YES {
+                b |= 8;
+            }
+            if sol[2 * i + 1] == YES {
+                b |= 16;
+            }
+            out.u8(b);
+        }
+        Ok(out.0)
+    }
+
+    fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
+        Ok(Session::boxed(parse(desc)?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generation
+
+/// A board: per cell its kind, per edge YES or UNK.
+fn make_board(w: usize, h: usize, rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
+    let n = w * h;
+    let tables = InfoTables::new(w.max(h));
+    let mut last = None;
+    for _ in 0..ATTEMPTS {
+        let blob = Blob::grow(w, h, rng);
+        let mut kind = vec![LOOP_CELL; n];
+        let mut off: Vec<usize> = (0..n).filter(|&i| !blob.on_loop(i)).collect();
+        rng.shuffle(&mut off);
+        for &i in &off {
+            kind[i] = CLUE;
+        }
+        for &i in &off {
+            mark_off(w, h, &mut kind, i, &tables, rng);
+        }
+        let mut blob = blob;
+        if n > SOLVE_LIMIT {
+            return (kind, blob.edges());
+        }
+        for _ in 0..ROUNDS {
+            let want = clue_counts(w, h, &kind);
+            let (cell, edge) = {
+                let mut s = Solver::new(w, h, &kind, &want);
+                if s.solve(STEPS_PER_CELL * n as u64) {
+                    return (kind, blob.edges());
+                }
+                (s.cell, s.edge)
+            };
+            let clued = add_clues(w, h, &mut kind, &cell, &tables, rng);
+            if !reshape(&mut blob, &mut kind, &cell, &edge, &tables, rng) && !clued {
+                break;
+            }
+        }
+        last = Some((kind, blob.edges()));
+    }
+    last.expect("at least one attempt")
+}
+
+/// Kind for a cell that has just left the loop: shaded if no neighbour is,
+/// else a clue looking the most telling way.
+fn mark_off(w: usize, h: usize, kind: &mut [u8], i: usize, t: &InfoTables, rng: &mut Rng) {
+    let touching = (0..4).any(|d| side(w, h, i, d).is_some_and(|(_, j)| kind[j] == SHADED));
+    if touching {
+        kind[i] = CLUE;
+        kind[i] = CLUE + best_direction(w, h, kind, i, t, rng);
+    } else {
+        kind[i] = SHADED;
+    }
+}
+
+/// Turn some shaded cells into clues that look at cells the solver could
+/// not decide. False if none could be added.
+fn add_clues(w: usize, h: usize, kind: &mut [u8], state: &[u8], t: &InfoTables, rng: &mut Rng) -> bool {
+    let n = w * h;
+    let mut open: Vec<usize> = (0..n).filter(|&i| state[i] == UNK).collect();
+    rng.shuffle(&mut open);
+    let mut added = 0;
+    for &u in open.iter().take(1 + open.len() / 10) {
+        if kind[u] == SHADED && rng.below(2) == 0 {
+            // An undecided shaded cell becomes a clue itself.
+            kind[u] = CLUE;
+            kind[u] = CLUE + best_direction(w, h, kind, u, t, rng);
+            added += 1;
+            continue;
+        }
+        // A shaded cell in the same row or column, looking at it.
+        let mut cands: Vec<(usize, u8)> = Vec::new();
+        for d in 0..4 {
+            for j in ray(w, h, u, d) {
+                if kind[j] == SHADED {
+                    cands.push((j, ((d + 2) % 4) as u8));
+                }
+            }
+        }
+        if cands.is_empty() {
+            continue;
+        }
+        let (j, d) = cands[rng.below(cands.len())];
+        kind[j] = CLUE + d;
+        added += 1;
+    }
+    added > 0
+}
+
+/// Where the loop's course is undecided, change the loop nearby so that
+/// some cells leave it. False if nothing could be changed.
+fn reshape(blob: &mut Blob, kind: &mut [u8], cell: &[u8], edge: &[u8], t: &InfoTables, rng: &mut Rng) -> bool {
+    let (w, h) = (blob.w, blob.h);
+    let n = w * h;
+    let mut open: Vec<usize> = (0..n)
+        .filter(|&i| cell[i] == LP && (0..4).any(|d| side(w, h, i, d).is_some_and(|(e, _)| edge[e] == UNK)))
+        .collect();
+    rng.shuffle(&mut open);
+    let mut changed = 0;
+    for &u in open.iter().take(1 + open.len() / 6) {
+        let (ux, uy) = ((u % w) as isize, (u / w) as isize);
+        let mut cands = Vec::new();
+        for sy in uy - 2..=uy + 1 {
+            for sx in ux - 2..=ux + 1 {
+                if sx < 0 || sy < 0 || sx as usize >= blob.sw || sy as usize >= blob.sh {
+                    continue;
+                }
+                let q = sy as usize * blob.sw + sx as usize;
+                if blob.fits(sx, sy).is_some() && blob.frees(q) {
+                    cands.push(q);
+                }
+            }
+        }
+        if cands.is_empty() {
+            continue;
+        }
+        let q = cands[rng.below(cands.len())];
+        let corners = blob.corners(q);
+        let before: Vec<bool> = corners.iter().map(|&c| blob.on_loop(c)).collect();
+        blob.toggle(q);
+        for (k, &c) in corners.iter().enumerate() {
+            match (before[k], blob.on_loop(c)) {
+                (true, false) => mark_off(w, h, kind, c, t, rng),
+                (false, true) => kind[c] = LOOP_CELL,
+                _ => {}
+            }
+        }
+        changed += 1;
+    }
+    changed > 0
+}
+
+/// A set of the squares between cell centres (square (x, y) has the
+/// centres of cells (x, y) and (x + 1, y + 1) as corners). It is kept a
+/// disc, so its outline is one simple loop through cell centres.
+struct Blob {
+    w: usize,
+    h: usize,
+    sw: usize,
+    sh: usize,
+    ins: Vec<bool>,
+    /// Squares in the set around each cell centre: the cell is on the loop
+    /// when this is 1 to 3.
+    around: Vec<u8>,
+    /// Cells off the loop.
+    off: usize,
+}
+
+impl Blob {
+    fn get(&self, x: isize, y: isize) -> bool {
+        x >= 0
+            && y >= 0
+            && (x as usize) < self.sw
+            && (y as usize) < self.sh
+            && self.ins[y as usize * self.sw + x as usize]
+    }
+
+    /// Whether square (x, y) may join (or leave) the set with the set
+    /// staying a disc and its outline simple: what the set (or, to leave,
+    /// the rest of the plane) touches of the square's outline is one stretch
+    /// holding at least one side and not all of it. Returns the number of
+    /// the square's sides the set touches.
+    fn fits(&self, x: isize, y: isize) -> Option<usize> {
+        let want = !self.get(x, y);
+        let g = |dx: isize, dy: isize| self.get(x + dx, y + dy) == want;
+        let (top, right, bottom, left) = (g(0, -1), g(1, 0), g(0, 1), g(-1, 0));
+        let ring = [
+            top || left || g(-1, -1),
+            top,
+            top || right || g(1, -1),
+            right,
+            right || bottom || g(1, 1),
+            bottom,
+            bottom || left || g(-1, 1),
+            left,
+        ];
+        let sides = [top, right, bottom, left].iter().filter(|&&b| b).count();
+        let starts = (0..8).filter(|&k| ring[k] && !ring[(k + 7) % 8]).count();
+        (sides > 0 && starts == 1).then_some(if want { sides } else { 4 - sides })
+    }
+
+    fn corners(&self, q: usize) -> [usize; 4] {
+        let (x, y, w) = (q % self.sw, q / self.sw, self.w);
+        [y * w + x, y * w + x + 1, (y + 1) * w + x, (y + 1) * w + x + 1]
+    }
+
+    fn on_loop(&self, c: usize) -> bool {
+        (1..4).contains(&self.around[c])
+    }
+
+    /// Whether toggling square `q` takes some cell off the loop.
+    fn frees(&self, q: usize) -> bool {
+        let t = if self.ins[q] { 1 } else { 3 };
+        self.corners(q).iter().any(|&c| self.around[c] == t)
+    }
+
+    fn toggle(&mut self, q: usize) {
+        let add = !self.ins[q];
+        self.ins[q] = add;
+        for c in self.corners(q) {
+            let before = self.on_loop(c);
+            if add {
+                self.around[c] += 1;
+            } else {
+                self.around[c] -= 1;
+            }
+            match (before, self.on_loop(c)) {
+                (true, false) => self.off += 1,
+                (false, true) => self.off -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn neighbours(&self, q: usize, out: &mut Vec<u32>) {
+        let (x, y, sw) = (q % self.sw, q / self.sw, self.sw);
+        if x > 0 {
+            out.push((q - 1) as u32);
+        }
+        if x + 1 < sw {
+            out.push((q + 1) as u32);
+        }
+        if y > 0 {
+            out.push((q - sw) as u32);
+        }
+        if y + 1 < self.sh {
+            out.push((q + sw) as u32);
+        }
+    }
+
+    /// Grow a random disc whose outline passes through most cells, with
+    /// about a quarter of them (scattered) off it.
+    fn grow(w: usize, h: usize, rng: &mut Rng) -> Blob {
+        let (sw, sh) = (w - 1, h - 1);
+        let n = w * h;
+        let mut b = Blob { w, h, sw, sh, ins: vec![false; sw * sh], around: vec![0; n], off: n };
+        let start = rng.below(sw * sh);
+        b.toggle(start);
+        let mut frontier = Vec::new();
+        b.neighbours(start, &mut frontier);
+        // Thin growth: squares touching by one side only. A square that
+        // fails never passes later, as the set only grows.
+        while !frontier.is_empty() {
+            let f = rng.below(frontier.len());
+            let q = frontier.swap_remove(f) as usize;
+            if b.ins[q] || b.fits((q % sw) as isize, (q / sw) as isize) != Some(1) {
+                continue;
+            }
+            b.toggle(q);
+            b.neighbours(q, &mut frontier);
+        }
+        // Then any square that brings cells onto the loop, while too many are off.
+        let mut order: Vec<u32> = (0..(sw * sh) as u32).collect();
+        while b.off * 3 > n {
+            rng.shuffle(&mut order);
+            let mut added = false;
+            for &q in &order {
+                let q = q as usize;
+                if b.off * 3 <= n {
+                    break;
+                }
+                if b.ins[q] || b.fits((q % sw) as isize, (q / sw) as isize).is_none() {
+                    continue;
+                }
+                let gain: isize =
+                    b.corners(q).iter().map(|&c| (b.around[c] == 0) as isize - (b.around[c] == 3) as isize).sum();
+                if gain > 0 {
+                    b.toggle(q);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        // Thin growth leaves almost every cell on the loop, in solid blocks
+        // the loop could cross many ways. Clip branch tips (squares held by
+        // one side), each freeing two touching cells, first where no cell
+        // nearby is off the loop yet, until about a quarter are off it.
+        let target = n / 4;
+        for radius in [2isize, 1, 0] {
+            rng.shuffle(&mut order);
+            for &q in &order {
+                if b.off >= target {
+                    break;
+                }
+                let q = q as usize;
+                if !b.ins[q] || b.fits((q % sw) as isize, (q / sw) as isize) != Some(1) {
+                    continue;
+                }
+                let freed: Vec<usize> = b.corners(q).into_iter().filter(|&c| b.around[c] == 1).collect();
+                let lonely = freed.iter().all(|&c| {
+                    let (cx, cy) = ((c % w) as isize, (c / w) as isize);
+                    (cy - radius..=cy + radius).all(|y| {
+                        (cx - radius..=cx + radius).all(|x| {
+                            x < 0 || y < 0 || x as usize >= w || y as usize >= h || {
+                                let k = y as usize * w + x as usize;
+                                freed.contains(&k) || b.on_loop(k)
+                            }
+                        })
+                    })
+                });
+                if lonely {
+                    b.toggle(q);
+                }
+            }
+            if b.off >= target {
+                break;
+            }
+        }
+        b
+    }
+
+    /// The loop: edges with exactly one set square beside them.
+    fn edges(&self) -> Vec<u8> {
+        let (w, h) = (self.w, self.h);
+        let mut sol = vec![UNK; 2 * w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (xi, yi) = (x as isize, y as isize);
+                if x + 1 < w && self.get(xi, yi - 1) != self.get(xi, yi) {
+                    sol[2 * i] = YES;
+                }
+                if y + 1 < h && self.get(xi - 1, yi) != self.get(xi, yi) {
+                    sol[2 * i + 1] = YES;
+                }
+            }
+        }
+        sol
+    }
+}
+
+/// Logarithms for how much a count tells about a line.
+struct InfoTables {
+    /// ln of the number of ways to shade a line of `len` cells with no two touching.
+    ln_free: Vec<f64>,
+    ln_fact: Vec<f64>,
+}
+
+impl InfoTables {
+    fn new(max: usize) -> InfoTables {
+        let mut ln_free = Vec::with_capacity(max + 3);
+        let (mut a, mut b) = (1.0f64, 2.0f64);
+        for _ in 0..max + 3 {
+            ln_free.push(a.ln());
+            (a, b) = (b, a + b);
+        }
+        let mut ln_fact = vec![0.0f64; max + 3];
+        for k in 1..max + 3 {
+            ln_fact[k] = ln_fact[k - 1] + (k as f64).ln();
+        }
+        InfoTables { ln_free, ln_fact }
+    }
+
+    /// ln(possible shadings) - ln(shadings with `k` shaded) for a line of `len`.
+    fn info(&self, len: usize, k: usize) -> f64 {
+        let m = (len + 1).saturating_sub(k);
+        let ln_with = if k > m { 0.0 } else { self.ln_fact[m] - self.ln_fact[k] - self.ln_fact[m - k] };
+        self.ln_free[len] - ln_with
+    }
+}
+
+/// The direction (among those with cells) whose count tells the most.
+fn best_direction(w: usize, h: usize, kind: &[u8], i: usize, t: &InfoTables, rng: &mut Rng) -> u8 {
+    let mut best = Vec::with_capacity(4);
+    let mut top = f64::NEG_INFINITY;
+    for d in 0..4 {
+        let (mut len, mut k) = (0, 0);
+        for j in ray(w, h, i, d) {
+            len += 1;
+            k += (kind[j] == SHADED) as usize;
+        }
+        if len == 0 {
+            continue;
+        }
+        let v = t.info(len, k);
+        if v > top + 1e-9 {
+            top = v;
+            best.clear();
+        }
+        if v > top - 1e-9 {
+            best.push(d as u8);
+        }
+    }
+    best[rng.below(best.len())]
+}
+
+/// Each clue's number (0 for other cells), from prefix sums of the shading.
+fn clue_counts(w: usize, h: usize, kind: &[u8]) -> Vec<u32> {
+    let n = w * h;
+    // Shaded cells before x in row y, and before y in column x.
+    let mut row = vec![0u32; (w + 1) * h];
+    let mut col = vec![0u32; (h + 1) * w];
+    for y in 0..h {
+        for x in 0..w {
+            let s = (kind[y * w + x] == SHADED) as u32;
+            row[y * (w + 1) + x + 1] = row[y * (w + 1) + x] + s;
+            col[x * (h + 1) + y + 1] = col[x * (h + 1) + y] + s;
+        }
+    }
+    let mut want = vec![0u32; n];
+    for i in 0..n {
+        if !is_clue(kind[i]) {
+            continue;
+        }
+        let (x, y) = (i % w, i / w);
+        let r = &row[y * (w + 1)..(y + 1) * (w + 1)];
+        let c = &col[x * (h + 1)..(x + 1) * (h + 1)];
+        want[i] = match kind[i] - CLUE {
+            0 => r[w] - r[x + 1],
+            1 => c[h] - c[y + 1],
+            2 => r[x],
+            _ => c[y],
+        };
+    }
+    want
+}
+
+// ---------------------------------------------------------------------------
+// Solver
+
+type Res = Result<(), ()>;
+
+enum Undo {
+    Cell(u32),
+    Edge(u32),
+    End(u32, u32, u32),
+}
+
+struct Solver<'a> {
+    w: usize,
+    h: usize,
+    kind: &'a [u8],
+    want: &'a [u32],
+    cell: Vec<u8>,
+    edge: Vec<u8>,
+    /// Lines at each cell.
+    yes: Vec<u8>,
+    /// At a fragment's end cell: the other end and the fragment's line count.
+    end: Vec<u32>,
+    flen: Vec<u32>,
+    unk_cells: usize,
+    lp_cells: usize,
+    yes_total: usize,
+    /// Clue cells looking along each row (left/right) and column (up/down).
+    row_clues: Vec<Vec<u32>>,
+    col_clues: Vec<Vec<u32>>,
+    trail: Vec<Undo>,
+    /// Work: cells `i`, clues `n + i`.
+    queue: Vec<u32>,
+    /// Clue and cut work, done when `queue` is empty (each scans a line).
+    slow: Vec<u32>,
+    queued: Vec<bool>,
+    steps: u64,
+    scratch: Vec<usize>,
+}
+
+impl<'a> Solver<'a> {
+    fn new(w: usize, h: usize, kind: &'a [u8], want: &'a [u32]) -> Solver<'a> {
+        let n = w * h;
+        let mut s = Solver {
+            w,
+            h,
+            kind,
+            want,
+            cell: vec![UNK; n],
+            edge: vec![UNK; 2 * n],
+            yes: vec![0; n],
+            end: vec![0; n],
+            flen: vec![0; n],
+            unk_cells: 0,
+            lp_cells: 0,
+            yes_total: 0,
+            row_clues: vec![Vec::new(); h],
+            col_clues: vec![Vec::new(); w],
+            trail: Vec::new(),
+            queue: Vec::new(),
+            slow: Vec::new(),
+            queued: vec![false; 2 * n + w + h],
+            steps: 0,
+            scratch: Vec::new(),
+        };
+        for (i, &k) in kind.iter().enumerate() {
+            if is_clue(k) {
+                s.cell[i] = CL;
+                if (k - CLUE).is_multiple_of(2) {
+                    s.row_clues[i / w].push(i as u32);
+                } else {
+                    s.col_clues[i % w].push(i as u32);
+                }
+            } else {
+                s.unk_cells += 1;
+            }
+        }
+        for e in 0..2 * n {
+            let (a, b) = ends(w, e);
+            if !edge_exists(w, h, e) || is_clue(kind[a]) || is_clue(kind[b]) {
+                s.edge[e] = NO;
+            }
+        }
+        for (i, &k) in kind.iter().enumerate() {
+            s.push(i);
+            if is_clue(k) {
+                s.push(n + i);
+            }
+        }
+        for k in 0..w + h - 2 {
+            s.push(2 * n + k);
+        }
+        s
+    }
+
+    fn push(&mut self, q: usize) {
+        if !self.queued[q] {
+            self.queued[q] = true;
+            if q < self.w * self.h {
+                self.queue.push(q as u32);
+            } else {
+                self.slow.push(q as u32);
+            }
+        }
+    }
+
+    /// Queue the clues that see cell `i`.
+    fn push_clues(&mut self, i: usize) {
+        let (w, n) = (self.w, self.w * self.h);
+        let (x, y) = (i % w, i / w);
+        for k in 0..self.row_clues[y].len() {
+            let c = self.row_clues[y][k] as usize;
+            let cx = c % w;
+            let d = self.kind[c] - CLUE;
+            if (d == 0 && cx < x) || (d == 2 && cx > x) {
+                self.push(n + c);
+            }
+        }
+        for k in 0..self.col_clues[x].len() {
+            let c = self.col_clues[x][k] as usize;
+            let cy = c / w;
+            let d = self.kind[c] - CLUE;
+            if (d == 1 && cy < y) || (d == 3 && cy > y) {
+                self.push(n + c);
+            }
+        }
+    }
+
+    fn set_cell(&mut self, i: usize, v: u8) -> Res {
+        let cur = self.cell[i];
+        if cur == v {
+            return Ok(());
+        }
+        if cur != UNK {
+            return Err(());
+        }
+        self.trail.push(Undo::Cell(i as u32));
+        self.cell[i] = v;
+        self.unk_cells -= 1;
+        if v == LP {
+            self.lp_cells += 1;
+        }
+        self.push(i);
+        for d in 0..4 {
+            if let Some((_, j)) = side(self.w, self.h, i, d) {
+                self.push(j);
+            }
+        }
+        self.push_clues(i);
+        Ok(())
+    }
+
+    fn set_edge(&mut self, e: usize, v: u8) -> Res {
+        let cur = self.edge[e];
+        if cur == v {
+            return Ok(());
+        }
+        if cur != UNK {
+            return Err(());
+        }
+        let (a, b) = ends(self.w, e);
+        if v == NO {
+            self.trail.push(Undo::Edge(e as u32));
+            self.edge[e] = NO;
+            self.push(a);
+            self.push(b);
+            self.push_cut(e);
+            return Ok(());
+        }
+        if self.yes[a] >= 2 || self.yes[b] >= 2 || self.cell[a] == SH || self.cell[b] == SH {
+            return Err(());
+        }
+        let (ea, la) = if self.yes[a] == 0 { (a, 0) } else { (self.end[a] as usize, self.flen[a]) };
+        let (eb, lb) = if self.yes[b] == 0 { (b, 0) } else { (self.end[b] as usize, self.flen[b]) };
+        self.trail.push(Undo::Edge(e as u32));
+        self.edge[e] = YES;
+        self.yes[a] += 1;
+        self.yes[b] += 1;
+        self.yes_total += 1;
+        self.push(a);
+        self.push(b);
+        self.push_cut(e);
+        if ea == b {
+            // The loop closes: it must hold every line, and every cell off
+            // it is shaded.
+            if self.yes_total != la as usize + 1 {
+                return Err(());
+            }
+            for i in 0..self.w * self.h {
+                if self.cell[i] == CL {
+                    continue;
+                }
+                if self.yes[i] == 2 {
+                    self.set_cell(i, LP)?;
+                } else if self.cell[i] == LP {
+                    return Err(());
+                } else {
+                    self.set_cell(i, SH)?;
+                }
+            }
+            return Ok(());
+        }
+        let len = la + lb + 1;
+        for (p, q) in [(ea, eb), (eb, ea)] {
+            self.trail.push(Undo::End(p as u32, self.end[p], self.flen[p]));
+            self.end[p] = q as u32;
+            self.flen[p] = len;
+        }
+        // Joining the new ends would close a loop that leaves lines or loop
+        // cells outside.
+        if self.yes_total > len as usize || self.lp_cells > len as usize + 1 {
+            let (xa, ya, xb, yb) = (ea % self.w, ea / self.w, eb % self.w, eb / self.w);
+            if xa.abs_diff(xb) + ya.abs_diff(yb) == 1 {
+                let f = if ya == yb { 2 * ea.min(eb) } else { 2 * ea.min(eb) + 1 };
+                if self.edge[f] == UNK {
+                    self.set_edge(f, NO)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            match self.trail.pop().expect("trail entry") {
+                Undo::Cell(i) => {
+                    let i = i as usize;
+                    if self.cell[i] == LP {
+                        self.lp_cells -= 1;
+                    }
+                    self.cell[i] = UNK;
+                    self.unk_cells += 1;
+                }
+                Undo::Edge(e) => {
+                    let e = e as usize;
+                    if self.edge[e] == YES {
+                        let (a, b) = ends(self.w, e);
+                        self.yes[a] -= 1;
+                        self.yes[b] -= 1;
+                        self.yes_total -= 1;
+                    }
+                    self.edge[e] = UNK;
+                }
+                Undo::End(i, end, len) => {
+                    self.end[i as usize] = end;
+                    self.flen[i as usize] = len;
+                }
+            }
+        }
+        self.clear_queues();
+    }
+
+    fn clear_queues(&mut self) {
+        for &q in self.queue.iter().chain(&self.slow) {
+            self.queued[q as usize] = false;
+        }
+        self.queue.clear();
+        self.slow.clear();
+    }
+
+    fn run(&mut self) -> Res {
+        let n = self.w * self.h;
+        while let Some(q) = self.queue.pop().or_else(|| self.slow.pop()) {
+            let q = q as usize;
+            self.queued[q] = false;
+            self.steps += 1;
+            let r = if q < n {
+                self.check_cell(q)
+            } else if q < 2 * n {
+                self.check_clue(q - n)
+            } else {
+                self.check_cut(q - 2 * n)
+            };
+            if r.is_err() {
+                self.clear_queues();
+                return r;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_cell(&mut self, i: usize) -> Res {
+        let c = self.cell[i];
+        if c == CL {
+            return Ok(());
+        }
+        let (w, h) = (self.w, self.h);
+        let mut unk = [0usize; 4];
+        let mut nu = 0;
+        let mut sh_nb = false;
+        for d in 0..4 {
+            if let Some((e, j)) = side(w, h, i, d) {
+                if self.edge[e] == UNK {
+                    unk[nu] = e;
+                    nu += 1;
+                }
+                sh_nb |= self.cell[j] == SH;
+            }
+        }
+        let yes = self.yes[i] as usize;
+        match c {
+            SH => {
+                if yes > 0 || sh_nb {
+                    return Err(());
+                }
+                for &e in &unk[..nu] {
+                    self.set_edge(e, NO)?;
+                }
+                for d in 0..4 {
+                    if let Some((_, j)) = side(w, h, i, d)
+                        && self.cell[j] != CL
+                    {
+                        self.set_cell(j, LP)?;
+                    }
+                }
+            }
+            LP => {
+                if yes > 2 || yes + nu < 2 {
+                    return Err(());
+                }
+                if yes == 2 {
+                    for &e in &unk[..nu] {
+                        self.set_edge(e, NO)?;
+                    }
+                } else if yes + nu == 2 {
+                    for &e in &unk[..nu] {
+                        self.set_edge(e, YES)?;
+                    }
+                }
+            }
+            _ => {
+                if yes > 0 || sh_nb {
+                    self.set_cell(i, LP)?;
+                } else if nu < 2 {
+                    self.set_cell(i, SH)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Queue the cut edge `e` crosses: vertical cuts `0..w-1`, then horizontal.
+    fn push_cut(&mut self, e: usize) {
+        let (w, n) = (self.w, self.w * self.h);
+        let i = e / 2;
+        let k = if e & 1 == 0 { i % w } else { w - 1 + i / w };
+        self.push(2 * n + k);
+    }
+
+    /// A closed loop crosses every line between two columns (or rows) an
+    /// even number of times.
+    fn check_cut(&mut self, k: usize) -> Res {
+        let (w, h) = (self.w, self.h);
+        let (mut yes, mut unk, mut last) = (0, 0, 0);
+        let count = if k < w - 1 { h } else { w };
+        for t in 0..count {
+            let e = if k < w - 1 { 2 * (t * w + k) } else { 2 * ((k - (w - 1)) * w + t) + 1 };
+            match self.edge[e] {
+                YES => yes += 1,
+                UNK => {
+                    unk += 1;
+                    last = e;
+                }
+                _ => {}
+            }
+        }
+        match unk {
+            0 if yes % 2 == 1 => Err(()),
+            1 => self.set_edge(last, if yes % 2 == 1 { YES } else { NO }),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_clue(&mut self, c: usize) -> Res {
+        let d = (self.kind[c] - CLUE) as usize;
+        let k = self.want[c] as usize;
+        let mut cells = std::mem::take(&mut self.scratch);
+        cells.clear();
+        cells.extend(ray(self.w, self.h, c, d));
+        self.steps += cells.len() as u64 / 8;
+        let st = |s: &Self, p: usize| s.cell[cells[p]];
+        let shaded = (0..cells.len()).filter(|&p| st(self, p) == SH).count();
+        // Runs of unknown cells, trimmed of cells beside a shaded one.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut room = 0;
+        let mut p = 0;
+        while p < cells.len() {
+            if st(self, p) != UNK {
+                p += 1;
+                continue;
+            }
+            let mut q = p;
+            while q < cells.len() && st(self, q) == UNK {
+                q += 1;
+            }
+            let a = p + (p > 0 && st(self, p - 1) == SH) as usize;
+            let b = q - (q < cells.len() && st(self, q) == SH) as usize;
+            if b > a {
+                room += (b - a).div_ceil(2);
+                runs.push((a, b));
+            }
+            p = q;
+        }
+        let r = if shaded > k || shaded + room < k {
+            Err(())
+        } else if shaded == k {
+            let mut r = Ok(());
+            for &j in &cells {
+                if self.cell[j] == UNK {
+                    r = r.and_then(|_| self.set_cell(j, LP));
+                }
+            }
+            r
+        } else if shaded + room == k {
+            let mut r = Ok(());
+            for &(a, b) in &runs {
+                if (b - a) % 2 == 1 {
+                    for (t, &j) in cells[a..b].iter().enumerate() {
+                        let v = if t.is_multiple_of(2) { SH } else { LP };
+                        r = r.and_then(|_| self.set_cell(j, v));
+                    }
+                }
+            }
+            r
+        } else {
+            Ok(())
+        };
+        self.scratch = cells;
+        r
+    }
+
+    fn done(&self) -> bool {
+        self.unk_cells == 0 && self.edge.iter().all(|&e| e != UNK)
+    }
+
+    /// Whether assuming `v` for cell or edge `q` fails; `q >= n` is edge `q - n`.
+    fn fails(&mut self, q: usize, v: u8) -> bool {
+        let n = self.w * self.h;
+        let mark = self.trail.len();
+        let r = if q < n { self.set_cell(q, v) } else { self.set_edge(q - n, v) }.and_then(|_| self.run());
+        self.rollback(mark);
+        r.is_err()
+    }
+
+    /// Solve by deduction, then by looking one assumption ahead. True when
+    /// everything is decided (which proves the answer unique).
+    fn solve(&mut self, budget: u64) -> bool {
+        if self.run().is_err() {
+            return false;
+        }
+        let n = self.w * self.h;
+        loop {
+            if self.done() {
+                return true;
+            }
+            let mut progress = false;
+            for q in 0..3 * n {
+                let open = if q < n { self.cell[q] == UNK } else { self.edge[q - n] == UNK };
+                if !open {
+                    continue;
+                }
+                let (a, b) = if q < n { (SH, LP) } else { (YES, NO) };
+                for (try_v, other) in [(a, b), (b, a)] {
+                    let still = if q < n { self.cell[q] == UNK } else { self.edge[q - n] == UNK };
+                    if still && self.fails(q, try_v) {
+                        let r = if q < n { self.set_cell(q, other) } else { self.set_edge(q - n, other) };
+                        if r.and_then(|_| self.run()).is_err() {
+                            return false;
+                        }
+                        progress = true;
+                    }
+                }
+                if self.steps > budget {
+                    return false;
+                }
+            }
+            if !progress {
+                return false;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Play
+
+/// Read and check a description.
+fn parse(desc: &[u8]) -> Result<YajilinGame, String> {
+    let corrupt = || "puzzle description is corrupt".to_string();
+    let mut r = Reader::new(desc);
+    let w = r.range(MIN_SIDE, MAX_SIDE)?;
+    let h = r.range(MIN_SIDE, MAX_SIDE)?;
+    let n = w * h;
+    let bytes = r.take(n)?;
+    let mut kind = vec![0u8; n];
+    let mut sol = vec![UNK; 2 * n];
+    for (i, &b) in bytes.iter().enumerate() {
+        if b & 7 > CLUE + 3 || b >> 5 != 0 {
+            return Err(corrupt());
+        }
+        kind[i] = b & 7;
+        for (bit, e) in [(8, 2 * i), (16, 2 * i + 1)] {
+            if b & bit != 0 {
+                if !edge_exists(w, h, e) {
+                    return Err(corrupt());
+                }
+                sol[e] = YES;
+            }
+        }
+    }
+    let mut loop_cells = 0;
+    for i in 0..n {
+        let deg = (0..4).filter(|&d| side(w, h, i, d).is_some_and(|(e, _)| sol[e] == YES)).count();
+        let ok = match kind[i] {
+            LOOP_CELL => deg == 2,
+            SHADED => deg == 0 && (0..4).all(|d| side(w, h, i, d).is_none_or(|(_, j)| kind[j] != SHADED)),
+            _ => deg == 0,
+        };
+        if !ok {
+            return Err(corrupt());
+        }
+        loop_cells += (kind[i] == LOOP_CELL) as usize;
+    }
+    if loop_cells == 0 || walk(w, h, &sol) != Some(loop_cells) {
+        return Err(corrupt());
+    }
+    let want = clue_counts(w, h, &kind);
+    let mut row_off = vec![0u32; h + 1];
+    let mut col_off = vec![0u32; w + 1];
+    for i in 0..n {
+        if is_clue(kind[i]) {
+            if (kind[i] - CLUE).is_multiple_of(2) {
+                row_off[i / w + 1] += 1;
+            } else {
+                col_off[i % w + 1] += 1;
+            }
+        }
+    }
+    for y in 0..h {
+        row_off[y + 1] += row_off[y];
+    }
+    for x in 0..w {
+        col_off[x + 1] += col_off[x];
+    }
+    let mut row_list = vec![0u32; row_off[h] as usize];
+    let mut col_list = vec![0u32; col_off[w] as usize];
+    let (mut rn, mut cn) = (row_off.clone(), col_off.clone());
+    for i in 0..n {
+        if is_clue(kind[i]) {
+            if (kind[i] - CLUE).is_multiple_of(2) {
+                row_list[rn[i / w] as usize] = i as u32;
+                rn[i / w] += 1;
+            } else {
+                col_list[cn[i % w] as usize] = i as u32;
+                cn[i % w] += 1;
+            }
+        }
+    }
+    let clues = (0..n).filter(|&i| is_clue(kind[i])).count();
+    let wrong = (0..n).filter(|&i| is_clue(kind[i]) && want[i] != 0).count();
+    let mut g = YajilinGame {
+        w,
+        h,
+        kind,
+        want,
+        sol,
+        row_off,
+        row_list,
+        col_off,
+        col_list,
+        mark: vec![0; n],
+        edge: vec![UNK; 2 * n],
+        deg: vec![0; n],
+        have: vec![0; n],
+        clues,
+        wrong,
+        touching: 0,
+        bad: n - clues,
+        yes_total: 0,
+        one_loop: false,
+        press: None,
+        drag_cell: None,
+        dragged: false,
+        mode: UNK,
+    };
+    g.refresh();
+    Ok(g)
+}
+
+/// Follow the lines from the first cell that has one; the number of cells
+/// on that loop, or None if it is not a closed loop of degree-2 cells.
+fn walk(w: usize, h: usize, e: &[u8]) -> Option<usize> {
+    let n = w * h;
+    let lines = |i: usize| (0..4).filter_map(move |d| side(w, h, i, d).filter(|&(f, _)| e[f] == YES));
+    let start = (0..n).find(|&i| lines(i).next().is_some())?;
+    let (mut prev, mut cur, mut len) = (usize::MAX, start, 0);
+    loop {
+        let mut it = lines(cur);
+        let (Some((_, a)), Some((_, b)), None) = (it.next(), it.next(), it.next()) else { return None };
+        let next = if a != prev { a } else { b };
+        prev = cur;
+        cur = next;
+        len += 1;
+        if cur == start {
+            return Some(len);
+        }
+        if len > n {
+            return None;
+        }
+    }
+}
+
+struct YajilinGame {
+    w: usize,
+    h: usize,
+    /// Solution kinds (loop, shaded, clue + direction).
+    kind: Vec<u8>,
+    /// Each clue's number.
+    want: Vec<u32>,
+    sol: Vec<u8>,
+    /// Clue cells looking along each row (left/right) and column (up/down).
+    row_off: Vec<u32>,
+    row_list: Vec<u32>,
+    col_off: Vec<u32>,
+    col_list: Vec<u32>,
+    /// Per cell: 0, 1 shaded, 2 dot (not shaded).
+    mark: Vec<u8>,
+    /// Per edge: UNK, YES (line), NO (cross).
+    edge: Vec<u8>,
+    deg: Vec<u8>,
+    /// Shaded cells each clue sees now.
+    have: Vec<u32>,
+    clues: usize,
+    /// Clues whose count is off.
+    wrong: usize,
+    /// Pairs of side-adjacent shaded cells.
+    touching: usize,
+    /// White cells that are not shaded with no lines or unshaded with two.
+    bad: usize,
+    yes_total: usize,
+    /// When `bad` is zero: whether the lines form a single loop.
+    one_loop: bool,
+    press: Option<(f32, f32, Button)>,
+    drag_cell: Option<usize>,
+    dragged: bool,
+    /// What the current drag sets edges to (UNK until decided).
+    mode: u8,
+}
+
+/// A list of (id, new value): ids below `2n` are edges, the rest cell marks.
+type YajilinMove = Vec<(u32, u8)>;
+
+impl YajilinGame {
+    fn n(&self) -> usize {
+        self.w * self.h
+    }
+
+    fn is_bad(&self, i: usize) -> bool {
+        !is_clue(self.kind[i]) && if self.mark[i] == 1 { self.deg[i] > 0 } else { self.deg[i] != 2 }
+    }
+
+    fn locked(&self, e: usize) -> bool {
+        let (a, b) = ends(self.w, e);
+        !edge_exists(self.w, self.h, e) || is_clue(self.kind[a]) || is_clue(self.kind[b])
+    }
+
+    fn refresh(&mut self) {
+        self.one_loop = self.bad == 0 && self.yes_total > 0 && walk(self.w, self.h, &self.edge) == Some(self.yes_total);
+    }
+
+    fn solved_now(&self) -> bool {
+        self.bad == 0 && self.wrong == 0 && self.touching == 0 && self.one_loop
+    }
+
+    /// Change the shaded count of the clues that see cell `i` by `delta`.
+    fn recount_clues(&mut self, i: usize, delta: i32) {
+        let w = self.w;
+        let (x, y) = (i % w, i / w);
+        let row = self.row_off[y] as usize..self.row_off[y + 1] as usize;
+        let col = self.col_off[x] as usize..self.col_off[x + 1] as usize;
+        let cells: Vec<u32> = self.row_list[row].iter().chain(&self.col_list[col]).copied().collect();
+        for c in cells {
+            let c = c as usize;
+            let (cx, cy, d) = (c % w, c / w, self.kind[c] - CLUE);
+            let sees = match d {
+                0 => cy == y && cx < x,
+                1 => cx == x && cy < y,
+                2 => cy == y && cx > x,
+                _ => cx == x && cy > y,
+            };
+            if sees {
+                let before = self.have[c] != self.want[c];
+                self.have[c] = (self.have[c] as i32 + delta) as u32;
+                let after = self.have[c] != self.want[c];
+                self.wrong = self.wrong + after as usize - before as usize;
+            }
+        }
+    }
+
+    fn set_mark(&mut self, i: usize, v: u8) {
+        let old = self.mark[i];
+        let bad_before = self.is_bad(i);
+        self.mark[i] = v;
+        self.bad = self.bad + self.is_bad(i) as usize - bad_before as usize;
+        if (old == 1) != (v == 1) {
+            let shaded_nb =
+                (0..4).filter(|&d| side(self.w, self.h, i, d).is_some_and(|(_, j)| self.mark[j] == 1)).count();
+            if v == 1 {
+                self.touching += shaded_nb;
+                self.recount_clues(i, 1);
+            } else {
+                self.touching -= shaded_nb;
+                self.recount_clues(i, -1);
+            }
+        }
+    }
+
+    fn set_edge(&mut self, e: usize, v: u8) {
+        let old = self.edge[e];
+        self.edge[e] = v;
+        if (old == YES) != (v == YES) {
+            let (a, b) = ends(self.w, e);
+            for i in [a, b] {
+                let before = self.is_bad(i);
+                if v == YES {
+                    self.deg[i] += 1;
+                } else {
+                    self.deg[i] -= 1;
+                }
+                self.bad = self.bad + self.is_bad(i) as usize - before as usize;
+            }
+            if v == YES {
+                self.yes_total += 1;
+            } else {
+                self.yes_total -= 1;
+            }
+        }
+    }
+
+    /// The edge (if any) or the cell under a point.
+    fn hit(&self, x: f32, y: f32) -> Option<Result<usize, usize>> {
+        if x < 0.0 || y < 0.0 || x >= self.w as f32 || y >= self.h as f32 {
+            return None;
+        }
+        let (cx, cy) = (x as usize, y as usize);
+        let (fx, fy) = (x - cx as f32, y - cy as f32);
+        let i = cy * self.w + cx;
+        let dists = [1.0 - fx, 1.0 - fy, fx, fy];
+        let mut d = 0;
+        for k in 1..4 {
+            if dists[k] < dists[d] {
+                d = k;
+            }
+        }
+        if dists[d] < 0.3
+            && let Some((e, _)) = side(self.w, self.h, i, d)
+        {
+            return Some(Ok(e));
+        }
+        Some(Err(i))
+    }
+
+    fn click(&self, x: f32, y: f32, button: Button) -> Act<YajilinMove> {
+        let n = self.n();
+        let Some(target) = self.hit(x, y) else { return Act::None };
+        match target {
+            Ok(e) => {
+                if self.locked(e) {
+                    return Act::None;
+                }
+                let want = if button == Button::Left { YES } else { NO };
+                let v = if self.edge[e] == want { UNK } else { want };
+                Act::Move(vec![(e as u32, v)])
+            }
+            Err(i) => {
+                if is_clue(self.kind[i]) {
+                    return Act::None;
+                }
+                let want = if button == Button::Left { 1 } else { 2 };
+                let v = if self.mark[i] == want { 0 } else { want };
+                let mut mv = Vec::new();
+                if v == 1 {
+                    // Shading a cell lifts its lines.
+                    for d in 0..4 {
+                        if let Some((e, _)) = side(self.w, self.h, i, d)
+                            && self.edge[e] == YES
+                        {
+                            mv.push((e as u32, UNK));
+                        }
+                    }
+                }
+                mv.push(((2 * n + i) as u32, v));
+                Act::Move(mv)
+            }
+        }
+    }
+
+    /// Draw (or lift) lines from the drag's last cell to cell `j`, one grid
+    /// step at a time (across, then down or up).
+    fn drag_to(&mut self, j: usize) -> Act<YajilinMove> {
+        let Some(mut i) = self.drag_cell else {
+            self.drag_cell = Some(j);
+            return Act::None;
+        };
+        if i == j {
+            return Act::None;
+        }
+        self.dragged = true;
+        let w = self.w;
+        let mut mv = Vec::new();
+        while i != j {
+            let (x, y, tx, ty) = (i % w, i / w, j % w, j / w);
+            let d = if x < tx {
+                0
+            } else if x > tx {
+                2
+            } else if y < ty {
+                1
+            } else {
+                3
+            };
+            let (e, next) = side(w, self.h, i, d).expect("inside the grid");
+            if !self.locked(e) {
+                if self.mode == UNK {
+                    self.mode = if self.edge[e] == YES { NO } else { YES };
+                }
+                let v = if self.mode == YES { YES } else { UNK };
+                if self.edge[e] != v {
+                    mv.push((e as u32, v));
+                }
+            }
+            i = next;
+        }
+        self.drag_cell = Some(j);
+        if mv.is_empty() { Act::None } else { Act::Move(mv) }
+    }
+
+    fn cell_at(&self, x: f32, y: f32) -> Option<usize> {
+        crate::game::cell_at(x, y, self.w, self.h)
+    }
+
+    fn shade_colour(&self, i: usize, t: &Theme) -> u32 {
+        let touching = (0..4).any(|d| side(self.w, self.h, i, d).is_some_and(|(_, j)| self.mark[j] == 1));
+        if touching { t.err } else { t.ink }
+    }
+}
+
+impl Rules for YajilinGame {
+    type Move = YajilinMove;
+
+    fn size(&self) -> (f32, f32) {
+        (self.w as f32, self.h as f32)
+    }
+
+    fn input(&mut self, input: &Input) -> Act<YajilinMove> {
+        match *input {
+            Input::Down { x, y, button } if button != Button::Middle => {
+                self.press = Some((x, y, button));
+                self.drag_cell = if button == Button::Left { self.cell_at(x, y) } else { None };
+                self.dragged = false;
+                self.mode = UNK;
+                Act::None
+            }
+            Input::Drag { x, y, button: Button::Left } if self.press.is_some() => match self.cell_at(x, y) {
+                Some(j) => self.drag_to(j),
+                None => Act::None,
+            },
+            Input::Up { .. } => {
+                let Some((x, y, button)) = self.press.take() else { return Act::None };
+                if self.dragged { Act::None } else { self.click(x, y, button) }
+            }
+            _ => Act::None,
+        }
+    }
+
+    fn apply(&mut self, mv: YajilinMove) -> YajilinMove {
+        let n = self.n();
+        let mut inverse = Vec::with_capacity(mv.len());
+        for &(id, v) in &mv {
+            let id_u = id as usize;
+            if id_u >= 2 * n {
+                let i = id_u - 2 * n;
+                inverse.push((id, self.mark[i]));
+                self.set_mark(i, v);
+            } else {
+                inverse.push((id, self.edge[id_u]));
+                self.set_edge(id_u, v);
+            }
+        }
+        inverse.reverse();
+        self.refresh();
+        inverse
+    }
+
+    fn solved(&self) -> bool {
+        self.solved_now()
+    }
+
+    fn solve_move(&self) -> YajilinMove {
+        let n = self.n();
+        let mut mv = Vec::new();
+        for e in 0..2 * n {
+            if self.edge[e] != self.sol[e] && !self.locked(e) {
+                mv.push((e as u32, self.sol[e]));
+            }
+        }
+        for i in 0..n {
+            let want = (self.kind[i] == SHADED) as u8;
+            if !is_clue(self.kind[i]) && self.mark[i] != want {
+                mv.push(((2 * n + i) as u32, want));
+            }
+        }
+        mv
+    }
+
+    fn status(&self) -> String {
+        let mut s = format!("{} of {} clues right", self.clues - self.wrong, self.clues);
+        if self.touching > 0 {
+            s.push_str(", shaded cells touch");
+        }
+        s.push_str(if self.bad > 0 {
+            ", loop not finished"
+        } else if self.one_loop {
+            ", lines form one loop"
+        } else {
+            ", lines form more than one loop"
+        });
+        if self.solved_now() {
+            s.push_str(". Solved!");
+        }
+        s
+    }
+
+    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
+        let detail = s == 1 && v.scale >= DETAIL_SCALE;
+        let fill = |i: usize| -> Option<u32> {
+            if is_clue(self.kind[i]) {
+                Some(t.given)
+            } else if self.mark[i] == 1 {
+                Some(if detail { self.shade_colour(i, t) } else { t.ink })
+            } else if !detail && self.deg[i] > 0 {
+                Some(t.accent)
+            } else {
+                None
+            }
+        };
+        for y in (y0..y1).step_by(s) {
+            let mut x = x0;
+            while x < x1 {
+                let colour = fill(y * w + x);
+                let start = x;
+                x += s;
+                while x < x1 && fill(y * w + x) == colour {
+                    x += s;
+                }
+                if let Some(colour) = colour {
+                    c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
+                }
+            }
+        }
+        if !detail {
+            c.frame(t, w, h);
+            return;
+        }
+        c.grid(v, t, w, h, 0, 0);
+        // Crosses, lines and dots; lines from the cell left of and above the view too.
+        let (lx, ly) = (x0.saturating_sub(1), y0.saturating_sub(1));
+        for y in ly..y1 {
+            for x in lx..x1 {
+                let i = y * w + x;
+                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                for d in 0..2 {
+                    let Some((e, j)) = side(w, h, i, d) else { continue };
+                    let (mx, my) = if d == 0 { (cx + 0.5, cy) } else { (cx, cy + 0.5) };
+                    if self.edge[e] == YES {
+                        let bad = |k: usize| self.deg[k] > 2 || self.mark[k] == 1;
+                        let colour = if bad(i) || bad(j) { t.err } else { t.accent };
+                        let (ex, ey) = (mx * 2.0 - cx, my * 2.0 - cy);
+                        c.line(cx, cy, ex, ey, 0.14, colour);
+                    } else if self.edge[e] == NO {
+                        let r = 0.08;
+                        c.line(mx - r, my - r, mx + r, my + r, 0.035, t.ink_soft);
+                        c.line(mx - r, my + r, mx + r, my - r, 0.035, t.ink_soft);
+                    }
+                }
+                if x < x0 || y < y0 {
+                    continue;
+                }
+                if self.deg[i] > 0 {
+                    let colour = if self.deg[i] > 2 || self.mark[i] == 1 { t.err } else { t.accent };
+                    c.disc(cx, cy, 0.07, colour);
+                } else if self.mark[i] == 2 {
+                    c.disc(cx, cy, 0.09, t.ink_soft);
+                }
+            }
+        }
+        if v.scale < 9.0 {
+            return;
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                if !is_clue(self.kind[i]) {
+                    continue;
+                }
+                let d = (self.kind[i] - CLUE) as usize;
+                let colour = if self.have[i] > self.want[i] { t.err } else { t.ink };
+                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let want = self.want[i];
+                let size = if want >= 100 { 0.3 } else { 0.46 };
+                let (dx, dy) = (DIRS[d].0 as f32, DIRS[d].1 as f32);
+                let ((ax, ay), (nx, ny)) = if d.is_multiple_of(2) {
+                    ((cx, cy - 0.26), (cx, cy + 0.1))
+                } else {
+                    ((cx - 0.27, cy), (cx + 0.1, cy))
+                };
+                c.num(nx, ny, size, colour, want as u64);
+                // The arrow: a shaft and two strokes of its head.
+                let (l, hl, hw) = (0.17, 0.1, 0.08);
+                let (tx, ty) = (ax + dx * l, ay + dy * l);
+                c.line(ax - dx * l, ay - dy * l, tx, ty, 0.035, colour);
+                for sgn in [-1.0, 1.0] {
+                    c.line(tx, ty, tx - dx * hl - dy * hw * sgn, ty - dy * hl + dx * hw * sgn, 0.035, colour);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{generate, load};
+
+    fn board(w: usize, h: usize, seed: u64) -> (Vec<u8>, Vec<u8>) {
+        make_board(w, h, &mut Rng::new(seed))
+    }
+
+    /// The rules, checked directly on a solution.
+    fn obeys_rules(w: usize, h: usize, kind: &[u8], sol: &[u8]) {
+        let n = w * h;
+        let want = clue_counts(w, h, kind);
+        let mut loop_cells = 0;
+        for i in 0..n {
+            let deg = (0..4).filter(|&d| side(w, h, i, d).is_some_and(|(e, _)| sol[e] == YES)).count();
+            match kind[i] {
+                LOOP_CELL => {
+                    assert_eq!(deg, 2);
+                    loop_cells += 1;
+                }
+                SHADED => {
+                    assert_eq!(deg, 0);
+                    for d in 0..4 {
+                        assert!(side(w, h, i, d).is_none_or(|(_, j)| kind[j] != SHADED), "shaded cells touch");
+                    }
+                }
+                k => {
+                    assert_eq!(deg, 0);
+                    let seen = ray(w, h, i, (k - CLUE) as usize).filter(|&j| kind[j] == SHADED).count();
+                    assert_eq!(seen as u32, want[i]);
+                }
+            }
+        }
+        assert_eq!(walk(w, h, sol), Some(loop_cells), "one loop through every white cell");
+    }
+
+    #[test]
+    fn solutions_keep_the_rules_and_are_proven() {
+        for (w, h) in [(4, 4), (5, 4), (6, 6), (7, 7), (10, 10), (14, 12), (25, 20)] {
+            for seed in 0..4 {
+                let (kind, sol) = board(w, h, seed);
+                obeys_rules(w, h, &kind, &sol);
+                let want = clue_counts(w, h, &kind);
+                let mut s = Solver::new(w, h, &kind, &want);
+                assert!(s.solve(u64::MAX), "{w}x{h} seed {seed}: not proven");
+                for i in 0..w * h {
+                    let expect = match kind[i] {
+                        LOOP_CELL => LP,
+                        SHADED => SH,
+                        _ => CL,
+                    };
+                    assert_eq!(s.cell[i], expect);
+                }
+                for (e, &v) in sol.iter().enumerate() {
+                    assert_eq!(s.edge[e] == YES, v == YES);
+                }
+                let off = (0..w * h).filter(|&i| kind[i] != LOOP_CELL).count();
+                if seed == 0 {
+                    let clues = (0..w * h).filter(|&i| is_clue(kind[i])).count();
+                    println!("{w}x{h}: {off} off the loop, {clues} clues");
+                }
+            }
+        }
+    }
+
+    /// Every way to shade and loop the board, by brute force.
+    fn count_solutions(w: usize, h: usize, kind: &[u8]) -> usize {
+        let n = w * h;
+        let want = clue_counts(w, h, kind);
+        let free: Vec<usize> = (0..n).filter(|&i| !is_clue(kind[i])).collect();
+        let mut shade = vec![false; n];
+        let mut total = 0;
+        fn rec(k: usize, free: &[usize], shade: &mut [bool], ctx: &dyn Fn(&[bool]) -> usize, w: usize) -> usize {
+            if k == free.len() {
+                return ctx(shade);
+            }
+            let i = free[k];
+            let mut sum = rec(k + 1, free, shade, ctx, w);
+            let left = !i.is_multiple_of(w) && shade[i - 1];
+            let up = i >= w && shade[i - w];
+            if !left && !up {
+                shade[i] = true;
+                sum += rec(k + 1, free, shade, ctx, w);
+                shade[i] = false;
+            }
+            sum
+        }
+        let ctx = |shade: &[bool]| -> usize {
+            for i in 0..n {
+                if is_clue(kind[i]) {
+                    let seen = ray(w, h, i, (kind[i] - CLUE) as usize).filter(|&j| shade[j]).count();
+                    if seen as u32 != want[i] {
+                        return 0;
+                    }
+                }
+            }
+            let white: Vec<bool> = (0..n).map(|i| !is_clue(kind[i]) && !shade[i]).collect();
+            hamiltonian_cycles(w, h, &white)
+        };
+        total += rec(0, &free, &mut shade, &ctx, w);
+        total
+    }
+
+    /// Cycles through every white cell (each counted once).
+    fn hamiltonian_cycles(w: usize, h: usize, white: &[bool]) -> usize {
+        let n = w * h;
+        let count = white.iter().filter(|&&b| b).count();
+        if count < 4 {
+            return 0;
+        }
+        let nbs = |i: usize| (0..4).filter_map(move |d| side(w, h, i, d).map(|(_, j)| j)).filter(|&j| white[j]);
+        if (0..n).any(|i| white[i] && nbs(i).count() < 2) {
+            return 0;
+        }
+        let start = (0..n).find(|&i| white[i]).unwrap();
+        let mut seen = vec![false; n];
+        seen[start] = true;
+        fn dfs(
+            cur: usize,
+            depth: usize,
+            start: usize,
+            count: usize,
+            seen: &mut [bool],
+            nbs: &dyn Fn(usize) -> Vec<usize>,
+        ) -> usize {
+            let mut sum = 0;
+            for j in nbs(cur) {
+                if j == start && depth == count {
+                    sum += 1;
+                } else if !seen[j] {
+                    seen[j] = true;
+                    sum += dfs(j, depth + 1, start, count, seen, nbs);
+                    seen[j] = false;
+                }
+            }
+            sum
+        }
+        let nb = |i: usize| nbs(i).collect::<Vec<_>>();
+        dfs(start, 1, start, count, &mut seen, &nb) / 2
+    }
+
+    #[test]
+    fn brute_force_agrees_the_answer_is_unique() {
+        for (w, h, seeds) in [(4, 4, 6), (5, 5, 4), (6, 5, 3)] {
+            for seed in 0..seeds {
+                let (kind, _) = board(w, h, 100 + seed);
+                assert_eq!(count_solutions(w, h, &kind), 1, "{w}x{h} seed {seed}");
+            }
+        }
+    }
+
+    fn centre(w: usize, i: usize) -> (f32, f32) {
+        ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5)
+    }
+
+    fn click(game: &mut Box<dyn Game>, (x, y): (f32, f32), button: Button) {
+        game.input(&Input::Down { x, y, button });
+        game.input(&Input::Up { x, y, button });
+    }
+
+    #[test]
+    fn entering_the_solution_by_clicks_wins() {
+        let d = generate("yajilin", "w=7,h=7", "play").unwrap();
+        let g = parse(&d).unwrap();
+        let mut game = load("yajilin", &d).unwrap();
+        let w = g.w;
+        for i in 0..w * g.h {
+            if g.kind[i] == SHADED {
+                click(&mut game, centre(w, i), Button::Left);
+            }
+        }
+        for e in 0..2 * w * g.h {
+            if g.sol[e] == YES {
+                assert!(!game.solved());
+                let (x, y) = centre(w, e / 2);
+                let p = if e & 1 == 0 { (x + 0.5, y) } else { (x, y + 0.5) };
+                click(&mut game, p, Button::Right);
+                click(&mut game, p, Button::Left);
+            }
+        }
+        assert!(game.solved(), "{}", game.status());
+        assert!(game.status().contains("one loop"));
+        game.undo();
+        assert!(!game.solved());
+        game.redo();
+        assert!(game.solved());
+    }
+
+    #[test]
+    fn dragging_draws_the_loop() {
+        let d = generate("yajilin", "w=6,h=6", "drag").unwrap();
+        let g = parse(&d).unwrap();
+        let mut game = load("yajilin", &d).unwrap();
+        let (w, h) = (g.w, g.h);
+        for i in 0..w * h {
+            if g.kind[i] == SHADED {
+                click(&mut game, centre(w, i), Button::Left);
+            }
+        }
+        let start = (0..w * h).find(|&i| g.kind[i] == LOOP_CELL).unwrap();
+        let mut path = vec![start];
+        let (mut prev, mut cur) = (usize::MAX, start);
+        loop {
+            let next = (0..4)
+                .filter_map(|d| side(w, h, cur, d).filter(|&(e, _)| g.sol[e] == YES).map(|(_, j)| j))
+                .find(|&j| j != prev)
+                .unwrap();
+            path.push(next);
+            if next == start {
+                break;
+            }
+            prev = cur;
+            cur = next;
+        }
+        let (x, y) = centre(w, path[0]);
+        game.input(&Input::Down { x, y, button: Button::Left });
+        for &i in &path[1..] {
+            let (x, y) = centre(w, i);
+            game.input(&Input::Drag { x, y, button: Button::Left });
+        }
+        game.input(&Input::Up { x, y, button: Button::Left });
+        assert!(game.solved(), "{}", game.status());
+        assert!(game.undo());
+        assert!(!game.solved());
+    }
+
+    #[test]
+    fn two_loops_do_not_win() {
+        // 4x4: rows 0-1 are one loop (the 4x2 outline); rows 2-3 alternate
+        // shaded cells and clues. Two 2x2 loops cover the same cells.
+        let (w, h) = (4, 4);
+        let n = w * h;
+        let mut out = Writer::new();
+        out.var(w as u64);
+        out.var(h as u64);
+        for i in 0..n {
+            let (x, y) = (i % w, i / w);
+            let mut b = if y < 2 {
+                LOOP_CELL
+            } else if (x + y) % 2 == 0 {
+                SHADED
+            } else {
+                CLUE + 2 * (x % 2 == 0) as u8 // right or left, along the row
+            };
+            if y < 2 && x < 3 {
+                b |= 8;
+            }
+            if y == 0 && (x == 0 || x == 3) {
+                b |= 16;
+            }
+            out.u8(b);
+        }
+        let mut g = parse(&out.0).unwrap();
+        let mut mv: YajilinMove = Vec::new();
+        for i in 0..n {
+            if g.kind[i] == SHADED {
+                mv.push(((2 * n + i) as u32, 1));
+            }
+        }
+        // Two squares: cells (0,0),(1,0),(0,1),(1,1) and (2,0),(3,0),(2,1),(3,1).
+        for x0 in [0, 2] {
+            mv.push((2 * x0 as u32, YES));
+            mv.push((2 * (w + x0) as u32, YES));
+            mv.push((2 * x0 as u32 + 1, YES));
+            mv.push((2 * (x0 + 1) as u32 + 1, YES));
+        }
+        g.apply(mv);
+        assert_eq!((g.bad, g.wrong, g.touching), (0, 0, 0), "every count and degree is right");
+        assert!(!g.solved(), "two loops must not win");
+        assert!(g.status().contains("more than one loop"));
+        let fix = g.solve_move();
+        g.apply(fix);
+        assert!(g.solved());
+    }
+
+    #[test]
+    fn corrupt_descriptions_are_refused() {
+        let d = generate("yajilin", "w=6,h=6", "x").unwrap();
+        assert!(load("yajilin", &d[..d.len() - 1]).is_err());
+        let mut bad = d.clone();
+        bad[2] ^= 8;
+        assert!(load("yajilin", &bad).is_err());
+    }
+
+    #[test]
+    fn large_board_generates_in_time() {
+        let start = std::time::Instant::now();
+        let d = generate("yajilin", "w=600,h=400", "big").unwrap();
+        let g = parse(&d).unwrap();
+        let off = g.kind.iter().filter(|&&k| k != LOOP_CELL).count();
+        println!("600x400 in {:.2?}, {off} cells off the loop, {} clues", start.elapsed(), g.clues);
+        assert!(off * 3 <= g.n() + g.n() / 10);
+        assert!(!g.solved());
+    }
+}

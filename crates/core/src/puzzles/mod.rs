@@ -50,6 +50,7 @@ pub mod thermometers;
 pub mod tracks;
 pub mod twiddle;
 pub mod untangle;
+pub mod yajilin;
 
 /// Every puzzle in the collection, in menu order.
 // One entry per line (and `merge=union` in .gitattributes), so branches that
@@ -104,5 +105,6 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &tracks::Tracks,
         &twiddle::Twiddle,
         &untangle::Untangle,
+        &yajilin::Yajilin,
     ]
 }
