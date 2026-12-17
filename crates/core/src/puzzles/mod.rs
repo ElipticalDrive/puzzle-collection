@@ -6,6 +6,7 @@ use crate::Puzzle;
 pub mod flood;
 pub mod lights;
 pub mod map;
+pub mod mines;
 pub mod pipes;
 pub mod sliding;
 pub mod sudoku;
@@ -19,6 +20,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &flood::Flood,
         &lights::Lights,
         &map::Map,
+        &mines::Mines,
         &pipes::Pipes,
         &sliding::Sliding,
         &sudoku::Sudoku,
