@@ -4,6 +4,7 @@
 use crate::Puzzle;
 
 pub mod akari;
+pub mod binairo;
 pub mod calcudoku;
 pub mod fillomino;
 pub mod flood;
@@ -28,6 +29,7 @@ pub mod sudoku;
 pub fn all() -> &'static [&'static dyn Puzzle] {
     &[
         &akari::Akari,
+        &binairo::Binairo,
         &calcudoku::Calcudoku,
         &fillomino::Fillomino,
         &flood::Flood,
