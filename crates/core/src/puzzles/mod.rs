@@ -32,6 +32,7 @@ pub mod masyu;
 pub mod mines;
 pub mod mosaic;
 pub mod nonogram;
+pub mod norinori;
 pub mod numberpath;
 pub mod nurikabe;
 pub mod pegs;
@@ -89,6 +90,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &mines::Mines,
         &mosaic::Mosaic,
         &nonogram::Nonogram,
+        &norinori::Norinori,
         &numberpath::NumberPath,
         &nurikabe::Nurikabe,
         &pegs::Pegs,
