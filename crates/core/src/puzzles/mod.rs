@@ -12,6 +12,7 @@ pub mod codebreaker;
 pub mod cube;
 pub mod dominosa;
 pub mod fillomino;
+pub mod fivecells;
 pub mod flood;
 pub mod futoshiki;
 pub mod galaxies;
@@ -59,6 +60,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &cube::Cube,
         &dominosa::Dominosa,
         &fillomino::Fillomino,
+        &fivecells::FiveCells,
         &flood::Flood,
         &futoshiki::Futoshiki,
         &galaxies::Galaxies,
