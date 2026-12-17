@@ -23,6 +23,7 @@ pub mod kurodoko;
 pub mod lights;
 pub mod magnets;
 pub mod map;
+pub mod masyu;
 pub mod mines;
 pub mod mosaic;
 pub mod nonogram;
@@ -69,6 +70,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &lights::Lights,
         &magnets::Magnets,
         &map::Map,
+        &masyu::Masyu,
         &mines::Mines,
         &mosaic::Mosaic,
         &nonogram::Nonogram,
