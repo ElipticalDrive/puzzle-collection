@@ -1,0 +1,547 @@
+//! Pipes: rotate the pieces until they form one network without loose ends.
+//!
+//! Every cell holds a piece, a set of connections out of its four sides. The
+//! pieces start rotated; the player turns them back until every connection
+//! meets a connection, none points off the board and all cells hang together
+//! in one network. The total number of connections never changes (turning a
+//! piece keeps its count), and the generator's network is a spanning tree, so
+//! "no loose ends and connected" always means a tree. Any such arrangement
+//! wins, not only the generator's.
+//!
+//! Everything is linear in the number of cells. A move keeps the number of
+//! mismatched edges up to date in constant time; only when that count is
+//! zero is a flood fill needed to see whether the network is in one piece.
+//! The cells wired to the centre ("powered") are highlighted on boards of up
+//! to 2^20 cells; on bigger ones they are not tracked, as that flood would
+//! make every click slow.
+//!
+//! Bits: Right 1, Down 2, Left 4, Up 8, so a clockwise quarter turn is a
+//! 4-bit rotate left.
+
+use crate::game::cell_at;
+use crate::{
+    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+};
+
+pub struct Pipes;
+
+const MAX_SIDE: usize = 3000;
+/// Boards with more cells than this do not track the powered set.
+const TRACK_LIMIT: usize = 1 << 20;
+/// Below this many pixels per cell the board is drawn as flat samples.
+const DETAIL_SCALE: f32 = 5.0;
+
+static SPEC: [ParamSpec; 2] =
+    [ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7)];
+
+impl Puzzle for Pipes {
+    fn id(&self) -> &'static str {
+        "pipes"
+    }
+    fn name(&self) -> &'static str {
+        "Pipes"
+    }
+    fn blurb(&self) -> &'static str {
+        "Rotate the pipe pieces until they all join into one network with no loose ends."
+    }
+    fn help(&self) -> &'static str {
+        "Left-click a piece to turn it counter-clockwise, right-click to turn it clockwise. Every connection must \
+         meet a connection, none may point off the board, and all pieces must form one network. Any such \
+         arrangement wins, not only the one the puzzle was made from. Pieces wired to the centre square are \
+         highlighted; on boards of more than about a million cells that is not tracked and every pipe has the \
+         plain colour."
+    }
+    fn params(&self) -> &'static [ParamSpec] {
+        &SPEC
+    }
+    fn presets(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("5x5", "w=5,h=5"),
+            ("7x7", "w=7,h=7"),
+            ("9x9", "w=9,h=9"),
+            ("13x11", "w=13,h=11"),
+            ("30x20", "w=30,h=20"),
+            ("100x70", "w=100,h=70"),
+            ("1000x700", "w=1000,h=700"),
+        ]
+    }
+
+    fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
+        let (w, h) = (p.usize("w"), p.usize("h"));
+        let n = w * h;
+        let mut sol = grow(w, h, rng);
+        let mut turns: Vec<u8> = (0..n).map(|_| rng.below(4) as u8).collect();
+        let cur: Vec<u8> = sol.iter().zip(&turns).map(|(&m, &q)| rot(m, q)).collect();
+        if count_mismatches(w, h, &cur) == 0 && flood_count(w, h, &cur, n / 2 / w * w + w / 2) == n {
+            // Happens to be solved: turn a leaf, which always breaks it.
+            let start = rng.below(n);
+            let leaf = (0..n).map(|k| (start + k) % n).find(|&i| sol[i].count_ones() == 1).expect("a tree has leaves");
+            turns[leaf] = (turns[leaf] + 1) & 3;
+        }
+        let mut out = Writer::new();
+        out.var(w as u64);
+        out.var(h as u64);
+        for (m, q) in sol.iter_mut().zip(&turns) {
+            out.u8(*m | q << 4);
+        }
+        Ok(out.0)
+    }
+
+    fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
+        Ok(Session::boxed(parse(desc)?))
+    }
+}
+
+/// A clockwise quarter turn is a 4-bit rotate left; `q` quarter turns.
+fn rot(m: u8, q: u8) -> u8 {
+    let q = q & 3;
+    ((m << q) | (m >> (4 - q))) & 15
+}
+
+/// The neighbour of cell `i` in direction `d` (0 right, 1 down, 2 left, 3 up).
+fn step(w: usize, h: usize, i: usize, d: usize) -> Option<usize> {
+    let (x, y) = (i % w, i / w);
+    match d {
+        0 => (x + 1 < w).then(|| i + 1),
+        1 => (y + 1 < h).then(|| i + w),
+        2 => (x > 0).then(|| i - 1),
+        _ => (y > 0).then(|| i - w),
+    }
+}
+
+/// Edges whose two sides disagree, plus connections pointing off the board.
+fn count_mismatches(w: usize, h: usize, cur: &[u8]) -> usize {
+    let mut n = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let m = cur[i];
+            if x + 1 < w {
+                n += ((m ^ cur[i + 1] >> 2) & 1) as usize;
+            } else {
+                n += (m & 1) as usize;
+            }
+            if y + 1 < h {
+                n += (((m >> 1) ^ cur[i + w] >> 3) & 1) as usize;
+            } else {
+                n += (m >> 1 & 1) as usize;
+            }
+            if x == 0 {
+                n += (m >> 2 & 1) as usize;
+            }
+            if y == 0 {
+                n += (m >> 3 & 1) as usize;
+            }
+        }
+    }
+    n
+}
+
+/// Mismatches among the four edges of cell `i`.
+fn cell_mismatches(w: usize, h: usize, cur: &[u8], i: usize) -> usize {
+    let m = cur[i];
+    let mut n = 0;
+    for d in 0..4 {
+        let mine = (m >> d) & 1;
+        let theirs = step(w, h, i, d).map_or(0, |j| (cur[j] >> ((d + 2) & 3)) & 1);
+        n += (mine != theirs) as usize;
+    }
+    n
+}
+
+/// Flood from `start` through matched edges; marks `seen`, returns how many.
+fn flood(w: usize, h: usize, cur: &[u8], start: usize, seen: &mut [bool]) -> usize {
+    let mut stack = vec![start as u32];
+    seen[start] = true;
+    let mut count = 0;
+    while let Some(i) = stack.pop() {
+        let i = i as usize;
+        count += 1;
+        for d in 0..4 {
+            if cur[i] >> d & 1 == 0 {
+                continue;
+            }
+            if let Some(j) = step(w, h, i, d)
+                && !seen[j]
+                && cur[j] >> ((d + 2) & 3) & 1 == 1
+            {
+                seen[j] = true;
+                stack.push(j as u32);
+            }
+        }
+    }
+    count
+}
+
+fn flood_count(w: usize, h: usize, cur: &[u8], start: usize) -> usize {
+    flood(w, h, cur, start, &mut vec![false; w * h])
+}
+
+/// A random spanning tree grown from the centre cell, as masks.
+fn grow(w: usize, h: usize, rng: &mut Rng) -> Vec<u8> {
+    let n = w * h;
+    let mut masks = vec![0u8; n];
+    let mut seen = vec![false; n];
+    let centre = h / 2 * w + w / 2;
+    seen[centre] = true;
+    let mut frontier = vec![centre as u32];
+    // Each step either claims one cell or retires one frontier entry.
+    while !frontier.is_empty() {
+        let f = rng.below(frontier.len());
+        let i = frontier[f] as usize;
+        let mut free = [(0usize, 0usize); 4];
+        let mut m = 0;
+        for d in 0..4 {
+            if let Some(j) = step(w, h, i, d).filter(|&j| !seen[j]) {
+                free[m] = (j, d);
+                m += 1;
+            }
+        }
+        if m == 0 {
+            frontier.swap_remove(f);
+            continue;
+        }
+        let (j, d) = free[rng.below(m)];
+        seen[j] = true;
+        masks[i] |= 1 << d;
+        masks[j] |= 1 << ((d + 2) & 3);
+        frontier.push(j as u32);
+    }
+    masks
+}
+
+fn parse(desc: &[u8]) -> Result<PipesGame, String> {
+    let corrupt = || "puzzle description is corrupt".to_string();
+    let mut r = Reader::new(desc);
+    let w = r.range(2, MAX_SIDE)?;
+    let h = r.range(2, MAX_SIDE)?;
+    let n = w * h;
+    let bytes = r.take(n)?;
+    if bytes.iter().any(|&b| b >> 6 != 0) {
+        return Err(corrupt());
+    }
+    let sol: Vec<u8> = bytes.iter().map(|&b| b & 15).collect();
+    let cur: Vec<u8> = bytes.iter().map(|&b| rot(b & 15, b >> 4)).collect();
+    // The stored solution must be a spanning tree: no mismatches, n-1 edges, connected.
+    let source = h / 2 * w + w / 2;
+    let ends: usize = sol.iter().map(|m| m.count_ones() as usize).sum();
+    if ends != 2 * (n - 1) || count_mismatches(w, h, &sol) != 0 || flood_count(w, h, &sol, source) != n {
+        return Err(corrupt());
+    }
+    let mism = count_mismatches(w, h, &cur);
+    let powered = if n <= TRACK_LIMIT { vec![false; n] } else { Vec::new() };
+    let mut game = PipesGame { w, h, cur, sol, mism, powered, lit: 0, solved: false, source };
+    game.refresh();
+    Ok(game)
+}
+
+struct PipesGame {
+    w: usize,
+    h: usize,
+    /// Current mask of every cell.
+    cur: Vec<u8>,
+    /// The generator's network, what Solve restores.
+    sol: Vec<u8>,
+    /// Mismatched edges, as in [`count_mismatches`].
+    mism: usize,
+    /// Cells wired to the source; empty when the board is too big to track.
+    powered: Vec<bool>,
+    lit: usize,
+    solved: bool,
+    source: usize,
+}
+
+enum PipesMove {
+    /// Turn a cell by this many clockwise quarter turns.
+    Turn(u32, u8),
+    /// Replace every mask.
+    All(Vec<u8>),
+}
+
+impl PipesGame {
+    fn tracked(&self) -> bool {
+        !self.powered.is_empty()
+    }
+
+    /// Recompute the powered set and the cached solved flag.
+    fn refresh(&mut self) {
+        let n = self.w * self.h;
+        if self.tracked() {
+            self.powered.fill(false);
+            self.lit = flood(self.w, self.h, &self.cur, self.source, &mut self.powered);
+            self.solved = self.mism == 0 && self.lit == n;
+        } else {
+            self.solved = self.mism == 0 && flood_count(self.w, self.h, &self.cur, self.source) == n;
+        }
+    }
+
+    fn colour(&self, i: usize, t: &Theme) -> u32 {
+        if self.tracked() && self.powered[i] { t.accent } else { t.ink_soft }
+    }
+}
+
+impl Rules for PipesGame {
+    type Move = PipesMove;
+
+    fn size(&self) -> (f32, f32) {
+        (self.w as f32, self.h as f32)
+    }
+
+    fn input(&mut self, input: &Input) -> Act<PipesMove> {
+        if let Input::Down { x, y, button } = *input {
+            let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
+            return match button {
+                Button::Left => Act::Move(PipesMove::Turn(i as u32, 3)),
+                Button::Right => Act::Move(PipesMove::Turn(i as u32, 1)),
+                Button::Middle => Act::None,
+            };
+        }
+        Act::None
+    }
+
+    fn apply(&mut self, mv: PipesMove) -> PipesMove {
+        match mv {
+            PipesMove::Turn(i, q) => {
+                let cell = i as usize;
+                let old = self.cur[cell];
+                let new = rot(old, q);
+                if new != old {
+                    let before = cell_mismatches(self.w, self.h, &self.cur, cell);
+                    self.cur[cell] = new;
+                    let after = cell_mismatches(self.w, self.h, &self.cur, cell);
+                    self.mism = self.mism + after - before;
+                    self.refresh();
+                }
+                PipesMove::Turn(i, 4 - (q & 3))
+            }
+            PipesMove::All(new) => {
+                let old = std::mem::replace(&mut self.cur, new);
+                self.mism = count_mismatches(self.w, self.h, &self.cur);
+                self.refresh();
+                PipesMove::All(old)
+            }
+        }
+    }
+
+    fn solved(&self) -> bool {
+        self.solved
+    }
+
+    fn solve_move(&self) -> PipesMove {
+        PipesMove::All(self.sol.clone())
+    }
+
+    fn status(&self) -> String {
+        if self.tracked() {
+            format!("{} of {} cells connected", self.lit, self.w * self.h)
+        } else {
+            format!("{} loose end{}", self.mism, if self.mism == 1 { "" } else { "s" })
+        }
+    }
+
+    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
+        c.grid(v, t, w, h, 0, 0);
+        if s > 1 || v.scale < DETAIL_SCALE {
+            // Flat samples, merged into runs of equal colour.
+            for y in (y0..y1).step_by(s) {
+                let mut x = x0;
+                while x < x1 {
+                    let colour = self.colour(y * w + x, t);
+                    let start = x;
+                    x += s;
+                    while x < x1 && self.colour(y * w + x, t) == colour {
+                        x += s;
+                    }
+                    c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
+                }
+            }
+            return;
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                let m = self.cur[i];
+                let colour = self.colour(i, t);
+                let (fx, fy) = (x as f32, y as f32);
+                let (cx, cy) = (fx + 0.5, fy + 0.5);
+                for (d, (ex, ey)) in [(fx + 1.0, cy), (cx, fy + 1.0), (fx, cy), (cx, fy)].into_iter().enumerate() {
+                    if m >> d & 1 == 1 {
+                        c.line(cx, cy, ex, ey, 0.2, colour);
+                    }
+                }
+                c.disc(cx, cy, if m.count_ones() == 1 { 0.19 } else { 0.12 }, colour);
+                if i == self.source {
+                    c.rect(cx - 0.17, cy - 0.17, 0.34, 0.34, t.ink);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{generate, load};
+
+    fn desc(w: usize, h: usize, seed: &str) -> Vec<u8> {
+        generate("pipes", &format!("w={w},h={h}"), seed).unwrap()
+    }
+
+    #[test]
+    fn solution_is_a_spanning_tree_and_the_start_is_unsolved() {
+        for (w, h) in [(2, 2), (3, 2), (5, 5), (7, 7), (13, 11), (30, 20), (2, 40)] {
+            for seed in 0..12 {
+                let d = desc(w, h, &format!("t{seed}"));
+                let g = parse(&d).unwrap();
+                let n = w * h;
+                assert_eq!(count_mismatches(w, h, &g.sol), 0);
+                assert_eq!(g.sol.iter().map(|m| m.count_ones() as usize).sum::<usize>(), 2 * (n - 1));
+                assert_eq!(flood_count(w, h, &g.sol, g.source), n);
+                assert!(!g.solved, "{w}x{h} seed {seed} starts solved");
+            }
+        }
+    }
+
+    #[test]
+    fn turning_every_cell_back_solves_it() {
+        let (w, h) = (6, 5);
+        for seed in 0..10 {
+            let d = desc(w, h, &format!("c{seed}"));
+            let mut game = load("pipes", &d).unwrap();
+            let left = |game: &mut Box<dyn Game>, i: usize| {
+                let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                game.input(&Input::Down { x, y, button: Button::Left });
+                game.input(&Input::Up { x, y, button: Button::Left });
+            };
+            assert!(!game.solved());
+            for i in 0..w * h {
+                for _ in 0..d[2 + i] >> 4 {
+                    left(&mut game, i);
+                }
+            }
+            assert!(game.solved(), "seed {seed}");
+            assert_eq!(game.status(), format!("{} of {} cells connected", w * h, w * h));
+            // One cell turned (a corner always has a non-symmetric piece) breaks it.
+            let (x, y) = (0.5, 0.5);
+            game.input(&Input::Down { x, y, button: Button::Right });
+            assert!(!game.solved());
+            assert!(game.undo());
+            assert!(game.solved());
+            // Four clockwise turns bring it back.
+            for k in 0..4 {
+                game.input(&Input::Down { x, y, button: Button::Right });
+                assert_eq!(game.solved(), k == 3);
+            }
+        }
+    }
+
+    type Edge = ((usize, usize), (usize, usize));
+
+    /// Masks of a 4x4 board from a list of edges between (x, y) cells.
+    fn network(edges: &[Edge]) -> Vec<u8> {
+        let mut masks = vec![0u8; 16];
+        for &((x1, y1), (x2, y2)) in edges {
+            let d = match (x2 as i32 - x1 as i32, y2 as i32 - y1 as i32) {
+                (1, 0) => 0,
+                (0, 1) => 1,
+                (-1, 0) => 2,
+                _ => 3,
+            };
+            masks[y1 * 4 + x1] |= 1 << d;
+            masks[y2 * 4 + x2] |= 1 << ((d + 2) & 3);
+        }
+        masks
+    }
+
+    #[test]
+    fn any_valid_network_counts() {
+        // Two trees with the same piece at every cell up to rotation: the 2-switch
+        // ab,cd -> ac,bd with a=(1,1) b=(1,2) c=(2,1) d=(2,2) keeps every
+        // degree and shape because b and c are T pieces either way.
+        let common = [
+            ((1, 2), (1, 3)),
+            ((1, 3), (2, 3)),
+            ((2, 3), (3, 3)),
+            ((3, 3), (3, 2)),
+            ((3, 2), (3, 1)),
+            ((3, 1), (2, 1)),
+            ((1, 2), (0, 2)),
+            ((2, 1), (2, 0)),
+            ((0, 3), (0, 2)),
+            ((0, 1), (0, 2)),
+            ((0, 0), (0, 1)),
+            ((1, 0), (0, 0)),
+            ((3, 0), (3, 1)),
+        ];
+        let mut first = common.to_vec();
+        first.extend([((1, 1), (1, 2)), ((2, 1), (2, 2))]);
+        let mut second = common.to_vec();
+        second.extend([((1, 1), (2, 1)), ((1, 2), (2, 2))]);
+        let (one, two) = (network(&first), network(&second));
+        assert_ne!(one, two);
+        let mut d = vec![4, 4];
+        d.extend(one.iter().map(|&m| m | 1 << 4));
+        let mut game = parse(&d).unwrap();
+        assert!(!game.solved());
+        game.apply(PipesMove::All(two.clone()));
+        assert!(game.solved(), "a second valid network is not accepted");
+        assert_eq!(game.mism, 0);
+        game.apply(PipesMove::Turn(0, 1));
+        assert!(!game.solved());
+    }
+
+    #[test]
+    fn solved_matches_a_brute_force_check_on_small_boards() {
+        for (w, h) in [(2, 3), (3, 2), (3, 3)] {
+            let n = w * h;
+            for seed in 0..8 {
+                let d = desc(w, h, &format!("alt{seed}"));
+                let mut game = parse(&d).unwrap();
+                let sol = game.sol.clone();
+                for code in 0..4usize.pow(n as u32) {
+                    let masks: Vec<u8> = (0..n).map(|i| rot(sol[i], (code >> (2 * i)) as u8)).collect();
+                    let tree = count_mismatches(w, h, &masks) == 0 && flood_count(w, h, &masks, game.source) == n;
+                    game.apply(PipesMove::All(masks));
+                    assert_eq!(game.solved(), tree, "{w}x{h} seed {seed} code {code}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_2x2_board_is_solved_by_its_one_network() {
+        // Path (0,0)-(1,0)-(1,1)-(0,1), all pieces rotated once.
+        let sol = [1u8, 6, 1, 4 | 8];
+        let mut d = vec![2, 2];
+        d.extend(sol.iter().map(|&m| m | 1 << 4));
+        let mut game = load("pipes", &d).unwrap();
+        assert!(!game.solved());
+        for (i, _) in sol.iter().enumerate() {
+            let (x, y) = ((i % 2) as f32 + 0.5, (i / 2) as f32 + 0.5);
+            game.input(&Input::Down { x, y, button: Button::Left });
+        }
+        assert!(game.solved());
+    }
+
+    #[test]
+    fn corrupt_descriptions_are_refused() {
+        let mut d = desc(4, 4, "x");
+        d[3] |= 0x40;
+        assert!(load("pipes", &d).is_err());
+        let mut d = desc(4, 4, "x");
+        d[2] ^= 0x0F; // solution no longer a tree
+        assert!(load("pipes", &d).is_err());
+        assert!(load("pipes", &[2, 2, 1]).is_err());
+    }
+
+    #[test]
+    fn huge_board_generates_and_loads() {
+        let d = desc(3000, 3000, "huge");
+        let game = load("pipes", &d).unwrap();
+        assert!(!game.solved());
+        assert!(game.status().ends_with("loose ends"));
+    }
+}
