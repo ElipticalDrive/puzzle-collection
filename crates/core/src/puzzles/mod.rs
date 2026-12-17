@@ -25,6 +25,7 @@ pub mod kakurasu;
 pub mod kakuro;
 pub mod kurodoko;
 pub mod lights;
+pub mod lits;
 pub mod magnets;
 pub mod map;
 pub mod masyu;
@@ -80,6 +81,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &kakuro::Kakuro,
         &kurodoko::Kurodoko,
         &lights::Lights,
+        &lits::Lits,
         &magnets::Magnets,
         &map::Map,
         &masyu::Masyu,
