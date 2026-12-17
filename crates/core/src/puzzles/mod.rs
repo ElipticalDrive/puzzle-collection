@@ -23,6 +23,7 @@ pub mod mines;
 pub mod mosaic;
 pub mod nonogram;
 pub mod pipes;
+pub mod rowshift;
 pub mod shikaku;
 pub mod skyscrapers;
 pub mod slants;
@@ -58,6 +59,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &mosaic::Mosaic,
         &nonogram::Nonogram,
         &pipes::Pipes,
+        &rowshift::RowShift,
         &shikaku::Shikaku,
         &skyscrapers::Skyscrapers,
         &slants::Slants,
