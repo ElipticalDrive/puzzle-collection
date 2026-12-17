@@ -47,6 +47,7 @@ pub mod skyscrapers;
 pub mod slants;
 pub mod slidepipes;
 pub mod sliding;
+pub mod slidingblocks;
 pub mod slither;
 pub mod starbattle;
 pub mod sudoku;
@@ -107,6 +108,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &slants::Slants,
         &slidepipes::SlidePipes,
         &sliding::Sliding,
+        &slidingblocks::SlidingBlocks,
         &slither::Slither,
         &starbattle::StarBattle,
         &sudoku::Sudoku,
