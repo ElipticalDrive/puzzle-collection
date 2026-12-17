@@ -27,6 +27,7 @@ pub mod mosaic;
 pub mod nonogram;
 pub mod pegs;
 pub mod pipes;
+pub mod raydeduction;
 pub mod rowshift;
 pub mod samegame;
 pub mod shikaku;
@@ -71,6 +72,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &nonogram::Nonogram,
         &pegs::Pegs,
         &pipes::Pipes,
+        &raydeduction::RayDeduction,
         &rowshift::RowShift,
         &samegame::SameGame,
         &shikaku::Shikaku,
