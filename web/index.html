@@ -7,6 +7,14 @@
   <meta name="description" content="Elijah Furrer's Puzzle Collection: logic puzzles of any size, generated and played in your browser.">
   <title>Elijah Furrer's Puzzle Collection</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#f3f1ec" media="(prefers-color-scheme: light)" data-scheme="light">
+  <meta name="theme-color" content="#17181b" media="(prefers-color-scheme: dark)" data-scheme="dark">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Puzzles">
   <link rel="stylesheet" href="style.css">
   <script>
     // Before first paint, so a dark-theme visitor never sees a white flash.
@@ -29,7 +37,7 @@
       </h1>
       <div id="chips" role="group" aria-label="This puzzle's settings"></div>
       <div class="group">
-        <button id="new" type="button" class="primary" aria-haspopup="menu" aria-expanded="false" aria-controls="new-menu">New puzzle</button>
+        <button id="new" type="button" class="primary" aria-haspopup="menu" aria-expanded="false" aria-controls="new-menu" aria-label="New puzzle"><span class="word">New puzzle</span><span class="sign" aria-hidden="true">+</span></button>
         <div id="new-menu" tabindex="-1" hidden>
           <div id="choices" role="menu" aria-label="New puzzle"></div>
           <form id="custom" novalidate hidden>
@@ -44,13 +52,14 @@
         </div>
       </div>
       <div class="group">
-        <button id="undo" type="button" disabled>Undo</button>
-        <button id="redo" type="button" disabled>Redo</button>
+        <button id="undo" type="button" aria-label="Undo" disabled><span class="word">Undo</span><span class="sign" aria-hidden="true">↶</span></button>
+        <button id="redo" type="button" aria-label="Redo" disabled><span class="word">Redo</span><span class="sign" aria-hidden="true">↷</span></button>
         <button id="tree" type="button" aria-label="Undo tree" aria-haspopup="dialog" aria-expanded="false" aria-controls="tree-menu">
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="7" cy="4.500" r="2.200"/><circle cx="7" cy="19.500" r="2.200"/><circle cx="17" cy="14" r="2.200"/>
             <path d="M7 6.700v10.600M7 8.500c0 4 3 5.500 7.800 5.500"/>
           </svg>
+          <span class="label">Undo tree</span>
         </button>
         <button id="restart" type="button" disabled title="Undo everything">Restart</button>
         <button id="solve" type="button" disabled title="Show the solution">Solve</button>
@@ -61,12 +70,20 @@
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M8 13V6a1.5 1.5 0 0 1 3 0v5V4.5a1.5 1.5 0 0 1 3 0V11V6a1.5 1.5 0 0 1 3 0v6V9a1.5 1.5 0 0 1 3 0v6a6.5 6.5 0 0 1-6.500 6.500c-3 0-4.5-1.500-6-4l-2.8-4.3a1.5 1.5 0 0 1 2.400-1.700z"/>
           </svg>
+          <span class="label">Hand</span>
         </button>
         <button id="colours" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="colour-menu">Colours</button>
         <button id="screenshot" type="button" title="Save a picture of the whole board">Screenshot</button>
         <button id="share" type="button" title="Copy a link to this exact puzzle">Copy link</button>
-        <button id="theme" type="button" aria-label="Theme" title="Switch between light and dark">◐</button>
+        <button id="theme" type="button" aria-label="Theme" title="Switch between light and dark">◐<span class="label"> Theme</span></button>
+        <button id="full" type="button" aria-label="Full screen">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>
+          </svg>
+        </button>
+        <button id="more" type="button" aria-label="More" title="More" aria-haspopup="true" aria-expanded="false" aria-controls="more-menu">⋯</button>
       </div>
+      <div id="more-menu" role="group" aria-label="More" tabindex="-1" hidden></div>
     </div>
 
     <div id="tree-menu" role="dialog" aria-label="Undo tree" tabindex="-1" hidden>
@@ -114,6 +131,13 @@
         <button id="cancel" type="button">Cancel</button>
       </div>
       <div id="fatal" role="alert" hidden></div>
+      <div id="float" role="toolbar" aria-label="Full screen" hidden>
+        <button id="leave-full" type="button" aria-label="Leave full screen" title="Leave full screen (Esc)">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/>
+          </svg>
+        </button>
+      </div>
     </div>
 
     <div id="foot" tabindex="-1">
@@ -121,7 +145,7 @@
       <span id="versions" hidden><span id="versions-text" role="status"></span> <button id="restore" type="button">Restore the other version</button></span>
       <button id="update" type="button" title="A new version of the site is ready. Your game is kept." hidden>Update</button>
       <details id="how">
-        <summary id="how-summary">How to play</summary>
+        <summary id="how-summary" aria-label="How to play"><span class="word">How to play</span><span class="sign" aria-hidden="true">?</span></summary>
         <div id="how-text" tabindex="-1">
           <p id="blurb"></p>
           <p id="help"></p>

@@ -9,6 +9,7 @@ import { HistoryList } from './history.js';
 import { KEEP_DESC, aside, firstOf, getSave, keepPending, newestAt, putOver, putSave, putView, unfinished } from './saves.js';
 import { initSync, latest, saved as sendSave, showVersions } from './sync.js';
 import { initUpdate } from './update.js';
+import { anchorOf, closeMore, enterFull, initScreen, leaveFull, placeMore, toggleFull } from './screen.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('board');
@@ -1318,6 +1319,7 @@ const SHORTCUTS = [
   { keys: ['+', '='], does: 'Zoom in', run: () => zoomCentre(1.25) },
   { keys: ['-'], does: 'Zoom out', run: () => zoomCentre(0.8) },
   { keys: ['0', 'f'], button: 'fit', does: 'Fit the board to the window', run: () => fit() },
+  { keys: ['Shift+f'], button: 'full', does: 'Full screen: the board alone, with undo, redo and the way out', once: true, run: () => toggleFull() },
   { keys: ['h'], button: 'hand', does: 'Hand: drag anywhere to move the view; taps and holds do nothing', once: true, run: () => setHand(!handOn) },
   {
     keys: ['Shift+ArrowLeft', 'Shift+ArrowUp', 'Shift+ArrowRight', 'Shift+ArrowDown'],
@@ -1407,7 +1409,8 @@ function toggleHelp(open = !$('how').open) {
  * to read beside the board while playing.
  */
 function closePopups() {
-  const modal = !$('new-menu').hidden || !$('chooser').hidden || !$('colour-menu').hidden || !$('tree-menu').hidden;
+  const modal = closeMore()
+    || !$('new-menu').hidden || !$('chooser').hidden || !$('colour-menu').hidden || !$('tree-menu').hidden;
   closeColours();
   closeTree();
   closeChooser();
@@ -1417,12 +1420,11 @@ function closePopups() {
 }
 
 function closeAll() {
-  if (pending && current) abandon();
-  closeMenu();
-  closeColours();
-  closeTree();
-  closeChooser();
-  $('how').open = false;
+  const busy = pending && current;
+  if (busy) abandon();
+  const help = $('how').open;
+  // With nothing else to close, Escape leaves full screen.
+  if (!closePopups() && !busy && !help) leaveFull();
   focusBoard();
 }
 
@@ -1522,7 +1524,7 @@ function sameSettings() {
 function placeMenu() {
   const menu = $('new-menu');
   if (menu.hidden) return;
-  const button = $('new').getBoundingClientRect();
+  const button = anchorOf($('new'));
   menu.style.top = `${button.bottom + 4}px`;
   menu.style.maxHeight = `${Math.max(120, innerHeight - button.bottom - 12)}px`;
   menu.style.left = `${Math.max(8, Math.min(button.left, innerWidth - menu.offsetWidth - 8))}px`;
@@ -1852,7 +1854,7 @@ function findColours() {
 function placeColours() {
   const menu = $('colour-menu');
   if (menu.hidden) return;
-  const button = $('colours').getBoundingClientRect();
+  const button = anchorOf($('colours'));
   menu.style.top = `${button.bottom + 4}px`;
   menu.style.maxHeight = `${Math.max(120, innerHeight - button.bottom - 12)}px`;
   menu.style.left = `${Math.max(8, Math.min(button.left, innerWidth - menu.offsetWidth - 8))}px`;
@@ -1922,7 +1924,7 @@ function showTree() {
 function placeTree() {
   const menu = $('tree-menu');
   if (menu.hidden) return;
-  const button = $('tree').getBoundingClientRect();
+  const button = anchorOf($('tree'));
   menu.style.top = `${button.bottom + 4}px`;
   menu.style.maxHeight = `${Math.max(120, innerHeight - button.bottom - 12)}px`;
   menu.style.left = `${Math.max(8, Math.min(button.left, innerWidth - menu.offsetWidth - 8))}px`;
@@ -1958,7 +1960,7 @@ $('tree-menu').addEventListener('focusout', (e) => {
 
 // ------------------------------------------------------------------ gestures
 
-const PANELS = '#chooser, #puzzles, #bar, #tools, #new-menu, #colour-menu, #tree-menu, #how-text, #foot';
+const PANELS = '#chooser, #puzzles, #more-menu, #bar, #tools, #new-menu, #colour-menu, #tree-menu, #how-text, #foot';
 const FOCUSABLE = 'button:not(:disabled), a[href], input, select, textarea, summary, [tabindex]';
 
 const focusOn = (element) => element?.focus({ preventScroll: true });
@@ -1975,6 +1977,7 @@ document.addEventListener('pointerdown', (e) => {
   }
   // Leaving a popover closes it.
   if (!e.target.closest('#new-menu, #new')) closeMenu();
+  if (!e.target.closest('#more-menu, #more')) closeMore();
   if (!e.target.closest('#chooser, #pick')) closeChooser();
   if (!e.target.closest('#colour-menu, #colours')) closeColours();
   if (!e.target.closest(WITH_TREE)) closeTree();
@@ -1999,6 +2002,7 @@ $('chooser').addEventListener('focusout', (e) => {
 });
 window.addEventListener('resize', () => {
   fitTools();
+  placeMore();
   placeMenu();
   placeChooser();
   placeColours();
@@ -2101,7 +2105,7 @@ function placeChooser() {
     style.top = style.left = style.maxHeight = '';
     return;
   }
-  const button = $('pick').getBoundingClientRect();
+  const button = anchorOf($('pick'));
   style.top = `${button.bottom + 4}px`;
   style.left = `${button.left}px`;
   style.maxHeight = `${Math.max(240, innerHeight - button.bottom - 16)}px`;
@@ -2373,6 +2377,7 @@ async function boot() {
   new ResizeObserver(resize).observe(canvas);
   resize();
 
+  initScreen(focusBoard);
   initSync(forSync);
   initUpdate(() => !pending);
   const marks = unfinished().then((ids) => ids.forEach((id) => markUnfinished(id, true)));
@@ -2414,6 +2419,8 @@ async function boot() {
     openTree();
   } else if (query.get('open') === 'puzzles') {
     openChooser();
+  } else if (query.get('open') === 'full') {
+    enterFull();
   }
   if (query.has('gesture')) gestures(query.get('gesture').split(','));
   if (query.has('find')) {

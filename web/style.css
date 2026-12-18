@@ -79,7 +79,7 @@ button.primary:hover:not(:disabled) { background: var(--accent); filter: brightn
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* Panels take the focus when pressed, without a ring of their own. */
-#chooser:focus, #puzzles:focus, #bar:focus, #tools:focus, #new-menu:focus, #tree-menu:focus, #tree-list:focus, #foot:focus { outline: none; }
+#chooser:focus, #puzzles:focus, #bar:focus, #tools:focus, #new-menu:focus, #tree-menu:focus, #tree-list:focus, #foot:focus, #more-menu:focus { outline: none; }
 
 /* The chooser: a pop-over that app.js places under the button with the puzzle's
    name; on narrow screens, the whole window. */
@@ -489,21 +489,109 @@ body.shot { display: block; overflow: auto; }
 body.shot > * { display: none; }
 body.shot > canvas { display: block; }
 
+/* Words on wide screens, signs where room is short; labels only in the "more" menu. */
+.sign, .label, #more { display: none; }
+#full svg, #leave-full svg { display: block; }
+
+/* The notch and the rounded corners of a phone (the page is viewport-fit=cover). */
+main { padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+#bar { padding-top: calc(0.6rem + env(safe-area-inset-top)); }
+#foot { padding-bottom: calc(0.5rem + env(safe-area-inset-bottom)); }
+
+/* Full screen (screen.js): the board, the puzzle's tools and a small control. */
+body.full #bar, body.full #foot { display: none; }
+body.full main { display: flex; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+#float {
+  position: absolute;
+  right: 0.5rem;
+  bottom: 0.5rem;
+  z-index: 4;
+  display: flex;
+  gap: 0.3rem;
+  opacity: 0.8;
+}
+#float:hover, #float:focus-within { opacity: 1; }
+#float button { width: 40px; height: 40px; padding: 0; display: grid; place-items: center; }
+#float .word { display: none; }
+#float .sign { display: inline; font-size: 1.3rem; line-height: 1; }
+
 /* Narrow screens: the chooser takes the window. */
 @media (max-width: 760px) {
-  #chooser { inset: 0; width: auto; border: 0; border-radius: 0; }
+  #chooser { inset: 0; width: auto; border: 0; border-radius: 0; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
   #chooser header p { display: none; }
   #puzzles { padding: 0 0.4rem 0.6rem; }
   #chooser header { padding: 0.5rem 0.6rem; }
   #filter { flex: 1; font-size: 16px; /* smaller, and iOS zooms in */ }
   #filter, #chooser-close { height: 2.6rem; }
   #chooser-close { width: 2.6rem; padding: 0; }
-  #bar { gap: 0.4rem 0.6rem; padding: 0.4rem 0.6rem; }
-  #bar .group { flex-wrap: wrap; } /* or the last row of buttons makes a phone's page wider than it */
-  #bar button:not(.chip, #pick) { height: 1.9rem; padding: 0 0.55rem; }
-  .chip { font-size: 0.8rem; }
-  #title { flex-basis: 100%; }
-  #chips { order: 0; }
-  #foot { flex-direction: column; gap: 0.3rem; }
-  #how summary { text-align: left; }
+}
+
+/* Narrow and low screens: one row above the board and one below, targets of 40px (screen.js
+   holds the same query). */
+@media (max-width: 760px), (max-height: 500px) {
+  #bar { gap: 0.3rem; padding: 0.3rem 0.5rem; padding-top: calc(0.3rem + env(safe-area-inset-top)); }
+  #bar .group { gap: 0.3rem; }
+  #bar .group:not(:has(> button)) { display: none; }
+  #bar button { height: 40px; min-width: 40px; padding: 0 0.5rem; }
+  #bar .word { display: none; }
+  #bar .sign { display: inline; font-size: 1.3rem; line-height: 1; }
+  #title { flex: 1 1 5.5rem; font-size: 1rem; }
+  #bar #pick { width: 100%; gap: 0.4rem; padding: 0 0.4rem 0 0.25rem; }
+  #pick canvas { width: 30px; height: 30px; }
+  #pick::after { content: none; }
+  #bar #more { display: block; font-size: 1.2rem; }
+  #bar:has(#hand[aria-pressed="true"]) #more { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+
+  #more-menu {
+    position: fixed;
+    z-index: 20;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.35rem;
+    width: min(21rem, calc(100vw - 1rem));
+    overflow-y: auto;
+    padding: 0.5rem;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    box-shadow: 0 0.5rem 1.8rem rgb(0 0 0 / 0.28);
+  }
+  #more-menu > button { display: flex; align-items: center; justify-content: center; gap: 0.4rem; }
+  #more-menu .label { display: inline; }
+  #more-menu #chips { order: 0; grid-column: 1 / -1; flex: none; }
+  #more-menu #chips > * { display: flex; align-items: center; gap: 0.3em; min-height: 40px; }
+  #more-menu .switch::after { margin-left: 0.2em; }
+
+  #tools { padding: 0.3rem 0.5rem; max-height: 7rem; }
+  #tools:not(.compact) button { height: 40px; min-width: 40px; }
+
+  #foot { flex-wrap: wrap; align-items: center; gap: 0 0.6rem; padding: 0 0.5rem env(safe-area-inset-bottom); }
+  #how summary { display: grid; place-items: center; min-width: 40px; height: 40px; list-style: none; }
+  #how summary::-webkit-details-marker { display: none; }
+  #how .word { display: none; }
+  #how summary .sign { display: inline; font-size: 1.2rem; font-weight: 650; }
+}
+
+/* A phone on its side: the two bars share one line. */
+@media (max-height: 500px) and (min-width: 600px) {
+  body:not(.full) main {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-areas: "bar foot" "tools tools" "stage stage";
+  }
+  #bar { grid-area: bar; flex-wrap: nowrap; }
+  #title { flex: 0 1 auto; }
+  #foot {
+    grid-area: foot;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: 0;
+    border-top: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  #tools { grid-area: tools; }
+  #stage { grid-area: stage; }
+  #how-text { top: calc(100% + 0.5rem); bottom: auto; max-height: 75vh; }
 }

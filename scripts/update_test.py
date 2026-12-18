@@ -98,6 +98,10 @@ async def run(port, browser, site):
         await page.call("Page.navigate", url=f"http://127.0.0.1:{port}/{GAME}")
         await page.until(at("one"), "the first version on screen")
         await page.until(CONTROLLED, "the service worker in charge")
+        manifest = await page.js(MANIFEST)
+        icons = ["192x192 any", "192x192 maskable", "512x512 any", "512x512 maskable"]
+        assert manifest == ["standalone", True, True, icons], f"the manifest: {manifest}"
+        print("0. the manifest and its icons are read from the built site")
         start = (await read_state(page))["status"]
         await page.click("#board")
         await page.until(f"document.getElementById('status').textContent !== {json.dumps(start)}", "a move")
@@ -124,6 +128,17 @@ async def run(port, browser, site):
         names = await page.js("caches.keys()")
         assert len(names) == 1 and names[0].endswith("#three"), f"old versions are kept: {names}"
 
+
+# The manifest the page names and what it names itself: [display, start, scope, icons fetched whole].
+MANIFEST = """(async () => {
+  const at = document.querySelector('link[rel="manifest"]').href, m = await (await fetch(at)).json();
+  const icons = await Promise.all(m.icons.map(async (i) => {
+    const picture = await createImageBitmap(await (await fetch(new URL(i.src, at))).blob());
+    return `${picture.width}x${picture.height} ${i.purpose ?? 'any'}` + (`${picture.width}x${picture.height}` === i.sizes ? '' : ' wrong');
+  }));
+  return [m.display, new URL(m.start_url, at).href === new URL('.', location.href).href,
+    new URL(m.scope, at).href === new URL('.', location.href).href, icons.sort()];
+})()"""
 
 CONFIG = "fetch('api/config').then((r) => r.json())"
 KEPT = """caches.keys().then(async (names) => (await Promise.all(names.map(async (n) =>
