@@ -195,8 +195,11 @@ pub extern "C" fn efpc_save() {
 /// The pointer/length pair must be valid (see [`efpc_alloc`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn efpc_save_info(save: *const u8, save_len: usize) -> u32 {
-    let info = Saved::parse(unsafe { bytes(save, save_len) })
-        .map(|s| format!("{}\n{}\n{}\n{}\n{}", s.id, s.params, s.solved as u32, s.moves, s.seed).into_bytes());
+    let info = Saved::parse(unsafe { bytes(save, save_len) }).map(|s| {
+        // The client compares parameters as text, and an older save may lack a newer one.
+        let params = efpc_core::normalize(s.id, s.params).unwrap_or_else(|_| s.params.to_string());
+        format!("{}\n{}\n{}\n{}\n{}", s.id, params, s.solved as u32, s.moves, s.seed).into_bytes()
+    });
     finish(&mut state(), info)
 }
 

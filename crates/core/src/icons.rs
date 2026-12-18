@@ -99,7 +99,7 @@ pub const RECIPES: &[Recipe] = &[
     board("numberpath", PATHS, "w=4,h=4,mode=king", "a", "solve"),
     board("nurikabe", SHADING, "w=4,h=4", "k", "solve"),
     board("pegs", MOVING, "w=7,h=7,board=cross", "a", ""),
-    board("pipes", MOVING, "w=4,h=4", "a", "solve"),
+    board("pipes", MOVING, "w=4,h=4,wrap=off", "a", "solve"),
     board("raydeduction", FINDING, "w=4,h=4,balls=3,range=0", "h", "click:0.5:2.5 click:2.5:0.5 click:5.5:3.5 click:3.5:5.5 solve"),
     board("ripple", NUMBERS, "w=5,h=5,k=5", "j", ""),
     board("rowshift", MOVING, "w=3,h=3,moves=0", "a", ""),

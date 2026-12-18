@@ -8,6 +8,10 @@
 //! "no loose ends and connected" always means a tree. Any such arrangement
 //! wins, not only the generator's.
 //!
+//! With `wrap` on, the board is a torus: a connection that leaves one edge
+//! comes in at the opposite one. Its description starts with a 0 before the
+//! sizes; without wrap it is as it was before there was such a thing.
+//!
 //! Everything is linear in the number of cells. A move keeps the number of
 //! mismatched edges up to date in constant time; only when that count is
 //! zero is a flood fill needed to see whether the network is in one piece.
@@ -34,8 +38,12 @@ const DETAIL_SCALE: f32 = 5.0;
 /// How long a quarter turn takes to show, in milliseconds.
 const TURN_MS: u32 = 110;
 
-static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7)];
+static WRAP: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7),
+    ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7),
+    ParamSpec::choice("wrap", "Wrap around", &WRAP, 0).added(),
+];
 
 impl Puzzle for Pipes {
     fn id(&self) -> &'static str {
@@ -49,7 +57,8 @@ impl Puzzle for Pipes {
     }
     fn help(&self) -> &'static str {
         "Left-click a piece to turn it counter-clockwise, right-click to turn it clockwise. Every connection must \
-         meet a connection, none may point off the board, and all pieces must form one network. Any such \
+         meet a connection, none may point off the board, and all pieces must form one network. With wrap \
+         on (dashed frame) a pipe leaving the board comes in at the opposite side instead. Any such \
          arrangement wins, not only the one the puzzle was made from. Pieces wired to the centre square are \
          highlighted; on boards of more than about a million cells that is not tracked and every pipe has the \
          plain colour."
@@ -59,13 +68,14 @@ impl Puzzle for Pipes {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5x5", "w=5,h=5"),
-            ("7x7", "w=7,h=7"),
-            ("9x9", "w=9,h=9"),
-            ("13x11", "w=13,h=11"),
-            ("30x20", "w=30,h=20"),
-            ("100x70", "w=100,h=70"),
-            ("1000x700", "w=1000,h=700"),
+            ("5x5", "w=5,h=5,wrap=off"),
+            ("7x7", "w=7,h=7,wrap=off"),
+            ("9x9", "w=9,h=9,wrap=off"),
+            ("7x7 wrap", "w=7,h=7,wrap=on"),
+            ("13x11", "w=13,h=11,wrap=off"),
+            ("30x20", "w=30,h=20,wrap=off"),
+            ("100x70", "w=100,h=70,wrap=off"),
+            ("1000x700", "w=1000,h=700,wrap=off"),
         ]
     }
     fn animated(&self) -> bool {
@@ -75,16 +85,20 @@ impl Puzzle for Pipes {
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let n = w * h;
-        let mut sol = grow(w, h, rng);
+        let wrap = p.get("wrap") == 1;
+        let mut sol = grow(w, h, wrap, rng);
         let mut turns: Vec<u8> = (0..n).map(|_| rng.below(4) as u8).collect();
         let cur: Vec<u8> = sol.iter().zip(&turns).map(|(&m, &q)| rot(m, q)).collect();
-        if count_mismatches(w, h, &cur) == 0 && flood_count(w, h, &cur, n / 2 / w * w + w / 2) == n {
+        if count_mismatches(w, h, wrap, &cur) == 0 && flood_count(w, h, wrap, &cur, n / 2 / w * w + w / 2) == n {
             // Happens to be solved: turn a leaf, which always breaks it.
             let start = rng.below(n);
             let leaf = (0..n).map(|k| (start + k) % n).find(|&i| sol[i].count_ones() == 1).expect("a tree has leaves");
             turns[leaf] = (turns[leaf] + 1) & 3;
         }
         let mut out = Writer::new();
+        if wrap {
+            out.var(0);
+        }
         out.var(w as u64);
         out.var(h as u64);
         for (m, q) in sol.iter_mut().zip(&turns) {
@@ -105,37 +119,48 @@ fn rot(m: u8, q: u8) -> u8 {
 }
 
 /// The neighbour of cell `i` in direction `d` (0 right, 1 down, 2 left, 3 up).
-fn step(w: usize, h: usize, i: usize, d: usize) -> Option<usize> {
+fn step(w: usize, h: usize, wrap: bool, i: usize, d: usize) -> Option<usize> {
     let (x, y) = (i % w, i / w);
     match d {
-        0 => (x + 1 < w).then(|| i + 1),
-        1 => (y + 1 < h).then(|| i + w),
-        2 => (x > 0).then(|| i - 1),
-        _ => (y > 0).then(|| i - w),
+        0 if x + 1 < w => Some(i + 1),
+        0 => wrap.then(|| i + 1 - w),
+        1 if y + 1 < h => Some(i + w),
+        1 => wrap.then_some(x),
+        2 if x > 0 => Some(i - 1),
+        2 => wrap.then(|| i + w - 1),
+        _ if y > 0 => Some(i - w),
+        _ => wrap.then(|| i + (h - 1) * w),
     }
 }
 
-/// Edges whose two sides disagree, plus connections pointing off the board.
-fn count_mismatches(w: usize, h: usize, cur: &[u8]) -> usize {
+/// Edges whose two sides disagree, plus, without wrap, connections pointing off the board.
+fn count_mismatches(w: usize, h: usize, wrap: bool, cur: &[u8]) -> usize {
     let mut n = 0;
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
             let m = cur[i];
-            if x + 1 < w {
-                n += ((m ^ cur[i + 1] >> 2) & 1) as usize;
+            // Off the board is an empty cell.
+            let right = if x + 1 < w {
+                cur[i + 1]
+            } else if wrap {
+                cur[i + 1 - w]
             } else {
-                n += (m & 1) as usize;
-            }
-            if y + 1 < h {
-                n += (((m >> 1) ^ cur[i + w] >> 3) & 1) as usize;
+                0
+            };
+            let down = if y + 1 < h {
+                cur[i + w]
+            } else if wrap {
+                cur[x]
             } else {
-                n += (m >> 1 & 1) as usize;
-            }
-            if x == 0 {
+                0
+            };
+            n += ((m ^ right >> 2) & 1) as usize;
+            n += (((m >> 1) ^ down >> 3) & 1) as usize;
+            if !wrap && x == 0 {
                 n += (m >> 2 & 1) as usize;
             }
-            if y == 0 {
+            if !wrap && y == 0 {
                 n += (m >> 3 & 1) as usize;
             }
         }
@@ -144,19 +169,19 @@ fn count_mismatches(w: usize, h: usize, cur: &[u8]) -> usize {
 }
 
 /// Mismatches among the four edges of cell `i`.
-fn cell_mismatches(w: usize, h: usize, cur: &[u8], i: usize) -> usize {
+fn cell_mismatches(w: usize, h: usize, wrap: bool, cur: &[u8], i: usize) -> usize {
     let m = cur[i];
     let mut n = 0;
     for d in 0..4 {
         let mine = (m >> d) & 1;
-        let theirs = step(w, h, i, d).map_or(0, |j| (cur[j] >> ((d + 2) & 3)) & 1);
+        let theirs = step(w, h, wrap, i, d).map_or(0, |j| (cur[j] >> ((d + 2) & 3)) & 1);
         n += (mine != theirs) as usize;
     }
     n
 }
 
 /// Flood from `start` through matched edges; marks `seen`, returns how many.
-fn flood(w: usize, h: usize, cur: &[u8], start: usize, seen: &mut [bool]) -> usize {
+fn flood(w: usize, h: usize, wrap: bool, cur: &[u8], start: usize, seen: &mut [bool]) -> usize {
     let mut stack = vec![start as u32];
     seen[start] = true;
     let mut count = 0;
@@ -167,7 +192,7 @@ fn flood(w: usize, h: usize, cur: &[u8], start: usize, seen: &mut [bool]) -> usi
             if cur[i] >> d & 1 == 0 {
                 continue;
             }
-            if let Some(j) = step(w, h, i, d)
+            if let Some(j) = step(w, h, wrap, i, d)
                 && !seen[j]
                 && cur[j] >> ((d + 2) & 3) & 1 == 1
             {
@@ -179,12 +204,12 @@ fn flood(w: usize, h: usize, cur: &[u8], start: usize, seen: &mut [bool]) -> usi
     count
 }
 
-fn flood_count(w: usize, h: usize, cur: &[u8], start: usize) -> usize {
-    flood(w, h, cur, start, &mut vec![false; w * h])
+fn flood_count(w: usize, h: usize, wrap: bool, cur: &[u8], start: usize) -> usize {
+    flood(w, h, wrap, cur, start, &mut vec![false; w * h])
 }
 
 /// A random spanning tree grown from the centre cell, as masks.
-fn grow(w: usize, h: usize, rng: &mut Rng) -> Vec<u8> {
+fn grow(w: usize, h: usize, wrap: bool, rng: &mut Rng) -> Vec<u8> {
     let n = w * h;
     let mut masks = vec![0u8; n];
     let mut seen = vec![false; n];
@@ -198,7 +223,7 @@ fn grow(w: usize, h: usize, rng: &mut Rng) -> Vec<u8> {
         let mut free = [(0usize, 0usize); 4];
         let mut m = 0;
         for d in 0..4 {
-            if let Some(j) = step(w, h, i, d).filter(|&j| !seen[j]) {
+            if let Some(j) = step(w, h, wrap, i, d).filter(|&j| !seen[j]) {
                 free[m] = (j, d);
                 m += 1;
             }
@@ -219,7 +244,13 @@ fn grow(w: usize, h: usize, rng: &mut Rng) -> Vec<u8> {
 fn parse(desc: &[u8]) -> Result<PipesGame, String> {
     let corrupt = || "puzzle description is corrupt".to_string();
     let mut r = Reader::new(desc);
-    let w = r.range(2, MAX_SIDE)?;
+    let mut w = r.range(0, MAX_SIDE)?;
+    let wrap = w == 0;
+    if wrap {
+        w = r.range(2, MAX_SIDE)?;
+    } else if w < 2 {
+        return Err(corrupt());
+    }
     let h = r.range(2, MAX_SIDE)?;
     let n = w * h;
     let bytes = r.take(n)?;
@@ -231,12 +262,12 @@ fn parse(desc: &[u8]) -> Result<PipesGame, String> {
     // The stored solution must be a spanning tree: no mismatches, n-1 edges, connected.
     let source = h / 2 * w + w / 2;
     let ends: usize = sol.iter().map(|m| m.count_ones() as usize).sum();
-    if ends != 2 * (n - 1) || count_mismatches(w, h, &sol) != 0 || flood_count(w, h, &sol, source) != n {
+    if ends != 2 * (n - 1) || count_mismatches(w, h, wrap, &sol) != 0 || flood_count(w, h, wrap, &sol, source) != n {
         return Err(corrupt());
     }
-    let mism = count_mismatches(w, h, &cur);
+    let mism = count_mismatches(w, h, wrap, &cur);
     let powered = if n <= TRACK_LIMIT { vec![false; n] } else { Vec::new() };
-    let mut game = PipesGame { w, h, cur, sol, mism, powered, lit: 0, solved: false, source, turned: None };
+    let mut game = PipesGame { w, h, wrap, cur, sol, mism, powered, lit: 0, solved: false, source, turned: None };
     game.refresh();
     Ok(game)
 }
@@ -244,6 +275,8 @@ fn parse(desc: &[u8]) -> Result<PipesGame, String> {
 struct PipesGame {
     w: usize,
     h: usize,
+    /// Whether opposite edges join up.
+    wrap: bool,
     /// Current mask of every cell.
     cur: Vec<u8>,
     /// The generator's network, what Solve restores.
@@ -277,10 +310,10 @@ impl PipesGame {
         let n = self.w * self.h;
         if self.tracked() {
             self.powered.fill(false);
-            self.lit = flood(self.w, self.h, &self.cur, self.source, &mut self.powered);
+            self.lit = flood(self.w, self.h, self.wrap, &self.cur, self.source, &mut self.powered);
             self.solved = self.mism == 0 && self.lit == n;
         } else {
-            self.solved = self.mism == 0 && flood_count(self.w, self.h, &self.cur, self.source) == n;
+            self.solved = self.mism == 0 && flood_count(self.w, self.h, self.wrap, &self.cur, self.source) == n;
         }
     }
 
@@ -295,7 +328,19 @@ impl PipesGame {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
-        c.grid(v, t, w, h, 0, 0);
+        if self.wrap {
+            if s == 1 && v.scale >= DETAIL_SCALE {
+                for x in x0..=x1 {
+                    c.line(x as f32, y0 as f32, x as f32, y1 as f32, 0.0, t.grid);
+                }
+                for y in y0..=y1 {
+                    c.line(x0 as f32, y as f32, x1 as f32, y as f32, 0.0, t.grid);
+                }
+            }
+            open_frame(v, t, c, w, h);
+        } else {
+            c.grid(v, t, w, h, 0, 0);
+        }
         if s > 1 || v.scale < DETAIL_SCALE {
             // Flat samples, merged into runs of equal colour.
             for y in (y0..y1).step_by(s) {
@@ -359,6 +404,36 @@ fn piece(c: &mut Canvas, t: &Theme, (x, y): (f32, f32), tile: u16, short: f32) {
     }
 }
 
+/// The frame of a board whose edges join up: dashed, open in the middle of each
+/// cell's side where a pipe goes through. Zoomed out, a thin line.
+fn open_frame(v: &View, t: &Theme, c: &mut Canvas, w: usize, h: usize) {
+    let (x0, y0, x1, y1, s) = v.cells(w, h);
+    let (fw, fh) = (w as f32, h as f32);
+    if s > 1 || v.scale < DETAIL_SCALE {
+        for (ax, ay, bx, by) in [(0.0, 0.0, fw, 0.0), (0.0, fh, fw, fh), (0.0, 0.0, 0.0, fh), (fw, 0.0, fw, fh)] {
+            c.line(ax, ay, bx, by, 0.0, t.grid);
+        }
+        return;
+    }
+    let dash = |at: usize, end: f32| ((at as f32 - 0.22).max(0.0), (at as f32 + 0.22).min(end));
+    for x in x0..=x1 {
+        let (a, b) = dash(x, fw);
+        for (y, seen) in [(0.0, y0 == 0), (fh, y1 == h)] {
+            if seen {
+                c.line(a, y, b, y, 0.07, t.grid_bold);
+            }
+        }
+    }
+    for y in y0..=y1 {
+        let (a, b) = dash(y, fh);
+        for (x, seen) in [(0.0, x0 == 0), (fw, x1 == w)] {
+            if seen {
+                c.line(x, a, x, b, 0.07, t.grid_bold);
+            }
+        }
+    }
+}
+
 impl Tiles for PipesGame {
     fn grid(&self) -> TileGrid {
         TileGrid { x: 0.0, y: 0.0, w: self.w, h: self.h }
@@ -401,8 +476,12 @@ impl Tiles for PipesGame {
         }
     }
 
-    fn draw_over(&self, _: &View, theme: &Theme, c: &mut Canvas, t: f32) {
-        c.frame(theme, self.w, self.h);
+    fn draw_over(&self, v: &View, theme: &Theme, c: &mut Canvas, t: f32) {
+        if self.wrap {
+            open_frame(v, theme, c, self.w, self.h);
+        } else {
+            c.frame(theme, self.w, self.h);
+        }
         if let Some((cell, quarters)) = self.turned
             && t < 1.0
         {
@@ -439,9 +518,9 @@ impl Rules for PipesGame {
                 let old = self.cur[cell];
                 let new = rot(old, q);
                 if new != old {
-                    let before = cell_mismatches(self.w, self.h, &self.cur, cell);
+                    let before = cell_mismatches(self.w, self.h, self.wrap, &self.cur, cell);
                     self.cur[cell] = new;
-                    let after = cell_mismatches(self.w, self.h, &self.cur, cell);
+                    let after = cell_mismatches(self.w, self.h, self.wrap, &self.cur, cell);
                     self.mism = self.mism + after - before;
                     self.refresh();
                 }
@@ -454,7 +533,7 @@ impl Rules for PipesGame {
             }
             PipesMove::All(new) => {
                 let old = std::mem::replace(&mut self.cur, new);
-                self.mism = count_mismatches(self.w, self.h, &self.cur);
+                self.mism = count_mismatches(self.w, self.h, self.wrap, &self.cur);
                 self.refresh();
                 self.turned = None;
                 PipesMove::All(old)
@@ -511,9 +590,9 @@ mod tests {
                 let d = desc(w, h, &format!("t{seed}"));
                 let g = parse(&d).unwrap();
                 let n = w * h;
-                assert_eq!(count_mismatches(w, h, &g.sol), 0);
+                assert_eq!(count_mismatches(w, h, false, &g.sol), 0);
                 assert_eq!(g.sol.iter().map(|m| m.count_ones() as usize).sum::<usize>(), 2 * (n - 1));
-                assert_eq!(flood_count(w, h, &g.sol, g.source), n);
+                assert_eq!(flood_count(w, h, false, &g.sol, g.source), n);
                 assert!(!g.solved, "{w}x{h} seed {seed} starts solved");
             }
         }
@@ -617,7 +696,8 @@ mod tests {
                 let sol = game.sol.clone();
                 for code in 0..4usize.pow(n as u32) {
                     let masks: Vec<u8> = (0..n).map(|i| rot(sol[i], (code >> (2 * i)) as u8)).collect();
-                    let tree = count_mismatches(w, h, &masks) == 0 && flood_count(w, h, &masks, game.source) == n;
+                    let tree = count_mismatches(w, h, false, &masks) == 0
+                        && flood_count(w, h, false, &masks, game.source) == n;
                     game.apply(PipesMove::All(masks));
                     assert_eq!(game.solved(), tree, "{w}x{h} seed {seed} code {code}");
                 }
@@ -718,5 +798,66 @@ mod tests {
         let game = load("pipes", &d).unwrap();
         assert!(!game.solved());
         assert!(game.status().ends_with("loose ends"));
+    }
+
+    #[test]
+    fn a_board_without_wrap_is_what_it_was_before_wrap() {
+        let before = vec![4, 3, 49, 22, 3, 52, 34, 27, 63, 36, 9, 44, 25, 20];
+        for params in ["w=4,h=3", "w=4,h=3,wrap=off"] {
+            assert_eq!(generate("pipes", params, "fixed").unwrap(), before, "{params}");
+        }
+        // A save names its puzzle as it did, with or without the new parameter written out.
+        let save = |params| crate::Play::new("pipes", params, "fixed", &before).unwrap().save();
+        let old = save("w=4,h=3");
+        assert_eq!(old, save("w=4,h=3,wrap=off"));
+        let mark = "pipes/w=4,h=3/fixed/".bytes().chain(before.iter().copied());
+        let mark = mark.fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+        assert!(old.windows(4).any(|x| x == mark.to_le_bytes()));
+    }
+
+    #[test]
+    fn a_wrapped_board_is_a_tree_across_its_edges() {
+        for (w, h) in [(2, 2), (2, 7), (7, 2), (5, 5), (40, 30)] {
+            let n = w * h;
+            let mut crossing = 0;
+            for seed in 0..12 {
+                let d = generate("pipes", &format!("w={w},h={h},wrap=on"), &format!("w{seed}")).unwrap();
+                let mut game = parse(&d).unwrap();
+                let sol = game.sol.clone();
+                assert!(game.wrap && !game.solved(), "{w}x{h} seed {seed}");
+                assert_eq!(sol.iter().map(|m| m.count_ones() as usize).sum::<usize>(), 2 * (n - 1));
+                assert_eq!(count_mismatches(w, h, true, &sol), 0);
+                assert_eq!(flood_count(w, h, true, &sol, game.source), n);
+                crossing += (0..n).filter(|&i| i % w == w - 1 && sol[i] & 1 != 0).count();
+                crossing += (0..w).filter(|&x| sol[(h - 1) * w + x] & 2 != 0).count();
+                // Every piece turned back by clicks.
+                for (i, &q) in d[3..].iter().enumerate() {
+                    for _ in 0..q >> 4 {
+                        let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                        let Act::Move(mv) = game.input(&Input::Down { x, y, button: Button::Left }) else { panic!() };
+                        game.apply(mv);
+                    }
+                }
+                assert!(game.solved() && game.mism == 0 && game.lit == n, "{w}x{h} seed {seed}");
+                let leaf = sol.iter().position(|m| m.count_ones() == 1).unwrap();
+                game.apply(PipesMove::Turn(leaf as u32, 1));
+                assert!(!game.solved());
+                assert_eq!(game.mism, count_mismatches(w, h, true, &game.cur));
+            }
+            assert!(crossing > 0, "{w}x{h}: no link crosses an edge");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_frame_is_dashed() {
+        let lines = |params: &str| {
+            let g = load("pipes", &generate("pipes", params, "f").unwrap()).unwrap();
+            let v = View { x0: 0.0, y0: 0.0, x1: 3.0, y1: 3.0, scale: 40.0 };
+            let mut c = Canvas::default();
+            g.tiles().unwrap().draw_over(&v, &Theme::LIGHT, &mut c, 1.0);
+            c.cmds.len() / 7
+        };
+        assert_eq!(lines("w=3,h=3"), 4);
+        assert_eq!(lines("w=3,h=3,wrap=on"), 16);
     }
 }

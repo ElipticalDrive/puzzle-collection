@@ -41,7 +41,7 @@ pub fn find(id: &str) -> Option<&'static dyn Puzzle> {
 pub fn generate(id: &str, params: &str, seed: &str) -> Result<Vec<u8>, String> {
     let puzzle = find(id).ok_or_else(|| format!("unknown puzzle '{id}'"))?;
     let params = Params::parse(puzzle.params(), params)?;
-    let mut rng = Rng::from_text(&format!("{id}/{}/{seed}", params.encode()));
+    let mut rng = Rng::from_text(&format!("{id}/{}/{seed}", params.stable()));
     puzzle.generate(&params, &mut rng)
 }
 

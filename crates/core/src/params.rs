@@ -16,15 +16,23 @@ pub struct ParamSpec {
     pub label: &'static str,
     pub kind: Kind,
     pub default: i64,
+    /// Added after the puzzle's seeds and saves existed: see [`Params::stable`].
+    pub added: bool,
 }
 
 impl ParamSpec {
     pub const fn int(key: &'static str, label: &'static str, min: i64, max: i64, default: i64) -> Self {
-        ParamSpec { key, label, kind: Kind::Int { min, max }, default }
+        ParamSpec { key, label, kind: Kind::Int { min, max }, default, added: false }
     }
 
     pub const fn choice(key: &'static str, label: &'static str, names: &'static [&'static str], default: i64) -> Self {
-        ParamSpec { key, label, kind: Kind::Choice(names), default }
+        ParamSpec { key, label, kind: Kind::Choice(names), default, added: false }
+    }
+
+    /// Mark a parameter that came after the puzzle did.
+    pub const fn added(mut self) -> Self {
+        self.added = true;
+        self
     }
 }
 
@@ -67,8 +75,22 @@ impl Params {
     }
 
     pub fn encode(&self) -> String {
+        self.text(false)
+    }
+
+    /// [`Params::encode`] without the added parameters that have their default:
+    /// what seeds the generator and names a saved game, so that a parameter
+    /// added to a puzzle changes neither for those that do not use it.
+    pub fn stable(&self) -> String {
+        self.text(true)
+    }
+
+    fn text(&self, stable: bool) -> String {
         let mut out = String::new();
         for (s, v) in self.spec.iter().zip(&self.vals) {
+            if stable && s.added && *v == s.default {
+                continue;
+            }
             if !out.is_empty() {
                 out.push(',');
             }
