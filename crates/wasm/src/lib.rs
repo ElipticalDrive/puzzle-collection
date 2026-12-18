@@ -278,6 +278,29 @@ pub extern "C" fn efpc_command(cmd: u32) -> u32 {
     state().play.as_mut().is_some_and(|p| p.command(command)) as u32
 }
 
+/// Go to a node of the undo tree. Returns 1 if anything changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_go(node: u32) -> u32 {
+    state().play.as_mut().is_some_and(|p| p.go_to(node)) as u32
+}
+
+/// The undo tree into the output buffer, a row a node from the top down, each
+/// four little-endian `u32`: the node, its lane, the lanes passing by on the
+/// current path (a bit each) and the flags (see `efpc_core::Row`).
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_history() {
+    let mut s = state();
+    let rows = s.game().map_or(Vec::new(), |g| g.history());
+    s.out = rows.iter().flat_map(|r| [r.node, r.lane, r.passing, r.flags]).flat_map(u32::to_le_bytes).collect();
+}
+
+/// What a node of the undo tree changed, into the output buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_node_label(node: u32) {
+    let mut s = state();
+    s.out = s.game().map_or(String::new(), |g| g.node_label(node)).into_bytes();
+}
+
 /// Bit 0: solved. Bit 1: can undo. Bit 2: can redo.
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_flags() -> u32 {
@@ -654,6 +677,13 @@ mod tests {
         assert_eq!(seen(), before);
         efpc_save();
         assert_eq!(out(), save, "a resumed game saves as it was saved");
+        assert_eq!((efpc_command(2), efpc_flags()), (1, 0b100));
+        efpc_history();
+        let rows: Vec<u32> = out().chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert!(rows.len() > 4 && rows[..4] == [0, 0, 0, 1 | 2 | 8], "{rows:?}");
+        efpc_node_label(0);
+        assert_eq!(out(), b"Start");
+        assert_eq!((efpc_go(rows[4]), efpc_flags() & 2, efpc_go(rows[4]), efpc_go(9999)), (1, 2, 0, 0));
         assert_eq!((efpc_command(2), efpc_flags()), (1, 0b100));
         assert_eq!(resume(&save, &desc), 0);
 

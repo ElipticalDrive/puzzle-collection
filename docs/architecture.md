@@ -44,7 +44,7 @@ Two rules make any size workable, and every puzzle is written to them:
 1. **A move costs what it changes.** `Rules::apply` takes a move and returns
    the move that undoes it. Nothing is copied or rescanned per move; win
    detection is kept as counters updated incrementally. Undo history is a
-   list of inverse moves, so it is as small as the moves.
+   tree of inverse moves (see "Undo"), so it is as small as the moves.
 2. **Drawing costs what is on screen.** `Rules::draw` receives the visible
    rectangle and the zoom, and emits commands only for that. Zoomed far out,
    it samples the board (`View::stride`) so the work is bounded by the
@@ -73,6 +73,22 @@ A puzzle may also draw its last move part of the way done
 (`Rules::draw_anim`), from the few numbers `apply` kept about it. The page
 notices a move by the session's `epoch`, runs frames for `anim_ms`
 milliseconds if animations are on for that puzzle, and is idle again.
+
+### Undo
+
+Undo and redo act as in any program, but a move made after an undo drops
+nothing: it starts a branch. `history.rs` keeps the shape of the tree, `Session`
+the moves beside it: on the way from the start to where the game is, each
+node's moves take it back; elsewhere they do it again. Redo goes to the child
+last left, and `Game::go_to` undoes to the common ancestor and redoes from
+there, shown at rest. A node is what undo takes back as one: a move, a
+press-drag-release, or a step of a solve. A puzzle may name its moves
+(`Rules::label`); else they are "Move 17".
+
+At most 50 000 nodes and 4 million moves are kept. Above that the oldest
+leaves off the current path go, a batch at a time, so a move's share of it
+is small. The page's "Undo tree" panel (`web/history.js`) has a row for each
+node, laid out by the engine, and makes only the rows in view.
 
 ### Tiles
 
@@ -109,7 +125,7 @@ The screenshot is painted the same way, in strips. The icons, larger cells and
 
 `Play` (`save.rs`) holds a game and a journal of what its player did: every
 input, tool and command, in order. The engine is deterministic, so doing the
-same again in a fresh game gives the same board, undo and redo history and
+same again in a fresh game gives the same board, undo tree and
 tool; no puzzle has code for saving. A save is the journal behind a header
 that names the puzzle (id, parameters, seed) and carries a version, a
 checksum, a mark of the description, whether it is solved and how many moves
@@ -123,6 +139,10 @@ five. 100 000 pointer events are 110 to 290 KB and replay in about 10 ms.
 A solve is one byte: 3 for a solve in one move, 24 for one by the puzzle's own
 steps (`Rules::solve_steps`), which replaying makes again. Saves from before
 there were steps hold a 3 and stay as they were.
+
+Going to a node of the undo tree is kept as the node's number; the numbers
+follow from what was done. Since undone moves were always in the journal, even
+a save from before there was a tree opens with its branches.
 
 This rests on one rule: an input may depend on nothing outside the game, not
 the time, nor what was drawn. The one exception, the scale the board is drawn

@@ -451,6 +451,16 @@ impl Rules for NonoGame {
         (self.mx + self.w as f32, self.my + self.h as f32)
     }
 
+    fn label(&self, mv: &NonoMove) -> Option<String> {
+        let NonoMove::Set(i, state) = *mv else { return None };
+        let what = match state {
+            FILLED => "filled",
+            EMPTY => "marked empty",
+            _ => "cleared",
+        };
+        Some(format!("r{}c{} {what}", i as usize / self.w + 1, i as usize % self.w + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<NonoMove> {
         match *input {
             Input::Down { x, y, button } => {

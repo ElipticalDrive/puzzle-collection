@@ -79,7 +79,7 @@ button.primary:hover:not(:disabled) { background: var(--accent); filter: brightn
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* Panels take the focus when pressed, without a ring of their own. */
-#chooser:focus, #puzzles:focus, #bar:focus, #tools:focus, #new-menu:focus, #foot:focus { outline: none; }
+#chooser:focus, #puzzles:focus, #bar:focus, #tools:focus, #new-menu:focus, #tree-menu:focus, #tree-list:focus, #foot:focus { outline: none; }
 
 /* The chooser: a pop-over that app.js places under the button with the puzzle's
    name; on narrow screens, the whole window. */
@@ -295,6 +295,48 @@ main {
 #swatches button:hover { filter: brightness(1.06); }
 #swatches button[aria-pressed="false"] { text-decoration: line-through 2px; opacity: 0.75; border-style: dashed; border-color: var(--ink); }
 #colour-all { margin-top: 0.6rem; }
+
+/* The undo tree: a popover under its button; web/history.js makes the rows. */
+#tree-menu {
+  position: fixed;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  width: min(19rem, calc(100vw - 1rem));
+  padding: 0.6rem 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 0.5rem 1.8rem rgb(0 0 0 / 0.28);
+}
+#tree-note { margin: 0 0.8rem 0.5rem; color: var(--ink-soft); font-size: 0.9rem; }
+#tree-list { min-height: 0; max-height: 26rem; overflow: auto; overscroll-behavior: contain; border-top: 1px solid var(--line); }
+#tree-list > div { position: relative; }
+#tree-list [data-node] {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  height: 26px;
+  padding: 0 0.6rem;
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#tree-list span { overflow: hidden; text-overflow: ellipsis; }
+#tree-list svg { flex: none; }
+#tree-list .path { color: var(--ink); }
+#tree-list [data-node]:hover { background: var(--hover); }
+#tree-list [aria-selected="true"] { background: var(--hover); font-weight: 650; }
+#tree-list:focus-visible .active { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }
+#tree-list path { fill: none; stroke: var(--ink-soft); stroke-width: 1.5; opacity: 0.6; }
+#tree-list path.on { stroke: var(--accent); stroke-width: 2.5; opacity: 1; }
+#tree-list circle { fill: var(--panel); stroke: var(--ink-soft); stroke-width: 1.5; }
+#tree-list circle.on { fill: var(--accent); stroke: var(--accent); }
+#tree svg { display: block; }
 
 #choices button {
   display: block;

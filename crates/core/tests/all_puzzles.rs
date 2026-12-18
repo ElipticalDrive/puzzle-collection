@@ -410,6 +410,11 @@ fn random_play_is_reversible() {
                 2 => {
                     game.undo();
                 }
+                3 if step % 3 == 0 => {
+                    let rows = game.history();
+                    let gone = game.go_to(rows[rng.below(rows.len())].node);
+                    assert!(!gone || game.anim_ms() == 0, "{ctx}: going to a node has no motion");
+                }
                 3 => {
                     game.redo();
                 }
@@ -436,14 +441,17 @@ fn random_play_is_reversible() {
                 let _ = game.status();
             }
         }
+        // A keyboard cursor is hidden by a press beside the board: in Untangle not by the
+        // middle button, and the left one moves or lifts something in Gems and Hanoi.
+        for button in [Button::Middle, Button::Right] {
+            game.input(&Input::Down { x: -9.0, y: -9.0, button });
+            game.input(&Input::Up { x: -9.0, y: -9.0, button });
+        }
         game.restart();
         assert!(!game.can_undo(), "{ctx}");
         if tools > 0 {
             game.set_tool(start_tool);
         }
-        // A keyboard cursor is hidden by a press beside the board.
-        game.input(&Input::Down { x: -9.0, y: -9.0, button: Button::Middle });
-        game.input(&Input::Up { x: -9.0, y: -9.0, button: Button::Middle });
         assert_eq!(snapshot(&*game), start, "{ctx}: undoing everything did not restore the start");
         assert!(!game.solved(), "{ctx}");
     }

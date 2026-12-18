@@ -9,10 +9,10 @@ path and anything the page logged to the console as an error. The page generates
 thread here (`?noworker`), because headless Chromium does not wait for a worker. The picture is the puzzle as
 generated, unless --query presses something.
 --query adds to the address's query: `shot=full` (the page becomes the Screenshot button's
-picture of the whole board), `open=new`, `open=custom`, `open=help` or `open=puzzles` (that panel is open;
+picture of the whole board), `open=new`, `open=custom`, `open=help`, `open=tree` (the undo tree) or `open=puzzles` (that panel is open;
 with a tall --size the last is the contact sheet of all icons, at `icon=40` pixels if asked; `time`
 puts how long they took in the status line, in a real browser: the clock stands still here),
-`press=ArrowLeft,5,click:1.5:0.5` (keys and left clicks, in world units, sent to the game),
+`press=ArrowLeft,5,click:1.5:0.5` (keys and left clicks, in world units, sent to the game; also `undo`, `redo`, `restart`, `solve`),
 and with it `t=0.5` (the last move's animation stands still halfway) or `reload` (the page then
 leaves and opens again without an address: the picture shows what was saved). Saved games do
 not pass from one run to the next: each serves at another port, which is another site.

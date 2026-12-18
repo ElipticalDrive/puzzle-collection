@@ -264,6 +264,11 @@ impl Rules for LightsGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn label(&self, mv: &LightsMove) -> Option<String> {
+        let LightsMove::Press(i, _) = *mv else { return None };
+        Some(format!("r{}c{} pressed", i as usize / self.w + 1, i as usize % self.w + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<LightsMove> {
         match *input {
             Input::Down { x, y, button } => {

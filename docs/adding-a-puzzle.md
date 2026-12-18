@@ -85,6 +85,8 @@ Pipes for an example.
   touch) the secondary one: clear, mark, rotate the other way.
 - Dragging repeats the action across cells where that makes sense. Moves
   made in one press-drag-release are undone together, automatically.
+- The undo tree lists moves as "Move 17", unless `Rules::label` says in a few
+  words what a move changes (see `sudoku.rs`: "r3c4 = 5").
 - The middle button never reaches a puzzle (the page pans with it).
 - If the player chooses among values (colours, digits), offer them as
   `tools` so they work by mouse and touch, and accept digit keys too.

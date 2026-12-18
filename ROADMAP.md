@@ -71,8 +71,8 @@ had. Puzzles are listed under the common name of their genre.
 
 ## Next
 
-The feedback steps: drag-to-copy and more colours in Map Coloring, an undo
-tree, a mobile layout, a tile atlas for the tile puzzles. Then more puzzles.
+The feedback steps: drag-to-copy and more colours in Map Coloring, a mobile
+layout, a tile atlas for the tile puzzles. Then more puzzles.
 
 ## Engine and client
 

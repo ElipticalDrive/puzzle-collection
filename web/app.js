@@ -5,6 +5,7 @@ import { loadEngine } from './engine.js';
 import { paint, css, boardCss, coloursIn, setGreys } from './paint.js';
 import { TileView } from './tiles.js';
 import { Icons } from './icons.js';
+import { HistoryList } from './history.js';
 import { KEEP_DESC, firstOf, keepPending, putSave, putView, unfinished } from './saves.js';
 import { initSync, latest, saved as sendSave, showVersions } from './sync.js';
 import { initUpdate } from './update.js';
@@ -891,6 +892,7 @@ function refresh() {
   $('redo').disabled = !flags.canRedo;
   $('restart').disabled = !flags.canUndo;
   $('solve').disabled = flags.solved;
+  if (!$('tree-menu').hidden) showTree();
   showGameStatus();
   const tool = engine.tool();
   Array.from($('tools').children).forEach((button, i) => {
@@ -1120,6 +1122,7 @@ const SHORTCUTS = [
   { keys: ['Shift+n'], does: 'New puzzle with the same settings', once: true, run: () => sameSettings() },
   { keys: ['u', 'Ctrl+z'], button: 'undo', does: 'Undo', run: () => command('undo') },
   { keys: ['r', 'Ctrl+y', 'Ctrl+Shift+z'], button: 'redo', does: 'Redo', run: () => command('redo') },
+  { keys: ['t'], button: 'tree', does: 'Undo tree: every branch of your moves, to go back to', once: true, run: () => openTree() },
   { keys: ['+', '='], does: 'Zoom in', run: () => zoomCentre(1.25) },
   { keys: ['-'], does: 'Zoom out', run: () => zoomCentre(0.8) },
   { keys: ['0', 'f'], button: 'fit', does: 'Fit the board to the window', run: () => fit() },
@@ -1212,8 +1215,9 @@ function toggleHelp(open = !$('how').open) {
  * to read beside the board while playing.
  */
 function closePopups() {
-  const modal = !$('new-menu').hidden || !$('chooser').hidden || !$('colour-menu').hidden;
+  const modal = !$('new-menu').hidden || !$('chooser').hidden || !$('colour-menu').hidden || !$('tree-menu').hidden;
   closeColours();
+  closeTree();
   closeChooser();
   closeMenu();
   $('how').open = false;
@@ -1224,6 +1228,7 @@ function closeAll() {
   if (pending && current) abandon();
   closeMenu();
   closeColours();
+  closeTree();
   closeChooser();
   $('how').open = false;
   focusBoard();
@@ -1249,7 +1254,7 @@ window.addEventListener('keydown', (e) => {
   }
   if (target && target.closest('input, select, textarea')) return;
   // In a panel to read or scroll, the arrows and Space are the browser's and the game gets nothing.
-  const reading = target && target.closest('#chooser, #how-text, #colour-menu');
+  const reading = target && target.closest('#chooser, #how-text, #colour-menu, #tree-menu');
   if (reading && (e.code === 'Space' || e.key.startsWith('Arrow'))) return;
   const onControl = target && target.closest('button, a, summary');
 
@@ -1331,6 +1336,7 @@ function placeMenu() {
 function openMenu() {
   if (!basis()) return false;
   closeColours();
+  closeTree();
   closeChooser();
   showChoices();
   return true;
@@ -1580,6 +1586,7 @@ function placeColours() {
 function openColours() {
   if (!current) return false;
   closeMenu();
+  closeTree();
   closeChooser();
   $('how').open = false;
   $('swatches').replaceChildren();
@@ -1611,9 +1618,66 @@ $('colour-menu').addEventListener('focusout', (e) => {
   if (e.relatedTarget && !e.relatedTarget.closest('#colour-menu, #colours')) closeColours();
 });
 
+// ---------------------------------------------------------------- undo tree
+
+const historyList = new HistoryList($('tree-list'), $('tree-note'), (node) => {
+  engine.goTo(node);
+  refresh();
+});
+/** The game and its epoch when the open list was last read. */
+let listed = null;
+/** Where a press, or the focus, leaves the undo tree open: what changes it is to be seen in it. */
+const WITH_TREE = '#tree-menu, #tree, #undo, #redo, #restart, #solve';
+
+/** Bring the open list up to date. */
+function showTree() {
+  const epoch = engine.epoch();
+  if (listed?.game === current && listed.epoch === epoch) return;
+  const anew = listed?.game !== current;
+  listed = { game: current, epoch };
+  historyList.update(engine, anew);
+}
+
+function placeTree() {
+  const menu = $('tree-menu');
+  if (menu.hidden) return;
+  const button = $('tree').getBoundingClientRect();
+  menu.style.top = `${button.bottom + 4}px`;
+  menu.style.maxHeight = `${Math.max(120, innerHeight - button.bottom - 12)}px`;
+  menu.style.left = `${Math.max(8, Math.min(button.left, innerWidth - menu.offsetWidth - 8))}px`;
+}
+
+function openTree() {
+  if (!current) return false;
+  closeMenu();
+  closeColours();
+  closeChooser();
+  $('how').open = false;
+  $('tree-menu').hidden = false;
+  $('tree').setAttribute('aria-expanded', 'true');
+  placeTree();
+  listed = null;
+  showTree();
+  $('tree-list').focus();
+  return true;
+}
+
+function closeTree() {
+  $('tree-menu').hidden = true;
+  $('tree').setAttribute('aria-expanded', 'false');
+}
+
+$('tree').addEventListener('click', () => {
+  if ($('tree-menu').hidden) openTree();
+  else closeTree();
+});
+$('tree-menu').addEventListener('focusout', (e) => {
+  if (e.relatedTarget && !e.relatedTarget.closest(WITH_TREE)) closeTree();
+});
+
 // ------------------------------------------------------------------ gestures
 
-const PANELS = '#chooser, #puzzles, #bar, #tools, #new-menu, #colour-menu, #how-text, #foot';
+const PANELS = '#chooser, #puzzles, #bar, #tools, #new-menu, #colour-menu, #tree-menu, #how-text, #foot';
 const FOCUSABLE = 'button:not(:disabled), a[href], input, select, textarea, summary, [tabindex]';
 
 const focusOn = (element) => element?.focus({ preventScroll: true });
@@ -1632,6 +1696,7 @@ document.addEventListener('pointerdown', (e) => {
   if (!e.target.closest('#new-menu, #new')) closeMenu();
   if (!e.target.closest('#chooser, #pick')) closeChooser();
   if (!e.target.closest('#colour-menu, #colours')) closeColours();
+  if (!e.target.closest(WITH_TREE)) closeTree();
   const panel = e.target.closest(PANELS);
   if (!panel) return;
   let item = e.target.closest('label')?.control ?? e.target.closest(FOCUSABLE);
@@ -1656,6 +1721,7 @@ window.addEventListener('resize', () => {
   placeMenu();
   placeChooser();
   placeColours();
+  placeTree();
 });
 
 // ---------------------------------------------------------------- chooser
@@ -1763,6 +1829,7 @@ function placeChooser() {
 /** `typing`: the search field takes the focus, which on a touch screen raises the keyboard. */
 function openChooser(typing = true) {
   closeColours();
+  closeTree();
   closeMenu();
   $('how').open = false;
   $('chooser').hidden = false;
@@ -1913,7 +1980,7 @@ labelShortcuts();
 
 /**
  * `?press=ArrowLeft,5,click:1.5:0.5` plays these: key names or characters, and clicks at world
- * coordinates. With `t`, the last move then stands still that far done, whatever the switch says.
+ * coordinates, and `undo`, `redo`, `restart` and `solve`. With `t`, the last move then stands still that far done, whatever the switch says.
  */
 function pressAll(presses, t) {
   for (const press of presses) {
@@ -1921,6 +1988,8 @@ function pressAll(presses, t) {
     if (x !== undefined) {
       engine.pointer(0, 0, Number(x), Number(y));
       engine.pointer(2, 0, Number(x), Number(y));
+    } else if (['undo', 'redo', 'restart', 'solve'].includes(press)) {
+      engine[press]();
     } else if (press) {
       engine.key(KEYS[press] ?? press.codePointAt(0));
     }
@@ -2054,6 +2123,8 @@ async function boot() {
     showCustom();
   } else if (query.get('open') === 'help') {
     toggleHelp(true);
+  } else if (query.get('open') === 'tree') {
+    openTree();
   } else if (query.get('open') === 'puzzles') {
     openChooser();
   }

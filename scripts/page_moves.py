@@ -470,7 +470,83 @@ async def first_visit(board):
     return "a first visit opens a puzzle's first preset; stored parameters are used"
 
 
-PARTS = [("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
+async def undo_tree(board):
+    page = board.page
+    await board.open("lights", "w=5,h=5", "tree")
+    await board.fitted(5, 5)
+    rows = """[...document.querySelectorAll('#tree-list [data-node]')].map((row) =>
+        [row.textContent, row.getAttribute('aria-selected') === 'true', row.classList.contains('path')])"""
+    hidden = "document.getElementById('tree-menu').hidden"
+
+    async def pick(label):
+        """Click the row with this label."""
+        await page.js(f"""[...document.querySelectorAll('#tree-list [data-node]')]
+            .find((row) => row.textContent === {json.dumps(label)}).id = 'wanted'""")
+        await page.click("#wanted")
+        await board.settle()
+
+    async def seen():
+        return await board.picture(), await board.status()
+
+    await board.click(0.5, 0.5)
+    one = await seen()
+    await board.click(1.5, 0.5)
+    await board.click(2.5, 0.5)
+    old = await seen()
+    await board.button("undo")
+    await board.button("undo")
+    check(await seen() == one, "two undos do not lead back to the first move")
+    await board.click(4.5, 4.5)
+    new = await seen()
+    await board.button("tree")
+    check(await page.js(rows) == [["Start", False, True], ["r1c1 pressed", False, True], ["r5c5 pressed", True, True],
+                                  ["r1c2 pressed", False, False], ["r1c3 pressed", False, False]],
+          f"the tree after a move made over two undone: {await page.js(rows)}")
+    await board.shot("undo-tree")
+    await pick("r1c3 pressed")
+    check(await seen() == old, "choosing the end of the old branch does not bring its board back")
+    check(not await page.js(hidden), "choosing a move closed the tree")
+    # The tree follows the buttons, and redo the branch last left.
+    await board.button("undo")
+    check([row[1] for row in await page.js(rows)].index(True) == 3, "the tree does not follow Undo")
+    await board.button("undo")
+    await board.button("redo")
+    await board.button("redo")
+    check(await seen() == old, "redo does not follow the branch last left")
+    await pick("r5c5 pressed")
+    check(await seen() == new, "choosing the new branch does not bring its board back")
+    # By keys: up to the first move. The game gets none of them.
+    await page.js("document.getElementById('tree-list').focus()")
+    await board.key("ArrowUp", 38)
+    await board.key("Enter", 13)
+    check(await seen() == one, "the arrow keys and Enter do not lead to the first move")
+    await board.key("Escape", 27)
+    check(await page.js(hidden), "Escape does not close the tree")
+    # It is saved, with where the game is in it.
+    await asyncio.sleep(1.5)
+    await page.js("window.old = true")
+    await page.call("Page.reload")
+    await page.until("!window.old && document.getElementById('busy')?.hidden"
+                     " && document.getElementById('status').textContent !== ''", "the game after a reload", 10)
+    check(await seen() == one, "the game after a reload is not where it was in the tree")
+    await board.button("tree")
+    check([row[1] for row in await page.js(rows)] == [False, True, False, False, False], "a reload lost the tree")
+    await board.button("redo")
+    check(await seen() == new, "after a reload redo does not follow the branch last left")
+    # A long one: only what is in view is made.
+    await board.open("nonogram", "w=60,h=50", "tree")
+    await board.button("solve")
+    await board.button("tree")
+    count = await page.js("Number(document.querySelector('#tree-list [data-node]').getAttribute('aria-setsize'))")
+    made = await page.js("document.querySelectorAll('#tree-list [data-node]').length")
+    last = await page.js("document.querySelector('#tree-list [aria-selected=true]')?.textContent")
+    check(count > 500 and made < 40, f"{made} rows made for a tree of {count}")
+    check(last == f"Solve, {count - 1} of {count - 1}", f"the tree does not open at the last step, but at {last}")
+    await board.key("Escape", 27)
+    return "a move after an undo starts a branch, the tree shows both and goes to either, by mouse and by keys, also after a reload"
+
+
+PARTS = [("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list),
          ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
          ("leaving", leaving), ("first visit", first_visit)]

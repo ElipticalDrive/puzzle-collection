@@ -135,6 +135,21 @@ export class Engine {
   restart() { return this.#x.efpc_command(2) !== 0; }
   solve() { return this.#x.efpc_command(3) !== 0; }
 
+  /** Go to a node of the undo tree. */
+  goTo(node) { return this.#x.efpc_go(node) !== 0; }
+
+  /** The undo tree as rows of four numbers: node, lane, passing lanes and flags (crates/core/src/history.rs). */
+  history() {
+    this.#x.efpc_history();
+    return new Uint32Array(this.#out().slice().buffer);
+  }
+
+  /** What a node of the undo tree changed. */
+  nodeLabel(node) {
+    this.#x.efpc_node_label(node);
+    return this.#outText();
+  }
+
   /** How long the last change takes to show, in milliseconds; 0 for at once. */
   animMs() { return this.#x.efpc_anim_ms(); }
   /** Changes with every move applied, undo and redo included. */

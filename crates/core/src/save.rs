@@ -4,7 +4,7 @@
 //! The engine is deterministic, so a game is its puzzle plus every input it
 //! was given, in order. [`Play`] passes inputs on to the game and writes each
 //! into the journal; loading a save plays the journal into a fresh game, which
-//! brings back the board, the undo and redo history and the chosen tool for
+//! brings back the board, the undo tree and the chosen tool for
 //! every kind of puzzle alike. Cost: linear in what the player did.
 //!
 //! ```text
@@ -26,6 +26,7 @@
 //! 16 + b dx dy      released
 //! 20 + b            released where the pointer last was
 //! 24                solve step by step
+//! 25 node           gone to a node of the undo tree (var)
 //! ```
 //!
 //! `dx` and `dy` are zigzag `var`s: steps from the pointer's last position.
@@ -83,6 +84,7 @@ const DRAG: u8 = 12;
 const UP: u8 = 16;
 const UP_HERE: u8 = 20;
 const SOLVE: u8 = 24;
+const GO: u8 = 25;
 const SHORT_DRAG: u8 = 0x80;
 
 /// A player's command that is not an input to the puzzle itself.
@@ -265,6 +267,17 @@ impl Play {
         changed
     }
 
+    /// Go to a node of the undo tree. The numbers of the nodes follow from what
+    /// was done, so a replay has the same. Returns true if anything changed.
+    pub fn go_to(&mut self, node: u32) -> bool {
+        let changed = self.game.go_to(node);
+        if changed {
+            self.journal.u8(GO);
+            self.journal.var(node as u64);
+        }
+        changed
+    }
+
     pub fn set_tool(&mut self, tool: usize) {
         self.journal.u8(TOOL);
         self.journal.var(tool as u64);
@@ -312,6 +325,12 @@ impl Play {
             }
             match op {
                 SOLVE => _ = self.command(Command::Solve),
+                GO => {
+                    let node = r.range(0, u32::MAX as usize).map_err(|_| CORRUPT)?;
+                    if !self.go_to(node as u32) {
+                        return Err(CORRUPT.into());
+                    }
+                }
                 TOOL => self.set_tool(r.range(0, u32::MAX as usize).map_err(|_| CORRUPT)?),
                 KEY | OLD_KEY => {
                     let code = r.range(0, u32::MAX as usize).map_err(|_| CORRUPT)?;
@@ -460,6 +479,31 @@ mod tests {
             assert_eq!(back.save(), save, "{id}: saved again");
             assert!(back.command(Command::Undo) && !back.game().can_undo(), "{id}");
             assert_eq!(back.game().status(), start, "{id}");
+        }
+    }
+
+    /// Saves written when undo was a stack: the save in hex, then the status
+    /// line, the moves applied and how many undos and redos there were. They
+    /// hold drags, undos amid a drag, moves after an undo, a restart and a solve.
+    #[test]
+    fn saves_from_before_the_tree_play_as_they_did() {
+        for line in include_str!("../tests/old_saves.txt").lines() {
+            let [hex, status, moves, undos, redos] = line.split('\t').collect::<Vec<_>>()[..] else { panic!("{line}") };
+            let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
+            let save: Vec<u8> = (0..hex.len()).step_by(2).map(byte).collect();
+            let saved = Saved::parse(&save).unwrap();
+            let desc = generate(saved.id, saved.params, saved.seed).unwrap();
+            let mut play = saved.resume(&desc).unwrap();
+            assert_eq!(play.save(), save, "{}: saved again", saved.id);
+            assert_eq!((play.game().status(), play.game().epoch().to_string()), (status.into(), moves.into()));
+            let mut count = |command| std::iter::from_fn(|| play.command(command).then_some(())).count();
+            let (redone, undone) = (count(Command::Redo), count(Command::Undo));
+            assert_eq!(
+                (redone.to_string(), (undone - redone).to_string()),
+                (redos.into(), undos.into()),
+                "{}",
+                saved.id
+            );
         }
     }
 

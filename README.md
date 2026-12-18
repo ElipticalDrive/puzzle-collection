@@ -12,6 +12,8 @@ rather than stored. It shares no code with it. What is different here:
   screen, never to the board.
 - **More knobs.** Map Coloring takes 3 to 64 colours, Sudoku any box shape,
   and so on.
+- **Undo forgets nothing.** A move made after an undo starts a branch; the
+  undo tree (the button beside Redo) shows every branch and goes to any move.
 - **The browser does the work.** The engine is Rust compiled to WebAssembly;
   generation runs in a worker thread on the player's machine. The server is
   a static host that fits in a few megabytes of memory.

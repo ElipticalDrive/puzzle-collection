@@ -487,6 +487,16 @@ impl Rules for SudokuGame {
         (self.n as f32, self.n as f32)
     }
 
+    fn label(&self, mv: &SudokuMove) -> Option<String> {
+        let at = |i: u32| format!("r{}c{}", i as usize / self.n + 1, i as usize % self.n + 1);
+        match *mv {
+            SudokuMove::Set(i, 0) => Some(format!("{} cleared", at(i))),
+            SudokuMove::Set(i, v) => Some(format!("{} = {v}", at(i))),
+            SudokuMove::Mark(i, v) => Some(format!("{} note {v}", at(i))),
+            SudokuMove::All(_) => None,
+        }
+    }
+
     fn input(&mut self, input: &Input) -> Act<SudokuMove> {
         match *input {
             Input::Down { x, y, button } => {
