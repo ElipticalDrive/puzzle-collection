@@ -36,7 +36,7 @@ pub struct Flood;
 const MAX_SIDE: usize = 2000;
 const MAX_SLACK: usize = 1000;
 /// How long the new colour takes to spread, whatever the board's size.
-const SPREAD_MS: u32 = 220;
+const SPREAD_MS: u32 = 200;
 /// The mark on the top-left cell; dark in both themes, as it sits on a palette colour.
 const MARK: u32 = 0x1B1C1F;
 
