@@ -36,6 +36,8 @@ const WORK: usize = 4_000_000;
 const TRIES: usize = 300;
 /// Pulls within reach to collect before choosing one.
 const CHOICES: usize = 12;
+/// How long a step, a push or a walk is shown.
+const SLIDE_MS: u32 = 110;
 
 const WALL: u8 = 1;
 const TARGET: u8 = 2;
@@ -66,6 +68,9 @@ impl Puzzle for BoxPusher {
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
+    }
+    fn animated(&self) -> bool {
+        true
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
@@ -554,6 +559,16 @@ struct BoxGame {
     moves: usize,
     /// Where the stored solution ends.
     answer: State,
+    /// What the last move moved, for its animation.
+    slid: Option<Slid>,
+}
+
+/// Where the last move came from. The keeper is now at `BoxGame::keeper`.
+#[derive(Clone, Copy)]
+struct Slid {
+    keeper: usize,
+    /// The cells a box left and entered.
+    boxed: Option<(usize, usize)>,
 }
 
 enum Move {
@@ -582,6 +597,7 @@ impl BoxGame {
             keeper: 0,
             moves: 0,
             answer: State::default(),
+            slid: None,
         };
         game.set_state(&State { boxes: level.boxes.clone(), keeper: level.keeper as usize, moves: 0 });
         game
@@ -601,6 +617,7 @@ impl BoxGame {
         }
         self.keeper = s.keeper;
         self.moves = s.moves;
+        self.slid = None;
     }
 
     /// Take the steps until the level is solved; how many that took, or
@@ -698,24 +715,29 @@ impl Rules for BoxGame {
                 let d = self.delta[dir as usize];
                 let next = at(self.keeper, d);
                 let pushed = self.cells[next] & BOX != 0;
-                if pushed {
-                    self.shift_box(next, at(next, d));
+                let boxed = pushed.then(|| (next, at(next, d)));
+                if let Some((from, to)) = boxed {
+                    self.shift_box(from, to);
                 }
+                self.slid = Some(Slid { keeper: self.keeper, boxed });
                 self.keeper = next;
                 self.moves += 1;
                 Move::Back(dir, pushed)
             }
             Move::Back(dir, pushed) => {
                 let d = self.delta[dir as usize];
-                if pushed {
-                    self.shift_box(at(self.keeper, d), self.keeper);
+                let boxed = pushed.then(|| (at(self.keeper, d), self.keeper));
+                if let Some((from, to)) = boxed {
+                    self.shift_box(from, to);
                 }
+                self.slid = Some(Slid { keeper: self.keeper, boxed });
                 self.keeper = at(self.keeper, -d);
                 self.moves -= 1;
                 Move::Step(dir)
             }
             Move::Walk(to, moves) => {
                 let old = std::mem::replace(&mut self.keeper, to as usize);
+                self.slid = Some(Slid { keeper: old, boxed: None });
                 Move::Walk(old as u32, std::mem::replace(&mut self.moves, moves))
             }
             Move::All(new) => {
@@ -741,9 +763,45 @@ impl Rules for BoxGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c, 0.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.slid.is_some() { SLIDE_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, 1.0 - t);
+    }
+}
+
+/// A box filling the cell whose corner is `(x, y)`.
+fn draw_box(c: &mut Canvas, t: &Theme, x: f32, y: f32, on_target: bool) {
+    let (body, cross) = if on_target { (t.good, t.good_bg) } else { (t.accent, t.accent_bg) };
+    let (a, b) = (0.12, 0.88);
+    c.rect(x + a, y + a, b - a, b - a, body);
+    let (a, b) = (0.24, 0.76);
+    c.line(x + a, y + a, x + b, y + b, 0.06, cross);
+    c.line(x + a, y + b, x + b, y + a, 0.06, cross);
+}
+
+impl BoxGame {
+    /// The board with what the last move moved still `left` of its way short
+    /// of where it now is (0: at rest).
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         let detail = s == 1 && v.scale >= 9.0;
+        let slid = self.slid.filter(|_| left > 0.0 && s == 1);
+        // The box on its way is drawn apart, not in the cell it is bound for.
+        let flying = slid.and_then(|m| m.boxed);
+        let bound_for = flying.map(|(_, to)| to);
+        let flags_at = |i: usize| if bound_for == Some(i) { self.cells[i] & !BOX } else { self.cells[i] };
+        // The corner of a thing on its way from cell `from` to cell `to`.
+        let between = |from: usize, to: usize| {
+            let mix = |a: usize, b: usize| b as f32 + (a as f32 - b as f32) * left;
+            (mix(from % w, to % w), mix(from / w, to / w))
+        };
         let fill = |flags: u8| {
             if flags & WALL != 0 {
                 t.ink
@@ -759,13 +817,13 @@ impl Rules for BoxGame {
         };
         // One rectangle per horizontal run of equal colour.
         for y in (y0..y1).step_by(s) {
-            let row = &self.cells[y * w..(y + 1) * w];
+            let row = y * w;
             let mut x = x0;
             while x < x1 {
-                let colour = fill(row[x]);
+                let colour = fill(flags_at(row + x));
                 let start = x;
                 x += s;
-                while x < x1 && fill(row[x]) == colour {
+                while x < x1 && fill(flags_at(row + x)) == colour {
                     x += s;
                 }
                 c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
@@ -775,7 +833,7 @@ impl Rules for BoxGame {
             for y in y0..y1 {
                 for x in x0..x1 {
                     let i = y * w + x;
-                    let flags = self.cells[i];
+                    let flags = flags_at(i);
                     if flags & WALL != 0 {
                         continue;
                     }
@@ -788,21 +846,27 @@ impl Rules for BoxGame {
                         c.line(fx, fy + 1.0, fx + 1.0, fy + 1.0, 0.0, t.grid);
                     }
                     if flags & BOX != 0 {
-                        let (body, cross) =
-                            if flags & TARGET != 0 { (t.good, t.good_bg) } else { (t.accent, t.accent_bg) };
-                        let (a, b) = (0.12, 0.88);
-                        c.rect(fx + a, fy + a, b - a, b - a, body);
-                        let (a, b) = (0.24, 0.76);
-                        c.line(fx + a, fy + a, fx + b, fy + b, 0.06, cross);
-                        c.line(fx + a, fy + b, fx + b, fy + a, 0.06, cross);
+                        draw_box(c, t, fx, fy, flags & TARGET != 0);
                     } else if flags & TARGET != 0 {
                         c.ring(fx + 0.5, fy + 0.5, 0.2, 0.08, t.good);
                     }
                 }
             }
         }
+        if let Some((from, to)) = flying {
+            let (x, y) = between(from, to);
+            if x + 1.0 >= v.x0 && x <= v.x1 && y + 1.0 >= v.y0 && y <= v.y1 {
+                let on_target = self.cells[to] & TARGET != 0;
+                if detail {
+                    draw_box(c, t, x, y, on_target);
+                } else {
+                    c.rect(x, y, 1.0, 1.0, fill(self.cells[to]));
+                }
+            }
+        }
         // The keeper stays findable however far out the view is.
-        let (kx, ky) = ((self.keeper % w) as f32 + 0.5, (self.keeper / w) as f32 + 0.5);
+        let (kx, ky) = between(slid.map_or(self.keeper, |m| m.keeper), self.keeper);
+        let (kx, ky) = (kx + 0.5, ky + 0.5);
         let r = (4.0 / v.scale).max(0.36);
         if kx + r >= v.x0 && kx - r <= v.x1 && ky + r >= v.y0 && ky - r <= v.y1 {
             c.disc(kx, ky, r, PALETTE[5]);
@@ -954,6 +1018,41 @@ mod tests {
         assert!(game.solved());
         assert!(game.undo() && !game.can_undo());
         assert_eq!(picture(&*game), start);
+    }
+
+    /// The board `t` of the way through the last move.
+    fn moving(game: &dyn Game, t: f32, scale: f32) -> Vec<f32> {
+        let (w, h) = game.size();
+        let mut c = Canvas::default();
+        game.draw_anim(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale }, &Theme::LIGHT, &mut c, t);
+        c.cmds
+    }
+
+    #[test]
+    fn pushes_and_their_undo_slide() {
+        let l = drawn(&["#######", "#@$ . #", "#     #", "#     #", "#######"], &[2, 2]);
+        let mut game = crate::load("boxpusher", &l.encode()).unwrap();
+        assert_eq!(game.anim_ms(), 0);
+        // Whether a box, inset in its cell, is drawn with its left edge at `x`.
+        let box_at = |cmds: &[f32], x: f32| cmds.windows(5).any(|r| r[0] == 1.0 && r[1] == x + 0.12 && r[3] == 0.76);
+        assert!(press(&mut *game, 2));
+        let check = |game: &dyn Game| {
+            assert_eq!(game.anim_ms(), SLIDE_MS);
+            assert_ne!(moving(game, 0.5, 30.0), picture(game));
+            assert_eq!(moving(game, 1.0, 30.0), picture(game));
+        };
+        check(&*game);
+        let half = moving(&*game, 0.5, 30.0);
+        assert!(box_at(&half, 2.5) && !box_at(&half, 3.0));
+        assert!(game.undo());
+        check(&*game);
+        assert!(box_at(&moving(&*game, 0.5, 30.0), 2.5));
+        assert!(game.redo());
+        check(&*game);
+        assert!(game.undo() && game.solve());
+        assert_eq!(game.anim_ms(), 0);
+        assert!(game.undo());
+        assert_eq!(game.anim_ms(), 0);
     }
 
     #[test]
