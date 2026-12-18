@@ -35,6 +35,11 @@ const RESTARTS: usize = 6;
 const SEARCH_SPREAD: usize = 24;
 /// Width of the counts' margin around the board, in cells.
 const O: f32 = 1.0;
+/// Half the gap between two dominoes, and the radius of their corners.
+const GAP: f32 = 0.09;
+const ROUND: f32 = 0.2;
+/// Most cells in view for the dominoes to be drawn with round corners.
+const ROUNDED_CELLS: usize = 2500;
 
 static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 6),
@@ -783,6 +788,32 @@ impl MagGame {
     }
 }
 
+/// One cell of a domino: the rectangle `(left, top, right, bottom)` with the
+/// two corners away from the partner (in direction `dir`) rounded.
+fn half_tile(c: &mut Canvas, (l, t, r, b): (f32, f32, f32, f32), dir: u8, round: f32, colour: u32) {
+    if round <= 0.0 {
+        c.rect(l, t, r - l, b - t, colour);
+        return;
+    }
+    // Pieces overlap a little so that no seam shows between them.
+    let e = 0.02;
+    let (near, far) = (round - e, round + e);
+    let (body, strip, ends) = match dir {
+        0 => ((l + near, t, r + e, b), (l, t + round, l + far, b - round), [(l, t), (l, b)]),
+        1 => ((l - e, t, r - near, b), (r - far, t + round, r, b - round), [(r, t), (r, b)]),
+        2 => ((l, t + near, r, b + e), (l + round, t, r - round, t + far), [(l, t), (r, t)]),
+        _ => ((l, t - e, r, b - near), (l + round, b - far, r - round, b), [(l, b), (r, b)]),
+    };
+    for (x0, y0, x1, y1) in [body, strip] {
+        c.rect(x0, y0, x1 - x0, y1 - y0, colour);
+    }
+    for (x, y) in ends {
+        let cx = if x == l { x + round } else { x - round };
+        let cy = if y == t { y + round } else { y - round };
+        c.disc(cx, cy, round, colour);
+    }
+}
+
 impl Rules for MagGame {
     type Move = MagMove;
 
@@ -879,10 +910,10 @@ impl Rules for MagGame {
         // Sign bars along the board's sides, always.
         let (fx0, fy0, fx1, fy1) = (x0 as f32 + O, y0 as f32 + O, x1 as f32 + O, y1 as f32 + O);
         let (bw, bh) = (w as f32, h as f32);
-        c.rect(0.9, fy0, 0.06, fy1 - fy0, PALETTE[0]);
-        c.rect(O + bw + 0.04, fy0, 0.06, fy1 - fy0, PALETTE[1]);
-        c.rect(fx0, 0.9, fx1 - fx0, 0.06, PALETTE[0]);
-        c.rect(fx0, O + bh + 0.04, fx1 - fx0, 0.06, PALETTE[1]);
+        c.rect(0.84, fy0, 0.06, fy1 - fy0, PALETTE[0]);
+        c.rect(O + bw + 0.1, fy0, 0.06, fy1 - fy0, PALETTE[1]);
+        c.rect(fx0, 0.84, fx1 - fx0, 0.06, PALETTE[0]);
+        c.rect(fx0, O + bh + 0.1, fx1 - fx0, 0.06, PALETTE[1]);
         if s > 1 {
             for y in (y0..y1).step_by(s) {
                 let mut x = x0;
@@ -898,32 +929,38 @@ impl Rules for MagGame {
             }
             return;
         }
-        let g = if v.scale >= 6.0 { 0.06 } else { 0.0 };
+        // Each domino is a tile of its own, set into a darker bed, `g` being
+        // half the gap between two; nothing marks its middle. The page rounds
+        // edges to whole pixels, and with full detail it asks for a large scale
+        // where cells are small, so the gap is wide enough in cells by itself
+        // to last down to cells of 6 pixels.
+        let g = if v.scale >= 4.0 { GAP.max(0.6 / v.scale) } else { 0.0 };
+        if g > 0.0 {
+            c.rect(fx0 - g, fy0 - g, fx1 - fx0 + 2.0 * g, fy1 - fy0 + 2.0 * g, th.ink_soft);
+        }
+        // Round corners cost discs, which are slow to paint in thousands.
+        let round = if v.scale >= 12.0 && (x1 - x0) * (y1 - y0) <= ROUNDED_CELLS { ROUND } else { 0.0 };
         for y in y0..y1 {
             for x in x0..x1 {
                 let i = y * w + x;
                 let dir = self.t.dir[i];
                 let clash = self.clashing(i);
                 let colour = if clash && v.scale < 4.0 { th.err } else { fill(self.st[i]) };
-                let l = x as f32 + if dir == 1 { 0.0 } else { g };
-                let r = x as f32 + 1.0 - if dir == 0 { 0.0 } else { g };
-                let tp = y as f32 + if dir == 3 { 0.0 } else { g };
-                let bt = y as f32 + 1.0 - if dir == 2 { 0.0 } else { g };
-                c.rect(l + O, tp + O, r - l, bt - tp, colour);
+                let l = x as f32 + O + if dir == 1 { 0.0 } else { g };
+                let r = x as f32 + O + 1.0 - if dir == 0 { 0.0 } else { g };
+                let tp = y as f32 + O + if dir == 3 { 0.0 } else { g };
+                let bt = y as f32 + O + 1.0 - if dir == 2 { 0.0 } else { g };
+                half_tile(c, (l, tp, r, bt), dir, round, colour);
                 if v.scale < 8.0 {
                     continue;
                 }
                 if clash {
+                    let (l, tp, r, bt) = (l + 0.05, tp + 0.05, r - 0.05, bt - 0.05);
                     for (ax, ay, bx, by) in [(l, tp, r, tp), (l, bt, r, bt), (l, tp, l, bt), (r, tp, r, bt)] {
-                        c.line(ax + O, ay + O, bx + O, by + O, 0.09, th.err);
+                        c.line(ax, ay, bx, by, 0.09, th.err);
                     }
                 }
                 let (cx, cy) = (x as f32 + 0.5 + O, y as f32 + 0.5 + O);
-                if dir == 0 {
-                    c.line(x as f32 + 1.0 + O, tp + O, x as f32 + 1.0 + O, bt + O, 0.03, th.grid);
-                } else if dir == 2 {
-                    c.line(l + O, y as f32 + 1.0 + O, r + O, y as f32 + 1.0 + O, 0.03, th.grid);
-                }
                 match self.st[i] {
                     PLUS => {
                         c.line(cx - 0.22, cy, cx + 0.22, cy, 0.09, th.ink);
