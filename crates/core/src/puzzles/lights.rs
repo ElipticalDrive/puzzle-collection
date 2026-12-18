@@ -20,6 +20,8 @@ use crate::{
 pub struct Lights;
 
 const MAX_SIDE: usize = 3000;
+/// How long the cells of one press take to change colour.
+const FADE_MS: u32 = 150;
 
 static SPEC: [ParamSpec; 2] =
     [ParamSpec::int("w", "Width", 1, MAX_SIDE as i64, 5), ParamSpec::int("h", "Height", 1, MAX_SIDE as i64, 5)];
@@ -41,6 +43,9 @@ impl Puzzle for Lights {
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
+    }
+    fn animated(&self) -> bool {
+        true
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
@@ -143,6 +148,25 @@ struct LightsGame {
     todo: Vec<u8>,
     on: usize,
     presses: usize,
+    /// The cell of the last move, if that was a single press, for the animation.
+    pressed: Option<u32>,
+}
+
+/// The cells that pressing `c` flips: itself and its neighbours on the board.
+fn plus(w: usize, h: usize, c: usize) -> impl Iterator<Item = usize> {
+    let (x, y) = (c % w, c / w);
+    [Some(c), (x > 0).then(|| c - 1), (x + 1 < w).then(|| c + 1), (y > 0).then(|| c - w), (y + 1 < h).then(|| c + w)]
+        .into_iter()
+        .flatten()
+}
+
+/// The colour `t` of the way from `a` to `b`.
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let part = |shift: u32| {
+        let (a, b) = (((a >> shift) & 255) as f32, ((b >> shift) & 255) as f32);
+        ((a + (b - a) * t).round() as u32) << shift
+    };
+    part(16) | part(8) | part(0)
 }
 
 impl LightsGame {
@@ -160,7 +184,7 @@ impl LightsGame {
             return Err("puzzle description is corrupt".into());
         }
         let on = lit.iter().filter(|&&l| l != 0).count();
-        Ok(LightsGame { w, h, lit, todo, on, presses: 0 })
+        Ok(LightsGame { w, h, lit, todo, on, presses: 0, pressed: None })
     }
 
     fn flip(&mut self, i: usize) {
@@ -169,26 +193,51 @@ impl LightsGame {
     }
 
     fn press(&mut self, c: usize) {
-        let (w, h) = (self.w, self.h);
-        let (x, y) = (c % w, c / w);
-        self.flip(c);
-        if x > 0 {
-            self.flip(c - 1);
-        }
-        if x + 1 < w {
-            self.flip(c + 1);
-        }
-        if y > 0 {
-            self.flip(c - w);
-        }
-        if y + 1 < h {
-            self.flip(c + w);
+        for i in plus(self.w, self.h, c) {
+            self.flip(i);
         }
         self.todo[c] ^= 1;
     }
 
     fn count(&mut self, k: usize, back: bool) {
         self.presses = if back { self.presses.saturating_sub(k) } else { self.presses + k };
+    }
+
+    /// The board with the cells of the last press still `left` of their change
+    /// of colour short of where they now are (0: at rest).
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        let shade = |lit: bool| if lit { PALETTE[3] } else { t.cell };
+        let colour = |i: usize| shade(self.lit[i] != 0);
+        for y in (y0..y1).step_by(s) {
+            let row = y * w;
+            let mut x = x0;
+            while x < x1 {
+                let k = colour(row + x);
+                let start = x;
+                x += s;
+                while x < x1 && colour(row + x) == k {
+                    x += s;
+                }
+                c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, k);
+            }
+        }
+        // Zoomed out, where cells are only sampled, the change is at once.
+        if let Some(cell) = self.pressed
+            && left > 0.0
+            && s == 1
+        {
+            for i in plus(w, h, cell as usize) {
+                let lit = self.lit[i] != 0;
+                c.rect((i % w) as f32, (i / w) as f32, 1.0, 1.0, mix(shade(lit), shade(!lit), left));
+            }
+        }
+        if s == 1 {
+            c.grid(v, t, w, h, 0, 0);
+        } else {
+            c.frame(t, w, h);
+        }
     }
 }
 
@@ -214,6 +263,7 @@ impl Rules for LightsGame {
             LightsMove::Press(c, back) => {
                 self.press(c as usize);
                 self.count(1, back);
+                self.pressed = Some(c);
                 LightsMove::Press(c, !back)
             }
             LightsMove::PressAll(cells, back) => {
@@ -221,6 +271,7 @@ impl Rules for LightsGame {
                     self.press(c as usize);
                 }
                 self.count(cells.len(), back);
+                self.pressed = None;
                 LightsMove::PressAll(cells, !back)
             }
         }
@@ -246,27 +297,15 @@ impl Rules for LightsGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        let (w, h) = (self.w, self.h);
-        let (x0, y0, x1, y1, s) = v.cells(w, h);
-        let colour = |i: usize| if self.lit[i] != 0 { PALETTE[3] } else { t.cell };
-        for y in (y0..y1).step_by(s) {
-            let row = y * w;
-            let mut x = x0;
-            while x < x1 {
-                let k = colour(row + x);
-                let start = x;
-                x += s;
-                while x < x1 && colour(row + x) == k {
-                    x += s;
-                }
-                c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, k);
-            }
-        }
-        if s == 1 {
-            c.grid(v, t, w, h, 0, 0);
-        } else {
-            c.frame(t, w, h);
-        }
+        self.paint(v, t, c, 0.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.pressed.is_some() { FADE_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, 1.0 - t);
     }
 }
 
@@ -277,7 +316,7 @@ mod tests {
 
     fn blank(w: usize, h: usize) -> LightsGame {
         let n = w * h;
-        LightsGame { w, h, lit: vec![0; n], todo: vec![0; n], on: 0, presses: 0 }
+        LightsGame { w, h, lit: vec![0; n], todo: vec![0; n], on: 0, presses: 0, pressed: None }
     }
 
     fn lit_cells(g: &LightsGame) -> Vec<usize> {
@@ -351,5 +390,59 @@ mod tests {
         let mut game = load("lights", &desc).unwrap();
         assert!(!game.input(&Input::Drag { x: 1.5, y: 1.5, button: Button::Left }));
         assert!(!game.input(&Input::Up { x: 1.5, y: 1.5, button: Button::Left }));
+    }
+
+    #[test]
+    fn a_press_is_seen_halfway_and_ends_at_rest() {
+        let shot = |g: &dyn Game, t: Option<f32>, scale: f32| {
+            let (v, mut c) = (View { x0: 0.0, y0: 0.0, x1: 5.0, y1: 5.0, scale }, Canvas::default());
+            match t {
+                Some(t) => g.draw_anim(&v, &Theme::LIGHT, &mut c, t),
+                None => g.draw(&v, &Theme::LIGHT, &mut c),
+            }
+            c.cmds
+        };
+        let fill = |cmds: &[f32], x: f32, y: f32, colour: u32| {
+            cmds.windows(6).any(|r| r == [1.0, x, y, 1.0, 1.0, colour as f32])
+        };
+        let click = |g: &mut dyn Game, x: f32, y: f32| g.input(&Input::Down { x, y, button: Button::Left });
+        let mut g: Box<dyn Game> = Session::boxed(blank(5, 5));
+        assert_eq!(g.anim_ms(), 0);
+        click(&mut *g, 0.5, 0.5);
+        assert_eq!((g.anim_ms(), g.epoch()), (FADE_MS, 1));
+        let (on, off) = (PALETTE[3], Theme::LIGHT.cell);
+        let half = shot(&*g, Some(0.5), 40.0);
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
+            assert!(fill(&shot(&*g, Some(0.0), 40.0), x, y, off));
+            assert!(fill(&half, x, y, mix(off, on, 0.5)));
+        }
+        assert!(!fill(&half, 1.0, 1.0, mix(off, on, 0.5)));
+        assert_ne!(shot(&*g, Some(0.0), 40.0), shot(&*g, Some(1.0), 40.0));
+        assert_eq!(shot(&*g, Some(1.0), 40.0), shot(&*g, None, 40.0));
+        // Zoomed out there is no motion.
+        assert_eq!(shot(&*g, Some(0.5), 1.0), shot(&*g, None, 1.0));
+        // Undo and redo fade the same way, from the colour they leave.
+        g.undo();
+        assert_eq!(g.anim_ms(), FADE_MS);
+        assert!(fill(&shot(&*g, Some(0.0), 40.0), 0.0, 0.0, on));
+        g.redo();
+        assert_eq!(g.anim_ms(), FADE_MS);
+        // Several presses taken back at once, and a solve, are shown at rest.
+        click(&mut *g, 2.5, 2.5);
+        g.restart();
+        assert_eq!(g.anim_ms(), 0);
+        assert_eq!(shot(&*g, Some(0.5), 40.0), shot(&*g, None, 40.0));
+        let mut g = load("lights", &generate("lights", "w=5,h=5", "s").unwrap()).unwrap();
+        assert!(g.solve());
+        assert_eq!(g.anim_ms(), 0);
+        g.undo();
+        assert_eq!(g.anim_ms(), 0);
+    }
+
+    #[test]
+    fn mix_runs_from_one_colour_to_the_other() {
+        assert_eq!(mix(0x102030, 0x304050, 0.0), 0x102030);
+        assert_eq!(mix(0x102030, 0x304050, 0.5), 0x203040);
+        assert_eq!(mix(0x102030, 0x304050, 1.0), 0x304050);
     }
 }
