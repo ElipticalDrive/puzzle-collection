@@ -13,6 +13,28 @@ FITTED_MOST, WHEEL = 72, 0.0015
 CANVAS = "document.getElementById('board')"
 
 
+# The box of the ink (what differs much from the canvas' corner colour; a board's paper does not), in CSS pixels, then the canvas' size.
+DRAWN = f"""(() => {{
+  const c = {CANVAS}, d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  const k = c.clientWidth / c.width;
+  let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;
+  for (let y = 0, i = 0; y < c.height; y++) for (let x = 0; x < c.width; x++, i += 4) {{
+    if (Math.abs(d[i] - d[0]) + Math.abs(d[i + 1] - d[1]) + Math.abs(d[i + 2] - d[2]) < 100) continue;
+    x0 = Math.min(x0, x); x1 = Math.max(x1, x + 1); y0 = Math.min(y0, y); y1 = Math.max(y1, y + 1);
+  }}
+  return x1 < 0 ? null : [x0 * k, y0 * k, x1 * k, y1 * k, c.clientWidth, c.clientHeight];
+}})()"""
+# Buttons of the bar and the toolbar that are neither in the window nor reached by the toolbar's scroll.
+LOST_BUTTONS = """[...document.querySelectorAll('#bar button, #tools button')].filter((b) => {
+  if (!b.getClientRects().length) return false;
+  const r = b.getBoundingClientRect(), t = b.closest('#tools');
+  if (r.left < 0 || r.right > innerWidth) return true;
+  if (!t) return r.top < 0 || r.bottom > innerHeight;
+  const box = t.getBoundingClientRect(), y = r.top - box.top + t.scrollTop;
+  return box.top < 0 || box.bottom > innerHeight || y < 0 || y + r.height > t.scrollHeight + 1;
+}).map((b) => b.id || b.textContent)"""
+
+
 def check(holds, what):
     if not holds:
         raise AssertionError(what)
@@ -739,7 +761,39 @@ async def undo_tree(board):
     return "a move after an undo starts a branch, the tree shows both and goes to either, by mouse and by keys, also after a reload"
 
 
-PARTS = [("beside the board", beside_the_board), ("the hand", the_hand), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
+async def narrow_screens(board):
+    page = board.page
+    puzzles = [("slither", "w=7,h=7"), ("nonogram", "w=30,h=10"), ("untangle", "n=10")]
+    try:
+        for width in (390, 320):
+            await page.call("Emulation.setDeviceMetricsOverride", width=width, height=844, deviceScaleFactor=1,
+                            mobile=True)
+            for puzzle, params in puzzles:
+                what = f"{puzzle} at {width} px"
+                await board.open(puzzle, params, f"narrow{width}")
+                await board.picture()
+                wide = await page.js("[innerWidth, document.documentElement.scrollWidth]")
+                check(wide == [width, width], f"{what}: the page is {wide} px wide")
+                left, _, w, _ = await board.rect()
+                check(left >= 0 and left + w <= width, f"{what}: the canvas runs past the window")
+                seen = await page.js(DRAWN)
+                check(seen is not None, f"{what}: nothing is drawn")
+                x0, y0, x1, y1, cw, ch = seen
+                margin = min(24, cw * 0.04) / 2
+                check(x0 >= margin and y0 >= margin and x1 <= cw - margin and y1 <= ch - margin,
+                      f"{what}: the board ({x0}, {y0})..({x1}, {y1}) does not fit the canvas of {cw}x{ch}")
+                check(x1 - x0 > 0.6 * cw or y1 - y0 > 0.6 * ch, f"{what}: the board is not fitted, only {seen}")
+                lost = await page.js(LOST_BUTTONS)
+                check(lost == [], f"{what}: buttons out of reach: {lost}")
+                await board.shot(f"narrow_{puzzle}_{width}")
+    finally:
+        await page.call("Emulation.clearDeviceMetricsOverride")
+        await board.settle()
+    return "at 390 and 320 px no page runs wide, a fresh board is wholly in the canvas, every button in reach"
+
+
+PARTS = [("beside the board", beside_the_board), ("the hand", the_hand), ("narrow screens", narrow_screens),
+         ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
          ("leaving", leaving), ("first visit", first_visit)]

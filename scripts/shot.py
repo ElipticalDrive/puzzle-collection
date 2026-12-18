@@ -21,8 +21,11 @@ status line then names what has the focus), `find=loopy` (that is typed in the p
 `zoom=20` (CSS pixels a cell, about the centre).
 --time takes no picture but runs in real time with `frames=60`, and prints what that many frames of
 the view took, panning: `shot.py t pipes/w=1000,h=1000/demo --time --query zoom=20`.
+A --size narrower than 500 is taken over DevTools as a phone's screen (needs `websockets`).
 Needs Chromium: the flatpak org.chromium.Chromium, or `chromium` / `google-chrome` on PATH."""
 import argparse
+import asyncio
+import base64
 import pathlib
 import socket
 import subprocess
@@ -30,9 +33,10 @@ import sys
 import threading
 import time
 
-from cdp import SHOTS, browser, output, running, scratch, stop
+from cdp import SHOTS, browser, chromium, output, running, scratch, stop, tab
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
+NARROWEST_WINDOW = 500  # headless Chromium lays no window out narrower than this
 
 
 def time_frames(url, size):
@@ -51,6 +55,25 @@ def time_frames(url, size):
             return 1
         finally:
             watchdog.cancel()
+
+
+async def narrow(port, url, width, height, wait, out):
+    """The picture of a window narrower than the browser makes one: a phone's screen, emulated."""
+    async def heard(_, message):
+        params = message.get("params", {})
+        if message["method"] == "Runtime.exceptionThrown":
+            print(f"console: {params['exceptionDetails'].get('exception', {}).get('description', '')[:300]}")
+        elif message["method"] == "Runtime.consoleAPICalled" and params["type"] == "error":
+            print("console: " + " ".join(str(a.get("value", a.get("description", ""))) for a in params["args"])[:300])
+
+    async with tab(port, heard) as page:
+        await page.call("Runtime.enable")
+        await page.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1,
+                        mobile=True)
+        await page.call("Page.navigate", url=url)
+        await asyncio.sleep(wait / 1000)
+        data = (await page.call("Page.captureScreenshot"))["data"]
+        out.write_bytes(base64.b64decode(data))
 
 
 def main():
@@ -89,11 +112,18 @@ def main():
             return time_frames(f"http://127.0.0.1:{port}/{theme}&frames=60#{a.hash}", a.size)
         out = SHOTS / f"{a.name}.png"
         out.unlink(missing_ok=True)
+        url = f"http://127.0.0.1:{port}/{theme}#{a.hash}"
+        width, height = map(int, a.size.split("x"))
+        if width < NARROWEST_WINDOW:
+            with scratch() as profile, chromium(profile) as browsing:
+                asyncio.run(narrow(browsing, url, width, height, a.wait, out))
+            print(out)
+            return 0
         command = [*browser(), "--headless", "--disable-gpu", "--no-first-run",
                    f"--window-size={a.size.replace('x', ',')}", f"--virtual-time-budget={a.wait}",
                    "--enable-logging=stderr", "--v=0", f"--screenshot={out}"]
         with scratch() as profile:
-            printed = output([*command, f"--user-data-dir={profile}", f"http://127.0.0.1:{port}/{theme}#{a.hash}"], 120)
+            printed = output([*command, f"--user-data-dir={profile}", url], 120)
         for line in printed.splitlines():
             if "CONSOLE" in line and ("rror" in line or "Uncaught" in line):
                 print("console: " + line.split("CONSOLE", 1)[1][:300])

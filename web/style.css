@@ -498,6 +498,7 @@ body.shot > canvas { display: block; }
   #filter, #chooser-close { height: 2.6rem; }
   #chooser-close { width: 2.6rem; padding: 0; }
   #bar { gap: 0.4rem 0.6rem; padding: 0.4rem 0.6rem; }
+  #bar .group { flex-wrap: wrap; } /* or the last row of buttons makes a phone's page wider than it */
   #bar button:not(.chip, #pick) { height: 1.9rem; padding: 0 0.55rem; }
   .chip { font-size: 0.8rem; }
   #title { flex-basis: 100%; }
