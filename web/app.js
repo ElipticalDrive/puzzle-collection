@@ -920,7 +920,7 @@ const pointers = new Map();
 let stroke = null;
 /** A camera drag: { id, x, y }. */
 let pan = null;
-/** The hand switch: every left or one-finger drag moves the view and none reaches the game. */
+/** The hand switch: every left or one-finger drag moves the view, and no press reaches the game. */
 let handOn = false;
 /** Two fingers down: the gesture's starting state. */
 let pinch = null;
@@ -948,11 +948,15 @@ function dropHeld() {
   held = null;
 }
 
-/** A drag that starts off the board moves the view. */
+/** How far past the board's edge a press is still the game's: lines on the border are aimed at from both sides. */
+const EDGE_REACH = 0.25;
+
+/** A press beside the board never reaches the game; a drag from there moves the view. */
 function onBoard(clientX, clientY) {
   const [x, y] = worldAt(clientX, clientY);
   const [x0, y0, x1, y1] = shownRect();
-  return x >= x0 && x <= x1 && y >= y0 && y <= y1;
+  const r = EDGE_REACH;
+  return x >= x0 - r && x <= x1 + r && y >= y0 - r && y <= y1 + r;
 }
 
 function startPan(id, x, y) {
@@ -998,6 +1002,7 @@ canvas.addEventListener('pointerdown', (e) => {
       const t = { id: e.pointerId, x: e.clientX, y: e.clientY, slop: 8, moved: false, fired: false, timer: 0 };
       t.timer = setTimeout(() => {
         // Press and hold: a right-click.
+        if (!onBoard(t.x, t.y)) return;
         t.fired = true;
         if (navigator.vibrate) navigator.vibrate(12);
         send(0, 1, t.x, t.y);
@@ -1014,8 +1019,9 @@ canvas.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     return;
   }
-  if (stroke || held || (e.button !== 0 && e.button !== 2)) return;
-  if (e.button === 0 && !onBoard(e.clientX, e.clientY)) {
+  if (stroke || held || (e.button !== 0 && e.button !== 2) || (e.button === 2 && handOn)) return;
+  if (!onBoard(e.clientX, e.clientY)) {
+    if (e.button !== 0) return;
     held = { id: e.pointerId, x: e.clientX, y: e.clientY, slop: 4, moved: false, fired: false, timer: 0 };
     return;
   }
@@ -1087,7 +1093,7 @@ function pointerEnd(e) {
     const tap = !held.moved && !held.fired && e.type === 'pointerup';
     const { x, y } = held;
     dropHeld();
-    if (tap) {
+    if (tap && onBoard(x, y)) {
       send(0, 0, x, y);
       send(2, 0, x, y);
       refresh();
@@ -1132,7 +1138,7 @@ const SHORTCUTS = [
   { keys: ['+', '='], does: 'Zoom in', run: () => zoomCentre(1.25) },
   { keys: ['-'], does: 'Zoom out', run: () => zoomCentre(0.8) },
   { keys: ['0', 'f'], button: 'fit', does: 'Fit the board to the window', run: () => fit() },
-  { keys: ['h'], button: 'hand', does: 'Hand: drag anywhere to move the view', once: true, run: () => setHand(!handOn) },
+  { keys: ['h'], button: 'hand', does: 'Hand: drag anywhere to move the view; taps and holds do nothing', once: true, run: () => setHand(!handOn) },
   {
     keys: ['Shift+ArrowLeft', 'Shift+ArrowUp', 'Shift+ArrowRight', 'Shift+ArrowDown'],
     does: 'Move the view (without Shift too, if the puzzle has no use for arrows)',
@@ -2030,7 +2036,11 @@ $('redo').addEventListener('click', () => command('redo'));
 $('restart').addEventListener('click', () => command('restart'));
 $('solve').addEventListener('click', () => command('solve'));
 $('fit').addEventListener('click', fit);
-$('hand').addEventListener('click', () => setHand(!handOn));
+$('hand').addEventListener('click', (e) => {
+  setHand(!handOn);
+  // A click or a tap goes on with the game; from the keyboard (no click count) the focus stays.
+  if (e.detail) focusBoard();
+});
 $('cancel').addEventListener('click', abandon);
 $('screenshot').addEventListener('click', saveScreenshot);
 
