@@ -383,6 +383,7 @@ impl Play {
         let (mut len, mut here, mut good) = (0, start, 0);
         while good < wish && self.free(at(here, step)) && self.free(at(at(here, step), step)) {
             here = at(here, step);
+            crate::work::tick(1);
             len += 1;
             if loose || !self.cuts(here) {
                 good = len;
@@ -404,6 +405,7 @@ impl Play {
         while head < self.queue.len() {
             let i = self.queue[head] as usize;
             head += 1;
+            crate::work::tick(1);
             for d in 0..4 {
                 let j = at(i, self.delta[d]);
                 if self.free(j) {
@@ -437,6 +439,7 @@ impl Play {
         let first = self.trail.len();
         let mut i = to;
         while i != self.keeper {
+            crate::work::tick(1);
             let d = self.from[i];
             self.trail.push(d);
             i = at(i, -self.delta[d as usize]);
@@ -525,6 +528,7 @@ fn push_distances(level: &Level) -> Vec<u32> {
     while head < queue.len() {
         let i = queue[head] as usize;
         head += 1;
+        crate::work::tick(1);
         for d in deltas(level.w) {
             let j = at(i, d);
             if level.walls[j] == 0 && dist[j] == u32::MAX && level.walls[at(j, d)] == 0 {
@@ -1068,11 +1072,10 @@ mod tests {
 
     #[test]
     fn the_largest_preset_is_quick() {
-        let start = std::time::Instant::now();
-        let l = level(200, 150, 200, 20, 1);
-        println!("200x150: {:?}, {} moves", start.elapsed(), l.solution.len());
+        let (l, done) = crate::work::counted(|| level(200, 150, 200, 20, 1));
+        println!("200x150: {} moves", l.solution.len());
         assert_eq!(l.boxes.len(), 200);
-        assert!(start.elapsed().as_secs() < 10);
+        crate::work::within(done, 400, 200 * 150);
         let mut game = BoxGame::new(&l);
         assert_eq!(game.replay(&l.solution), Some(l.solution.len()));
     }

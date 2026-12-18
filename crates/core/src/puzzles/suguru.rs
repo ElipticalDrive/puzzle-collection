@@ -367,6 +367,7 @@ impl Filler {
     fn stir(&mut self, rng: &mut Rng) {
         let n = self.w * self.h;
         for _ in 0..n * if n > 100_000 { STIR / 2 } else { STIR } {
+            crate::work::tick(1);
             let i = rng.below(n);
             let j = match rng.below(4) {
                 0 if !i.is_multiple_of(self.w) => i - 1,
@@ -385,6 +386,7 @@ impl Filler {
 fn augment(i: usize, allowed: &[u16; 9], owner: &mut [usize; 9], seen: &mut u16, rng: &mut Rng) -> bool {
     let mut open = allowed[i] & !*seen;
     while open != 0 {
+        crate::work::tick(1);
         let v = rng.bit(open as u64) as usize;
         *seen |= 1 << v;
         if owner[v] == usize::MAX || augment(owner[v], allowed, owner, seen, rng) {
@@ -462,6 +464,7 @@ impl<'a> Solver<'a> {
     /// Take `bits` away from cell `i`; false if nothing is left.
     fn strike(&mut self, i: usize, bits: u16) -> bool {
         let old = self.cand[i];
+        crate::work::tick(1);
         if old & bits == 0 {
             return true;
         }
@@ -1133,10 +1136,10 @@ mod tests {
 
     #[test]
     fn largest_preset_generates() {
-        let start = std::time::Instant::now();
-        let desc = generate("suguru", "w=1000,h=700,k=5", "big").unwrap();
-        load("suguru", &desc).unwrap();
-        // Debug build; a release build is many times faster.
-        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+        let ((), done) = crate::work::counted(|| {
+            let desc = generate("suguru", "w=1000,h=700,k=5", "big").unwrap();
+            load("suguru", &desc).unwrap();
+        });
+        crate::work::within(done, 130, 1000 * 700);
     }
 }

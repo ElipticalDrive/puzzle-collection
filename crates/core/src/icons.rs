@@ -193,7 +193,6 @@ fn act(play: &mut Play, step: &str) -> Option<()> {
 mod tests {
     use super::*;
     use crate::{Canvas, Theme, View, puzzles};
-    use std::time::{Duration, Instant};
 
     /// Every recipe has a puzzle, a group and its canonical parameters.
     #[test]
@@ -209,14 +208,13 @@ mod tests {
         }
     }
 
-    /// Each icon is made in no time even in a debug build, shows a part of its board, draws
+    /// Each icon is a small board with little to draw, so it is quick to make, shows a part of its board, draws
     /// something in it in both themes, and is not the picture of another puzzle.
     #[test]
     fn every_icon_draws() {
         let mut seen: Vec<(&str, Vec<f32>)> = Vec::new();
         for p in puzzles::all() {
             let id = p.id();
-            let start = Instant::now();
             let (play, [x, y, w, h], scale) = icon(id).unwrap_or_else(|e| panic!("{id}: {e}"));
             let (bw, bh) = play.game().size();
             assert!(w > 0.0 && h > 0.0 && x >= 0.0 && y >= 0.0, "{id}: an empty part");
@@ -227,7 +225,10 @@ mod tests {
                 play.game().draw(&View { x0: x, y0: y, x1: x + w, y1: y + h, scale }, theme, &mut canvas);
                 assert!(canvas.cmds.len() > 40, "{id}: hardly anything is drawn");
             }
-            assert!(start.elapsed() < Duration::from_secs(2), "{id}: {:?}", start.elapsed());
+            // What it costs to make grows with the board and with what is drawn:
+            // both stay small.
+            assert!(bw * bh <= 400.0, "{id}: an icon of a {bw}x{bh} board");
+            assert!(canvas.cmds.len() <= 5000, "{id}: {} numbers to draw", canvas.cmds.len());
             if let Some((other, _)) = seen.iter().find(|(_, cmds)| *cmds == canvas.cmds) {
                 panic!("{id} looks like {other}");
             }

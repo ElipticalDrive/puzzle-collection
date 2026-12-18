@@ -185,6 +185,7 @@ fn backwards(w: usize, h: usize, kind: usize, rng: &mut Rng) -> (Vec<u8>, Vec<(u
     let mut pegs = 1;
     let mut rev: Vec<(u32, u8)> = Vec::new();
     while pegs < cap && !cands.is_empty() {
+        crate::work::tick(1);
         let k = rng.below(cands.len());
         let v = cands.swap_remove(k) as usize;
         let (c, d) = (v / 4, v % 4);
@@ -769,10 +770,9 @@ mod tests {
 
     #[test]
     fn largest_board_generates_fast() {
-        let start = std::time::Instant::now();
-        let desc = crate::generate("pegs", "w=1000,h=700,board=random", "big").unwrap();
-        let took = start.elapsed();
-        assert!(took.as_secs() < 30, "took {took:?}");
+        let (desc, done) =
+            crate::work::counted(|| crate::generate("pegs", "w=1000,h=700,board=random", "big").unwrap());
+        crate::work::within(done, 3, 1000 * 700);
         let d = parse(&desc).unwrap();
         assert!(d.sol.len() > 1000);
     }

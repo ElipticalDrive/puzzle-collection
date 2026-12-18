@@ -200,6 +200,7 @@ fn tiling(w: usize, h: usize, rng: &mut Rng) -> Vec<u32> {
         }
     }
     for _ in 0..(nn * 30).max(3000) {
+        crate::work::tick(1);
         let (x, y) = (rng.below(w - 1), rng.below(h - 1));
         let (a, b, c, d) = (y * w + x, y * w + x + 1, (y + 1) * w + x, (y + 1) * w + x + 1);
         if mate[a] as usize == b && mate[c] as usize == d {
@@ -223,6 +224,7 @@ fn deal(n: usize, mate: &[u32], rng: &mut Rng) -> Vec<u16> {
     let mut num = vec![0u16; mate.len()];
     let mut k = 0;
     for i in 0..mate.len() {
+        crate::work::tick(1);
         let m = mate[i] as usize;
         if m > i {
             let (a, b) = pairs[k];
@@ -442,6 +444,7 @@ impl St {
 
     fn propagate(&mut self, b: &Board) {
         while let Some(item) = self.queue.pop() {
+            crate::work::tick(1);
             if self.bad {
                 break;
             }
@@ -1015,12 +1018,9 @@ mod tests {
 
     #[test]
     fn big_boards_generate_fast_and_load() {
-        let start = Instant::now();
-        let (num, mate, ok) = generate_desc(200, false, 1);
-        let took = start.elapsed();
-        println!("n=200 generated in {took:?}");
+        let ((num, mate, ok), done) = crate::work::counted(|| generate_desc(200, false, 1));
         assert!(!ok);
-        assert!(took.as_secs() < 20);
+        crate::work::within(done, 40, 202 * 201);
         let mut game = crate::load("dominosa", &describe(200, &num, &mate)).unwrap();
         click_solution(game.as_mut(), 202, &mate);
         assert!(game.solved());

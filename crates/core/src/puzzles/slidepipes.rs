@@ -183,6 +183,7 @@ fn edge(w: usize, h: usize, wrap: bool, cm: &[u8], i: usize, d: usize) -> usize 
 fn count_mismatches(w: usize, h: usize, wrap: bool, cm: &[u8]) -> usize {
     let mut n = 0;
     for i in 0..w * h {
+        crate::work::tick(1);
         n += edge(w, h, wrap, cm, i, 0) + edge(w, h, wrap, cm, i, 1);
         if !wrap {
             if i % w == 0 {
@@ -227,6 +228,7 @@ fn flood(w: usize, h: usize, wrap: bool, cm: &[u8], start: usize, seen: &mut [bo
     while let Some(i) = stack.pop() {
         let i = i as usize;
         count += 1;
+        crate::work::tick(1);
         for d in 0..4 {
             if cm[i] >> d & 1 == 0 {
                 continue;
@@ -266,6 +268,7 @@ fn grow(w: usize, h: usize, wrap: bool, rng: &mut Rng) -> Vec<u8> {
     seen[c] = true;
     let mut frontier = vec![c as u32];
     while !frontier.is_empty() {
+        crate::work::tick(1);
         let f = rng.below(frontier.len());
         let i = frontier[f] as usize;
         let mut free = [(0usize, 0usize); 4];
@@ -1015,11 +1018,9 @@ mod tests {
 
     #[test]
     fn the_largest_preset_generates_quickly() {
-        let start = std::time::Instant::now();
-        let d = desc("w=1000,h=700", "big");
-        let g = parse(&d).unwrap();
+        let (g, done) = crate::work::counted(|| parse(&desc("w=1000,h=700", "big")).unwrap());
         assert!(!g.solved && !g.tracked());
-        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+        crate::work::within(done, 12, 1000 * 700);
     }
 
     /// A picture of `size` world units at `scale` pixels each: every shape

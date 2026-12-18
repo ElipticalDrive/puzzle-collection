@@ -239,6 +239,7 @@ fn regions(n: usize, k: usize, star: &[bool], uneven: bool, rng: &mut Rng) -> Op
         }
     }
     while !frontier.is_empty() {
+        crate::work::tick(1);
         let f = rng.below(frontier.len());
         let i = frontier[f];
         let mut free = [0; 4];
@@ -309,6 +310,7 @@ fn join(near: &[Vec<u32>], k: usize, rng: &mut Rng) -> Option<Vec<u32>> {
         group[v as usize] = id;
         let mut part = vec![v];
         while part.len() < k {
+            crate::work::tick(1);
             // Take the most hemmed-in free neighbour, ties at random.
             let next = part
                 .iter()
@@ -418,6 +420,7 @@ impl Solver {
         loop {
             let mut changed = false;
             for unit in &self.units {
+                crate::work::tick(unit.len());
                 let (mut have, mut open) = (0, 0);
                 for &(y, mask) in unit {
                     have += (s.star[y] & mask).count_ones();
@@ -482,6 +485,7 @@ impl Solver {
         for a in 0..n {
             let (mut need, mut band) = (0, 0u32);
             for b in a..n {
+                crate::work::tick(1);
                 let line = &self.units[if columns { n + b } else { b }];
                 let have: u32 = line.iter().map(|&(y, mask)| (s.star[y] & mask).count_ones()).sum();
                 need += self.k.checked_sub(have)?;
@@ -598,6 +602,7 @@ impl Solver {
 /// Whether region `r` stays connected without cell `gone`.
 fn holds_together(n: usize, region: &[u16], r: u16, gone: usize) -> bool {
     let size = region.iter().filter(|&&q| q == r).count() - 1;
+    crate::work::tick(n * n);
     let Some(first) = (0..n * n).find(|&i| region[i] == r && i != gone) else { return false };
     let mut seen = vec![false; n * n];
     seen[first] = true;
@@ -1056,11 +1061,10 @@ mod tests {
     #[test]
     fn largest_board() {
         for k in 2..=4 {
-            let start = std::time::Instant::now();
-            let b = build(200, k, &mut Rng::new(1)).unwrap();
+            let (b, done) = crate::work::counted(|| build(200, k, &mut Rng::new(1)).unwrap());
             assert_eq!(b.k, k);
             check(200, &b);
-            assert!(start.elapsed().as_secs() < 20);
+            crate::work::within(done, 6, 200 * 200);
         }
     }
 }

@@ -144,6 +144,7 @@ fn place(w: usize, h: usize, want: &Fleet, rng: &mut Rng) -> (Vec<bool>, Fleet) 
 
 fn fits(w: usize, h: usize, ship: &[bool], len: usize, x: usize, y: usize, down: bool) -> bool {
     let (bw, bh) = if down { (1, len) } else { (len, 1) };
+    crate::work::tick(bw * bh);
     if x + bw > w || y + bh > h {
         return false;
     }
@@ -283,6 +284,7 @@ impl State {
         let v = if have == need { WATER } else { SHIP };
         let (start, stride, n) = if l < c.h { (l * c.w, 1, c.w) } else { (l - c.h, c.w, c.h) };
         for k in 0..n {
+            crate::work::tick(1);
             let i = start + k * stride;
             if self.cells[i] == UNKNOWN {
                 self.set(c, i, v);
@@ -342,6 +344,7 @@ impl State {
         // Unfinished runs: length and the two cells that would extend them.
         let mut open: Vec<(usize, Vec<usize>)> = Vec::new();
         for i in 0..w * h {
+            crate::work::tick(1);
             if self.cells[i] != SHIP || [0, 1].iter().any(|&d| step(w, h, i, d).is_some_and(|j| self.cells[j] == SHIP))
             {
                 continue;
@@ -443,6 +446,7 @@ impl State {
         let mut unknown = 0;
         let mut open = false;
         for k in 0..size {
+            crate::work::tick(1);
             let j = i + k * stride;
             match self.cells[j] {
                 WATER => return false,
@@ -1188,10 +1192,11 @@ mod tests {
 
     #[test]
     fn largest_board_generates_and_solves() {
-        let start = std::time::Instant::now();
-        let (desc, _) = make("w=1000,h=700,longest=4", "big");
-        let mut game = crate::load("battleships", &desc).unwrap();
-        assert!(!game.solved() && game.solve() && game.solved());
-        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+        let ((), done) = crate::work::counted(|| {
+            let (desc, _) = make("w=1000,h=700,longest=4", "big");
+            let mut game = crate::load("battleships", &desc).unwrap();
+            assert!(!game.solved() && game.solve() && game.solved());
+        });
+        crate::work::within(done, 2, 1000 * 700);
     }
 }

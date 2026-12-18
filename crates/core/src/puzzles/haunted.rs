@@ -184,6 +184,7 @@ fn bounds(mask: u8, after: bool) -> (u32, u32) {
 }
 
 fn random_code(w: usize, h: usize, pct: usize, rng: &mut Rng) -> Vec<u8> {
+    crate::work::tick(w * h);
     let mut code: Vec<u8> =
         (0..w * h).map(|_| if rng.below(100) < pct { rng.below(2) as u8 } else { 2 + rng.below(3) as u8 }).collect();
     if code.iter().all(|&c| c < 2) {
@@ -225,6 +226,7 @@ impl Topo {
             };
             let (mut after, mut sum) = (false, 0);
             while x >= 0 && y >= 0 && x < w as i64 && y < h as i64 {
+                crate::work::tick(1);
                 let i = y as usize * w + x as usize;
                 match code[i] {
                     0 => {
@@ -316,6 +318,7 @@ fn propagate(t: &Topo, cand: &mut [u8], start: &[u32]) -> bool {
             let l = l as usize;
             queued[l] = false;
             let ents = t.line(l);
+            crate::work::tick(ents.len());
             let (mut lo, mut hi) = (0u32, 0u32);
             for &e in ents {
                 let (a, b) = bounds(cand[(e >> 1) as usize], e & 1 == 1);
@@ -367,6 +370,7 @@ fn propagate(t: &Topo, cand: &mut [u8], start: &[u32]) -> bool {
         }
         // Totals.
         let (mut pc, mut fc) = ([0u32; 3], [0u32; 3]);
+        crate::work::tick(cand.len());
         for &mask in cand.iter() {
             for m in 0..3 {
                 if mask >> m & 1 == 1 {
@@ -555,6 +559,7 @@ impl Hg {
         self.open = vec![0; nl];
         for l in 0..nl {
             for &e in self.t.line(l) {
+                crate::work::tick(1);
                 match self.cur[(e >> 1) as usize] {
                     0 => self.open[l] += 1,
                     k => self.seen[l] += contrib(k as usize - 1, e & 1 == 1),
@@ -938,11 +943,11 @@ mod tests {
 
     #[test]
     fn largest_board_generates_quickly() {
-        let start = std::time::Instant::now();
-        let desc = generate("haunted", "w=300,h=200", "huge").unwrap();
-        let mut game = load("haunted", &desc).unwrap();
-        println!("300x200 generated and loaded in {:?}", start.elapsed());
-        assert!(start.elapsed().as_secs() < 20);
+        let (mut game, done) = crate::work::counted(|| {
+            let desc = generate("haunted", "w=300,h=200", "huge").unwrap();
+            load("haunted", &desc).unwrap()
+        });
+        crate::work::within(done, 15, 300 * 200);
         assert!(!game.solved() && game.solve() && game.solved());
     }
 }

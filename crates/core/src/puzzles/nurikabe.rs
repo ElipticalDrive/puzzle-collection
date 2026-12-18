@@ -280,6 +280,7 @@ impl Gen {
         while head < self.queue.len() && head < CUT_BUDGET {
             let v = self.queue[head] as usize;
             head += 1;
+            crate::work::tick(1);
             let (nb, m) = nbrs(self.w, self.h, v);
             for &u in &nb[..m] {
                 if self.stamp[u] != e && self.isl[u] == NONE {
@@ -378,6 +379,7 @@ impl Gen {
         rng.shuffle(blocks);
         let mut failed = Vec::new();
         for &b in blocks.iter() {
+            crate::work::tick(1);
             let b = b as usize;
             if !self.pool(b) {
                 continue;
@@ -453,6 +455,7 @@ impl Gen {
             self.seed(&region, sizes, rng);
             let mut blocks = self.blocks_of(&region);
             let failed = self.fix(&mut blocks, rng);
+            crate::work::tick(region.len());
             if failed.is_empty() {
                 return true;
             }
@@ -1379,12 +1382,9 @@ mod tests {
 
     #[test]
     fn a_large_board_generates_quickly() {
-        let start = std::time::Instant::now();
-        let g = game(600, 400, "big");
-        let took = start.elapsed();
-        println!("600x400 generated in {took:.2?}");
+        let (g, done) = crate::work::counted(|| game(600, 400, "big"));
         assert!(obeys_rules(&g));
-        assert!(took.as_secs() < 30);
+        crate::work::within(done, 120, 600 * 400);
     }
 
     /// Draws the whole board far out and returns the rectangles' colours; all

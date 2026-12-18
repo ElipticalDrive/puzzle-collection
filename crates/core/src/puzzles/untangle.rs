@@ -451,6 +451,7 @@ fn connect(pts: &[Pt]) -> Vec<(u32, u32)> {
             }
         });
         near.sort_unstable();
+        crate::work::tick(near.len());
         for &(d, j) in near.iter().take(NEAR) {
             let i = i as u32;
             cand.push((d, i.min(j), i.max(j)));
@@ -464,6 +465,7 @@ fn connect(pts: &[Pt]) -> Vec<(u32, u32)> {
     let mut deg = vec![0usize; n];
     for pass in 0..2 {
         for &(_, a, b) in &cand {
+            crate::work::tick(1);
             let (ua, ub) = (a as usize, b as usize);
             let fits = if pass == 0 { deg[ua] < MAX_DEG && deg[ub] < MAX_DEG } else { deg[ua] == 0 || deg[ub] == 0 };
             // In the second pass one end has no edges, so the pair is new.
@@ -484,6 +486,7 @@ fn connect(pts: &[Pt]) -> Vec<(u32, u32)> {
             }
             eg.span(pa, pb, |c| {
                 for &f in &eg.cells[c] {
+                    crate::work::tick(1);
                     if edges_cross(pts, (a, b), ends[f as usize]) {
                         ok = false;
                     }
@@ -519,6 +522,7 @@ fn planar(ends: &[(u32, u32)], sol: &[Pt]) -> bool {
         cells.clear();
         eg.span(pa, pb, |c| cells.push(c));
         for &c in &cells {
+            crate::work::tick(eg.cells[c].len());
             if eg.cells[c].iter().any(|&f| edges_cross(sol, (a, b), ends[f as usize])) {
                 return false;
             }
@@ -555,6 +559,7 @@ fn circle(order: &[u32]) -> Vec<Pt> {
 /// between l and r and the other strictly outside. Edges must be distinct.
 fn interleaved(ends: &[(u32, u32)], order: &[u32]) -> Vec<u32> {
     let n = order.len();
+    crate::work::tick(n + ends.len());
     let mut place = vec![0u32; n];
     for (k, &i) in order.iter().enumerate() {
         place[i as usize] = k as u32;
@@ -706,6 +711,7 @@ impl Tangle {
     fn bump(&mut self, e: u32, up: u32, down: u32) {
         let k = &mut self.now.cross[e as usize];
         let was = *k > 0;
+        crate::work::tick(1);
         *k = *k + up - down;
         let is = *k > 0;
         self.now.crossed = self.now.crossed + is as usize - was as usize;
@@ -725,6 +731,7 @@ impl Tangle {
         let mut change = vec![(0u32, 0u32); mine.len()];
         for f in 0..self.ends.len() {
             let (c, d) = self.ends[f];
+            crate::work::tick(mine.len().max(1));
             if c == i || d == i {
                 continue;
             }
@@ -764,6 +771,7 @@ impl Tangle {
                 self.now.pos[i as usize] = to;
             }
             for (k, &e) in mine.iter().enumerate() {
+                crate::work::tick(k);
                 for &f in &mine[..k] {
                     if edges_cross(&self.now.pos, self.ends[e as usize], self.ends[f as usize]) {
                         self.bump(e, up as u32, !up as u32);
@@ -856,6 +864,7 @@ impl Tangle {
             let each = (squares / steps * CELL * by) as f32;
             let (mut x, mut y) = (ax + dx / 2.0, ay + dy / 2.0);
             for _ in 0..steps as usize {
+                crate::work::tick(1);
                 let k = (y as usize).min(rows - 1) * cols + (x as usize).min(cols - 1);
                 len[k][red] += each;
                 quarters[k] |= 1 << ((x.fract() >= 0.5) as u8 + 2 * (y.fract() >= 0.5) as u8);
@@ -1042,6 +1051,7 @@ impl Rules for Tangle {
         if close {
             for &i in &pts {
                 for &e in self.edges_at(i) {
+                    crate::work::tick(1);
                     let (a, b) = self.ends[e as usize];
                     let o = if a == i { b } else { a };
                     if Some(o) != dragged && (i < o || !in_view(self.now.pos[o as usize])) {
@@ -1057,6 +1067,7 @@ impl Rules for Tangle {
                 break;
             }
             scanned += 1;
+            crate::work::tick(1);
             if Some(a) == dragged || Some(b) == dragged {
                 continue;
             }
@@ -1435,29 +1446,28 @@ mod tests {
 
     #[test]
     fn largest_preset_is_quick() {
-        let t = std::time::Instant::now();
-        let desc = crate::generate("untangle", "n=200000", "big").unwrap();
-        let made = t.elapsed();
-        let t = std::time::Instant::now();
-        let (ends, sol, order, _) = decode(&desc).unwrap();
-        let mut g = Tangle::new(ends, &sol, &order, true);
-        let load = t.elapsed();
+        let (desc, made) = crate::work::counted(|| crate::generate("untangle", "n=200000", "big").unwrap());
+        let (mut g, load) = crate::work::counted(|| {
+            let (ends, sol, order, _) = decode(&desc).unwrap();
+            Tangle::new(ends, &sol, &order, true)
+        });
         let (m, total) = (g.ends.len(), g.now.total);
-        println!("n=200000: generated in {made:.2?}, loaded in {load:.2?}, {m} edges, {total} crossings");
-        assert!(made.as_secs_f64() < 20.0 && load.as_secs_f64() < 10.0);
+        println!("n=200000: {m} edges, {total} crossings");
+        crate::work::within(made, 100, 200_000);
+        crate::work::within(load, 30, 200_000);
         // Of the order of m², more than fits in u32.
         assert!(total > m as u64 * m as u64 / 10);
 
         let moves = |g: &mut Tangle, what: &str| {
-            let t = std::time::Instant::now();
-            for k in 0..20u32 {
-                let i = k * 9973;
-                let p = g.now.pos[i as usize];
-                g.apply(TMove::Point(i, (g.wf - p.1, p.0 / 2)));
-            }
-            let each = t.elapsed() / 20;
-            println!("a move, {what}: {each:.2?}");
-            assert!(each.as_secs_f64() < 0.25, "moves too slow: {each:?}");
+            let ((), done) = crate::work::counted(|| {
+                for k in 0..20u32 {
+                    let i = k * 9973;
+                    let p = g.now.pos[i as usize];
+                    g.apply(TMove::Point(i, (g.wf - p.1, p.0 / 2)));
+                }
+            });
+            println!("moves, {what}:");
+            crate::work::within(done, 8, 20 * g.ends.len());
         };
         let views = |g: &Tangle, what: &str| {
             let w = g.size().0;
@@ -1466,10 +1476,9 @@ mod tests {
                 let (side, scale) = (w / zoom, 1000.0 * zoom / w);
                 let v = View { x0: w - side, y0: (w - side) / 2.0, x1: w, y1: (w + side) / 2.0, scale };
                 let mut c = Canvas::default();
-                let t = std::time::Instant::now();
-                g.draw(&v, &Theme::LIGHT, &mut c);
-                let took = t.elapsed();
-                println!("frame, {what}, zoom {zoom}: {took:.2?}, {} numbers", c.cmds.len());
+                let ((), done) = crate::work::counted(|| g.draw(&v, &Theme::LIGHT, &mut c));
+                println!("frame, {what}, zoom {zoom}: {} numbers", c.cmds.len());
+                crate::work::within(done, 12, g.ends.len());
                 assert!(c.cmds.len() < 1_000_000, "{what}, zoom {zoom}: {}", c.cmds.len());
             }
         };

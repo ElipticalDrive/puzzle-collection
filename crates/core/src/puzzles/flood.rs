@@ -203,6 +203,7 @@ impl Board {
         let mut absorbed: Vec<u32> = Vec::new();
         let mut keep = 0;
         for j in 0..self.frontier.len() {
+            crate::work::tick(1);
             let i = self.frontier[j];
             if self.grid[i as usize] == k {
                 self.flag[i as usize] = OWNED;
@@ -216,6 +217,7 @@ impl Board {
         // The list of absorbed cells doubles as the work queue of the flood.
         let mut head = 0;
         while head < absorbed.len() {
+            crate::work::tick(1);
             let (list, m) = nbrs(absorbed[head] as usize, self.w, self.h);
             head += 1;
             for &nb in &list[..m] {
@@ -643,17 +645,17 @@ mod tests {
         let mut rng = Rng::new(3);
         let grid: Vec<u8> = (0..w * h).map(|_| rng.below(c) as u8).collect();
         let mut g = Board::new(w, h, c, grid);
-        let scan = std::time::Instant::now();
         let ones = g.flag.iter().filter(|&&f| f == OWNED).count();
-        let scan = scan.elapsed();
         assert!(ones < 1000);
-        let start = std::time::Instant::now();
         for _ in 0..20 {
             let k = (g.cur + 1) % c as u8;
-            let absorbed = g.fill(k);
+            let border = g.frontier.len();
+            let (absorbed, done) = crate::work::counted(|| g.fill(k));
             assert!(absorbed.len() < 10_000);
+            // A fill looks at the frontier it had and at the cells it takes,
+            // never at the rest of the board.
+            crate::work::within(done, 1, border + absorbed.len());
         }
-        assert!(start.elapsed() < scan, "20 fills took {:?}, one pass over the board {scan:?}", start.elapsed());
     }
 
     fn picture(g: &dyn Game, t: Option<f32>) -> Vec<f32> {

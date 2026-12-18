@@ -229,6 +229,7 @@ fn dfs_block(
     let mut i = 0usize;
     let mut nodes = 0usize;
     loop {
+        crate::work::tick(1);
         if i == n {
             if !distinct || !dup_lines(&g, bw, bh) {
                 return Some(g);
@@ -399,6 +400,7 @@ struct Solver {
 fn line_trial(ln: &mut [u8], half: u32, t: usize, v: u8) -> bool {
     ln[t] = v;
     loop {
+        crate::work::tick(ln.len());
         let mut changed = false;
         for a in 0..ln.len().saturating_sub(2) {
             let (p, q, r) = (ln[a], ln[a + 1], ln[a + 2]);
@@ -494,6 +496,7 @@ impl Solver {
         let (w, h) = (self.w, self.h);
         let (x, y) = (i % w, i / w);
         let v = self.g[i];
+        crate::work::tick(1);
         for s in x.saturating_sub(2)..=x {
             if s + 2 < w {
                 self.window(y * w + s, 1);
@@ -507,6 +510,7 @@ impl Solver {
         let vi = v as usize;
         if self.rc[y][vi] == self.hw && self.rc[y][0] > 0 {
             for xx in 0..w {
+                crate::work::tick(1);
                 if self.g[y * w + xx] == 0 {
                     self.set(y * w + xx, 3 - v);
                 }
@@ -514,6 +518,7 @@ impl Solver {
         }
         if self.cc[x][vi] == self.hh && self.cc[x][0] > 0 {
             for yy in 0..h {
+                crate::work::tick(1);
                 if self.g[yy * w + x] == 0 {
                     self.set(yy * w + x, 3 - v);
                 }
@@ -1047,7 +1052,6 @@ impl Rules for BinairoGame {
 mod tests {
     use super::*;
     use crate::{generate, load};
-    use std::time::Instant;
 
     /// Count the grids (at most 2) that fit the clues, by plain backtracking
     /// over whole rows. Independent of the solver.
@@ -1249,21 +1253,17 @@ mod tests {
 
     #[test]
     fn generation_time_of_large_boards() {
-        for (params, limit) in [("w=300,h=200", 20.0), ("w=50,h=40", 20.0)] {
-            let t = Instant::now();
-            generate("binairo", params, "t").unwrap();
-            let s = t.elapsed().as_secs_f64();
-            assert!(s < limit, "{params} took {s}s");
+        for (params, cells, per) in [("w=300,h=200", 300 * 200, 15), ("w=50,h=40", 50 * 40, 10_000)] {
+            let (_, done) = crate::work::counted(|| generate("binairo", params, "t").unwrap());
+            crate::work::within(done, per, cells);
         }
     }
 
     #[test]
     #[cfg_attr(debug_assertions, ignore = "run with --release")]
     fn the_largest_board_generates_quickly() {
-        let t = Instant::now();
-        let desc = generate("binairo", "w=2000,h=1400,unique=on", "t").unwrap();
-        let s = t.elapsed().as_secs_f64();
-        assert!(s < 6.0, "2000x1400 took {s}s");
+        let (desc, done) = crate::work::counted(|| generate("binairo", "w=2000,h=1400,unique=on", "t").unwrap());
+        crate::work::within(done, 8, 2000 * 1400);
         let g = parts(&desc);
         assert!(forces(g.w, g.h, &g.sol, &g.given, g.unique, false));
     }

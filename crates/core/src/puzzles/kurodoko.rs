@@ -212,6 +212,7 @@ fn count_pairs(w: usize, h: usize, st: &[u8]) -> usize {
     let mut n = 0;
     for y in 0..h {
         for x in 0..w {
+            crate::work::tick(1);
             if st[y * w + x] == BLACK {
                 n += (x + 1 < w && st[y * w + x + 1] == BLACK) as usize
                     + (y + 1 < h && st[(y + 1) * w + x] == BLACK) as usize;
@@ -230,6 +231,7 @@ fn connected(w: usize, h: usize, st: &[u8]) -> bool {
     let mut stack = vec![start];
     let mut count = 1;
     while let Some(u) = stack.pop() {
+        crate::work::tick(1);
         let (x, y) = (u % w, u / w);
         let cand =
             [(x > 0).then(|| u - 1), (x + 1 < w).then(|| u + 1), (y > 0).then(|| u - w), (y + 1 < h).then(|| u + w)];
@@ -258,6 +260,7 @@ fn gen_blacks(w: usize, h: usize, rng: &mut Rng) -> Vec<u8> {
     // Ring around a cell, clockwise from north; even entries are side neighbours.
     const RING: [(isize, isize); 8] = [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)];
     for &i in &order {
+        crate::work::tick(1);
         if count >= target {
             break;
         }
@@ -822,7 +825,6 @@ impl Rules for KGame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn make_desc(id_params: &str, seed: &str) -> Vec<u8> {
         crate::generate("kurodoko", id_params, seed).unwrap()
@@ -961,13 +963,11 @@ mod tests {
 
     #[test]
     fn largest_preset_generates_quickly() {
-        let start = Instant::now();
-        let desc = make_desc("w=600,h=400", "big");
+        let (desc, done) = crate::work::counted(|| make_desc("w=600,h=400", "big"));
         let (w, h, sol, num) = numbers(&desc);
-        let took = start.elapsed();
         assert_eq!(count_pairs(w, h, &sol), 0);
         assert!(connected(w, h, &sol));
         assert!(num.iter().any(|&v| v > 0));
-        assert!(took.as_secs() < if cfg!(debug_assertions) { 30 } else { 3 }, "took {took:?}");
+        crate::work::within(done, 2, 600 * 400);
     }
 }

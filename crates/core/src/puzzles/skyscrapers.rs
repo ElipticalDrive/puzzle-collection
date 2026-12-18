@@ -148,6 +148,7 @@ fn all_clues(n: usize, sol: &[u8]) -> Vec<u8> {
 fn latin(n: usize, rng: &mut Rng) -> Vec<u8> {
     fn augment(c: usize, used: &[u32], order: &[usize], owner: &mut [usize], seen: &mut u32) -> bool {
         for &s in order {
+            crate::work::tick(1);
             if used[c] >> s & 1 == 0 && *seen >> s & 1 == 0 {
                 *seen |= 1 << s;
                 if owner[s] == usize::MAX || augment(owner[s], used, order, owner, seen) {
@@ -201,6 +202,7 @@ impl Enumerator {
     /// Visit every arrangement of the line; false when the budget ran out.
     fn run(&mut self, d: usize, used: u32, max: u8, seen: u8) -> bool {
         self.nodes += 1;
+        crate::work::tick(1);
         if self.nodes > ENUM_BUDGET {
             return false;
         }
@@ -244,6 +246,7 @@ impl Solver<'_> {
     /// Candidates from the given digits and the clue bounds.
     fn start(&self, given: impl Fn(usize) -> u8) -> Vec<u32> {
         let n = self.n;
+        crate::work::tick(n * n);
         let mut cand: Vec<u32> =
             (0..n * n).map(|i| if given(i) != 0 { 1 << (given(i) - 1) } else { (1 << n) - 1 }).collect();
         for (k, &clue) in self.clue.iter().enumerate().take(4 * n) {
@@ -268,6 +271,7 @@ impl Solver<'_> {
     /// Row j (j < n) or column j - n, with the clues at its two ends.
     fn line(&self, j: usize) -> (isize, isize, u8, u8) {
         let n = self.n;
+        crate::work::tick(n);
         if j < n {
             ((j * n) as isize, 1, self.clue[2 * n + j], self.clue[3 * n + j])
         } else {
@@ -279,6 +283,7 @@ impl Solver<'_> {
     /// Singles in one line. Returns false on a contradiction.
     fn singles(&self, cand: &mut [u32], s: isize, st: isize, changed: &mut bool) -> bool {
         let n = self.n;
+        crate::work::tick(n);
         let (mut seen, mut once, mut twice) = (0u32, 0u32, 0u32);
         for d in 0..n {
             let c = cand[(s + d as isize * st) as usize];
@@ -801,7 +806,6 @@ impl Rules for SkGame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn game(n: usize, diff: &str, seed: &str) -> (Vec<u8>, SkGame) {
         let desc = crate::generate("skyscrapers", &format!("n={n},diff={diff}"), seed).unwrap();
@@ -920,11 +924,12 @@ mod tests {
 
     #[test]
     fn thirty_by_thirty_is_quick() {
-        let start = Instant::now();
-        let (_, g) = game(30, "easy", "big");
+        let ((_, g), done) = crate::work::counted(|| game(30, "easy", "big"));
         let given = g.given.iter().filter(|&&x| x).count();
         let shown = g.shown.iter().filter(|&&x| x).count();
-        println!("30x30: {:?}, {shown} clues, {given} digits", start.elapsed());
-        assert!(start.elapsed().as_secs() < 30);
+        println!("30x30: {shown} clues, {given} digits");
+        // One proof of uniqueness for each clue and digit tried away, each a
+        // bounded number of passes over the board.
+        crate::work::within(done, 250, (4 * 30 + 30 * 30) * 30 * 30);
     }
 }

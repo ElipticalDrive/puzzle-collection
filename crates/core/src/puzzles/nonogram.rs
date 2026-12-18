@@ -120,6 +120,7 @@ fn picture(w: usize, h: usize, rng: &mut Rng) -> Vec<u8> {
     for _ in 0..1 + rng.below(2) {
         for y in 0..h {
             for x in 0..w {
+                crate::work::tick(1);
                 let i = y * w + x;
                 let mut sum = a[i];
                 let mut n = 1.0;
@@ -233,6 +234,7 @@ impl LineSolver {
     fn run(&mut self, cells: &mut [u8], clue: &[u32]) -> bool {
         let (n, k) = (cells.len(), clue.len());
         let s = k + 1;
+        crate::work::tick(n * s);
         table(cells, clue, &mut self.empties, &mut self.fwd);
         self.rcells.clear();
         self.rcells.extend(cells.iter().rev());
@@ -724,11 +726,11 @@ mod tests {
 
     #[test]
     fn largest_preset_is_fast() {
-        let t = std::time::Instant::now();
-        let desc = generate("nonogram", "w=500,h=400", "big").unwrap();
-        let mut game = load("nonogram", &desc).unwrap();
-        assert!(game.solve() && game.solved());
-        println!("500x400 generated and loaded in {:?}", t.elapsed());
-        assert!(t.elapsed().as_secs() < 30);
+        let ((), done) = crate::work::counted(|| {
+            let desc = generate("nonogram", "w=500,h=400", "big").unwrap();
+            let mut game = load("nonogram", &desc).unwrap();
+            assert!(game.solve() && game.solved());
+        });
+        crate::work::within(done, 4, 500 * 400);
     }
 }

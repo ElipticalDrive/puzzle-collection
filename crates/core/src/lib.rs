@@ -22,6 +22,7 @@ pub mod puzzles;
 pub mod rng;
 pub mod save;
 pub mod tiles;
+mod work;
 
 pub use codec::{Reader, Writer};
 pub use draw::{Canvas, PALETTE, Theme, View};

@@ -153,6 +153,7 @@ fn divide(w: usize, h: usize, rng: &mut Rng) -> Vec<Def> {
         (len >= 2 * m).then_some((m, len - m))
     };
     while let Some((x, y, rw, rh)) = stack.pop() {
+        crate::work::tick(1);
         let area = rw * rh;
         let stop = area <= 3 || (area <= MAX_PIECE && rng.below(100) < 15 + 6 * (MAX_PIECE - area));
         let vert = span(rw, rh);
@@ -238,6 +239,7 @@ fn unresolved(w: usize, h: usize, defs: &[Def]) -> Vec<u32> {
             let ch = a / cw;
             for x in (nx + 1).saturating_sub(cw)..=nx.min(w - cw) {
                 for y in (ny + 1).saturating_sub(ch)..=ny.min(h - ch) {
+                    crate::work::tick(1);
                     if rect_sum(&cnt, w, x, y, cw, ch) == 1 {
                         cands.push(Cand { x: x as u32, y: y as u32, w: cw as u32, h: ch as u32, num: i as u32 });
                     }
@@ -253,6 +255,7 @@ fn unresolved(w: usize, h: usize, defs: &[Def]) -> Vec<u32> {
         for y in c.y..c.y + c.h {
             let row = y as usize * w;
             for x in c.x..c.x + c.w {
+                crate::work::tick(1);
                 off[row + x as usize + 1] += 1;
             }
         }
@@ -344,6 +347,7 @@ impl Solver<'_> {
         }
         for y in cand.y..cand.y + cand.h {
             for x in cand.x..cand.x + cand.w {
+                crate::work::tick(1);
                 let cell = y as usize * self.w + x as usize;
                 self.cover[cell] -= 1;
                 if self.cover[cell] == 1 {
@@ -937,12 +941,10 @@ mod tests {
 
     #[test]
     fn large_board_generates_quickly() {
-        let start = std::time::Instant::now();
-        let desc = generate("shikaku", "w=400,h=300", "big").unwrap();
+        let (desc, done) = crate::work::counted(|| generate("shikaku", "w=400,h=300", "big").unwrap());
         let (w, h, defs) = parse(&desc).unwrap();
         assert_eq!((w, h), (400, 300));
         assert!(defs.len() > 10_000);
-        println!("400x300 in {:?}", start.elapsed());
-        assert!(start.elapsed().as_secs() < 30);
+        crate::work::within(done, 2, 400 * 300);
     }
 }

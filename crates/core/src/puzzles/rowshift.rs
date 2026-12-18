@@ -128,6 +128,7 @@ fn shift(tiles: &mut [u32], w: usize, h: usize, col: bool, idx: usize, amt: i64,
         return 0;
     }
     let bad = |t: u32, i: usize| (t as usize != i) as isize;
+    crate::work::tick(len);
     if col {
         buf.clear();
         buf.extend((0..h).map(|y| tiles[y * w + idx]));
@@ -154,6 +155,7 @@ fn make(w: usize, h: usize, moves: usize, rng: &mut Rng, mut log: Option<&mut Ve
     let n = w * h;
     let mut buf = Vec::new();
     loop {
+        crate::work::tick(n);
         let mut tiles: Vec<u32> = (0..n as u32).collect();
         if let Some(l) = log.as_mut() {
             l.clear();
@@ -630,12 +632,15 @@ mod tests {
 
     #[test]
     fn big_board_times() {
-        let t = std::time::Instant::now();
-        let desc = crate::generate("rowshift", "w=2000,h=1400", "big").unwrap();
-        let mut g = crate::load("rowshift", &desc).unwrap();
+        let (mut g, done) = crate::work::counted(|| {
+            let desc = crate::generate("rowshift", "w=2000,h=1400", "big").unwrap();
+            crate::load("rowshift", &desc).unwrap()
+        });
+        crate::work::within(done, 2, 2000 * 1400);
         for k in 0..2000 {
-            arrow(&mut *g, k % 2 == 0, k % 1400, 1);
+            // A move looks at one line, not at the board.
+            let ((), done) = crate::work::counted(|| arrow(&mut *g, k % 2 == 0, k % 1400, 1));
+            crate::work::within(done, 1, 2000);
         }
-        assert!(t.elapsed().as_secs() < 60);
     }
 }

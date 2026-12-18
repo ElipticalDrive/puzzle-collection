@@ -304,6 +304,7 @@ impl Check {
             self.comp[s] = k;
             self.stack.push(s as u32);
             while let Some(c) = self.stack.pop() {
+                crate::work::tick(1);
                 let c = c as usize;
                 let (x, y) = (c % w, c / w);
                 let visit = |j: usize, comp: &mut Vec<u32>, stack: &mut Vec<u32>| {
@@ -562,6 +563,7 @@ fn merge(w: usize, h: usize, owner: &mut [u32], dots: &mut [(u32, u32)], cells: 
             let rid = r + first;
             nbs.clear();
             for &c in &list[ri] {
+                crate::work::tick(1);
                 let c = c as usize;
                 let (x, y) = (c % w, c / w);
                 for j in [
@@ -619,6 +621,7 @@ fn merge(w: usize, h: usize, owner: &mut [u32], dots: &mut [(u32, u32)], cells: 
 /// Grow the regions on the frontier by pairs of mirror-image cells until stuck.
 fn grow(w: usize, h: usize, owner: &mut [u32], dots: &[(u32, u32)], frontier: &mut Vec<u32>, rng: &mut Rng) {
     while !frontier.is_empty() {
+        crate::work::tick(1);
         let f = rng.below(frontier.len());
         let i = frontier[f] as usize;
         let r = owner[i];
@@ -830,6 +833,7 @@ impl<'a> Solver<'a> {
                 self.sub[start] = self.cnt[start] == 1;
                 self.dfs.push((start as u32, 0));
                 while let Some(&(c, it)) = self.dfs.last() {
+                    crate::work::tick(1);
                     let c = c as usize;
                     if it < 4 {
                         self.dfs.last_mut().unwrap().1 += 1;
@@ -1598,11 +1602,13 @@ mod tests {
 
     #[test]
     fn large_board_is_quick() {
-        let start = std::time::Instant::now();
-        let desc = crate::generate("galaxies", "w=500,h=350,diff=easy", "big").unwrap();
-        let mut game = crate::load("galaxies", &desc).unwrap();
-        println!("500x350: {:?}, {} bytes, {}", start.elapsed(), desc.len(), game.status());
-        assert!(start.elapsed().as_secs() < 30);
+        let ((desc, mut game), done) = crate::work::counted(|| {
+            let desc = crate::generate("galaxies", "w=500,h=350,diff=easy", "big").unwrap();
+            let game = crate::load("galaxies", &desc).unwrap();
+            (desc, game)
+        });
+        println!("500x350: {} bytes, {}", desc.len(), game.status());
+        crate::work::within(done, 15, 500 * 350);
         assert!(game.solve() && game.solved());
     }
 }
