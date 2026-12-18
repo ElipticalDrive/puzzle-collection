@@ -21,9 +21,10 @@
 //! one that needs such a trial, with the fewest circles. Above the limit all
 //! candidates are kept, whatever the difficulty, and any valid loop wins.
 //!
-//! A left drag holds its path on the board itself and becomes one move when
-//! the button is released, so a stroke is one undo step and one that was
-//! taken back entirely leaves none.
+//! A left drag inverts every segment it passes (going back over the last one
+//! inverts it again). It holds its path on the board itself and becomes one
+//! move when the button is released, so a stroke is one undo step and one that
+//! changed nothing leaves none.
 //!
 //! Edges are numbered `2 * cell + 0` (to the right) and `2 * cell + 1`
 //! (downwards); directions are 0 right, 1 down, 2 left, 3 up.
@@ -84,9 +85,9 @@ impl Puzzle for Masyu {
          circles, going straight on white ones."
     }
     fn help(&self) -> &'static str {
-        "Click near the border between two cells to draw or remove a line across it, or drag from cell to cell \
-         to draw a line; drag back onto any cell of the stroke to take back what \
-         came after it, so one stroke never closes a loop by itself. Right-click (or right-drag) to mark a border with a \
+        "Click near the border between two cells to draw or remove a line across it, or drag from cell to cell: \
+         every segment the drag passes is inverted, so it draws over empty borders and erases drawn lines, and \
+         going back the way you came takes the stroke back. Right-click (or right-drag) to mark a border with a \
          cross. At a black circle the loop turns and goes straight through the cells on both sides; at a white \
          circle it goes straight and turns in the cell before or after it. Up to 1600 cells the loop is unique \
          and follows by reasoning: easy boards have many circles and need only the circles and loose ends, normal \
@@ -181,7 +182,6 @@ fn parse(desc: &[u8]) -> Result<MasyuGame, String> {
         last: (0.0, 0.0),
         tip: 0,
         path: Vec::new(),
-        passed: vec![false; n],
         drag: None,
         dragged: false,
         stroke: None,
@@ -809,12 +809,10 @@ struct MasyuGame {
     press: Option<(f32, f32, Button)>,
     /// Where the pointer was last.
     last: (f32, f32),
-    /// The left stroke: the cell its line has reached and its segments so far, each with
-    /// the edge's state before it. They are on the board but not yet a move.
+    /// The left stroke: the cell it has reached and the way there, each segment with
+    /// the edge's state before it was inverted. They are on the board but not yet a move.
     tip: usize,
     path: Vec<Segment>,
-    /// Per cell: the left stroke has a segment starting there, so it is behind the head.
-    passed: Vec<bool>,
     /// The right stroke: its last cell and the state it sets.
     drag: Option<usize>,
     dragged: bool,
@@ -931,15 +929,18 @@ impl MasyuGame {
         let Some(seg) = self.path.pop() else { return false };
         self.set_edge(seg.edge, seg.old);
         self.tip = seg.from;
-        self.passed[seg.from] = false;
         true
     }
 
     /// Take the left stroke off the board; the move that puts it back.
     fn lift(&mut self) -> MasyuMove {
-        let edges: Vec<usize> = self.path.iter().map(|s| s.edge).collect();
+        // A loop in the stroke passes a segment more than once.
+        let mut edges: Vec<usize> = self.path.iter().map(|s| s.edge).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let drawn: Vec<u8> = edges.iter().map(|&e| self.e[e]).collect();
         while self.retract() {}
-        edges.into_iter().filter(|&e| self.e[e] != LINE).map(|e| (e as u32, LINE)).collect()
+        edges.into_iter().zip(drawn).filter(|&(e, s)| self.e[e] != s).map(|(e, s)| (e as u32, s)).collect()
     }
 
     /// The left stroke follows the pointer.
@@ -995,16 +996,13 @@ impl MasyuGame {
                 (false, _, false) => 3,
             };
             let next = self.g.step(self.tip, d).expect("the goal is on the board");
-            if self.passed[next] {
-                // Back onto the stroke: it never closes or crosses itself.
-                while self.tip != next {
-                    self.retract();
-                }
+            if self.path.last().is_some_and(|s| s.from == next) {
+                // Back over the last segment, which inverts it again.
+                self.retract();
             } else {
                 let edge = self.g.edge(self.tip, d).expect("the goal is on the board");
-                let old = self.set_edge(edge, LINE);
+                let old = self.set_edge(edge, if self.e[edge] == LINE { EMPTY } else { LINE });
                 self.path.push(Segment { from: self.tip, edge, old });
-                self.passed[self.tip] = true;
                 self.tip = next;
             }
         }
@@ -1437,7 +1435,6 @@ mod tests {
                 game.apply(m);
             }
         };
-        // One stroke cannot close a loop, so each square takes two.
         drag(&mut game, &[(0.5, 0.5), (1.5, 0.5), (1.5, 1.5), (0.5, 1.5)]);
         drag(&mut game, &[(0.5, 1.5), (0.5, 0.5)]);
         assert_eq!(game.lines, 4);
@@ -1506,6 +1503,10 @@ mod tests {
         c.cmds
     }
 
+    fn blank_picture(w: usize, h: usize) -> Vec<f32> {
+        clicked(w, h, &[])
+    }
+
     /// The picture after clicking each of these borders once.
     fn clicked(w: usize, h: usize, borders: &[(f32, f32)]) -> Vec<f32> {
         let mut game = blank(w, h);
@@ -1541,23 +1542,59 @@ mod tests {
     }
 
     #[test]
-    fn pulling_the_head_onto_the_stroke_retracts_to_that_cell() {
+    fn a_drag_over_drawn_lines_erases_them() {
         let mut game = blank(6, 6);
         let start = drawn(&*game);
-        let square = [(1.5, 0.5), (2.5, 0.5), (2.5, 1.5), (2.5, 2.5), (1.5, 2.5), (0.5, 2.5)];
+        let three = clicked(6, 6, &[(0.95, 0.5), (1.95, 0.5), (2.95, 0.5)]);
+        for want in [&three, &start] {
+            down(&mut game, 0.5, 0.5);
+            drag(&mut game, &[(1.5, 0.5), (2.5, 0.5), (3.5, 0.5)]);
+            up(&mut game);
+            assert_eq!(&drawn(&*game), want);
+        }
+        assert!(game.undo());
+        assert_eq!(drawn(&*game), three);
+        assert!(game.undo());
+        assert_eq!(drawn(&*game), start);
+        assert!(!game.can_undo());
+    }
+
+    #[test]
+    fn a_drag_inverts_each_segment_it_passes() {
+        let mut game = blank(6, 6);
+        click(&mut game, 1.95, 0.5, Button::Left);
+        click(&mut game, 3.95, 0.5, Button::Left);
+        let before = drawn(&*game);
+        down(&mut game, 0.5, 0.5);
+        drag(&mut game, &[(1.5, 0.5), (2.5, 0.5), (3.5, 0.5), (4.5, 0.5)]);
+        up(&mut game);
+        let after = clicked(6, 6, &[(0.95, 0.5), (2.95, 0.5)]);
+        assert_eq!(drawn(&*game), after);
+        assert!(game.undo());
+        assert_eq!(drawn(&*game), before, "a stroke is more than one undo step");
+        assert!(game.redo());
+        assert_eq!(drawn(&*game), after);
+    }
+
+    #[test]
+    fn one_stroke_closes_a_loop_and_inverts_what_it_passes_again() {
+        let mut game = blank(6, 6);
+        let square = [(1.5, 0.5), (1.5, 1.5), (0.5, 1.5), (0.5, 0.5)];
+        let all = [(0.95, 0.5), (1.5, 0.95), (0.95, 1.5), (0.5, 0.95)];
+        down(&mut game, 0.5, 0.5);
+        drag(&mut game, &square);
+        assert!(game.solved());
+        up(&mut game);
+        assert_eq!(drawn(&*game), clicked(6, 6, &all));
+        assert!(game.undo());
+        // Round and on: the first segment is passed twice.
         down(&mut game, 0.5, 0.5);
         drag(&mut game, &square);
         drag(&mut game, &[(1.5, 0.5)]);
         up(&mut game);
-        assert_eq!(drawn(&*game), clicked(6, 6, &[(0.95, 0.5)]));
+        assert_eq!(drawn(&*game), clicked(6, 6, &all[1..]));
         assert!(game.undo());
-        assert_eq!(drawn(&*game), start);
-        assert!(!game.can_undo());
-        down(&mut game, 0.5, 0.5);
-        drag(&mut game, &square);
-        drag(&mut game, &[(0.5, 1.5), (0.5, 0.5)]);
-        up(&mut game);
-        assert_eq!(drawn(&*game), start);
+        assert_eq!(drawn(&*game), blank_picture(6, 6));
         assert!(!game.can_undo());
     }
 
