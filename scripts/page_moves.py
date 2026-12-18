@@ -57,6 +57,18 @@ class Board:
     async def settle(self):
         await self.page.js(self.settled)
 
+    async def loaded(self, what):
+        """Wait until a new document (none that has `window.old`) shows a game, and has drawn a
+        frame: a click sent before that can be lost, or land where the board no longer is."""
+        await self.page.until("!window.old && document.getElementById('busy')?.hidden"
+                              " && document.getElementById('status').textContent !== ''", what, 10)
+        await self.settle()
+
+    async def reload(self, what="the game after a reload"):
+        await self.page.js("window.old = true")
+        await self.page.call("Page.reload")
+        await self.loaded(what)
+
     async def status(self):
         return await self.page.js("document.getElementById('status').textContent")
 
@@ -757,7 +769,6 @@ async def the_hand(board):
 async def leaving(board):
     page = board.page
     await board.open("lights", "w=5,h=5", "leaving")
-    there = "(document.getElementById('busy')?.hidden && document.getElementById('status').textContent !== '')"
     for turn in range(20):
         away = turn < 10
         how = "leaving for another page" if away else "a reload"
@@ -765,15 +776,13 @@ async def leaving(board):
         before = await board.status()
         await board.click(turn % 5 + 0.5, turn // 5 % 5 + 0.5)
         moved = await board.status()
-        check(moved != before, f"a click pressed nothing: {moved}")
+        check(moved != before, f"a click pressed nothing: {moved} (try {turn + 1}, board at {await board.rect()})")
         if away:
             await page.call("Page.navigate", url="about:blank")
             await page.call("Page.navigate", url=board.site)
-            await page.until(there, f"the game after {how}", 10)
+            await board.loaded(f"the game after {how}")
         else:
-            await page.js("window.old = true")
-            await page.call("Page.reload")
-            await page.until(f"!window.old && {there}", f"the game after {how}", 10)
+            await board.reload(f"the game after {how}")
         check(await board.status() == moved, f"a move was lost by {how} (try {turn % 10 + 1}): "
               f"{await board.status()!r}, not {moved!r}")
     return "a move made just before leaving the page or reloading it is there again (10 times each)"
@@ -860,10 +869,7 @@ async def undo_tree(board):
     check(await page.js(hidden), "Escape does not close the tree")
     # It is saved, with where the game is in it.
     await asyncio.sleep(1.5)
-    await page.js("window.old = true")
-    await page.call("Page.reload")
-    await page.until("!window.old && document.getElementById('busy')?.hidden"
-                     " && document.getElementById('status').textContent !== ''", "the game after a reload", 10)
+    await board.reload()
     check(await seen() == one, "the game after a reload is not where it was in the tree")
     await board.button("tree")
     check([row[1] for row in await page.js(rows)] == [False, True, False, False, False], "a reload lost the tree")
@@ -1208,6 +1214,8 @@ async def two_tabs(board):
     async def front(page):
         await (first.call("Target.activateTarget", targetId=target) if page is second
                else first.call("Page.bringToFront"))
+        # A tab just brought to the front takes input once it has drawn.
+        await page.js(board.settled)
 
     async def saved(moves):
         await first.until(f"{RECORDS}.then((r) => JSON.stringify(r) !== {json.dumps(json.dumps(moves, separators=(',', ':')))})", "a save")
@@ -1284,8 +1292,7 @@ async def records(board):
           f"the record of the solve: {solve}")
     await board.button("undo")
     await board.button("redo")
-    await page.call("Page.reload")
-    await asyncio.sleep(0.3)
+    await board.reload()
     check(await board.opened(page, "lights", "records"), "the solved game did not come back")
     await board.open("lights", "w=3,h=3", "records2")
     await board.button("solve")
