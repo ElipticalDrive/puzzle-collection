@@ -92,7 +92,8 @@ impl Cursor {
     }
 
     /// Draw it; call this last. Where cells are too small to see it is drawn
-    /// larger than its cell.
+    /// larger than its cell. Two frames, accent and cell colour: one of them
+    /// differs from whatever fills the cell.
     pub fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let Some(i) = self.cell() else { return };
         let side = (9.0 / v.scale).max(1.0);
@@ -101,11 +102,16 @@ impl Cursor {
         if x > v.x1 || y > v.y1 || x + side < v.x0 || y + side < v.y0 {
             return;
         }
-        let (a, b, width) = (0.04 * side, 0.96 * side, 0.07 * side);
-        c.line(x + a, y + a, x + b, y + a, width, t.accent);
-        c.line(x + a, y + b, x + b, y + b, width, t.accent);
-        c.line(x + a, y + a, x + a, y + b, width, t.accent);
-        c.line(x + b, y + a, x + b, y + b, width, t.accent);
+        // The accent frame, and inside it a thin one in the cell's colour, so
+        // the cursor is also seen on a cell filled with the accent.
+        let rings = [(0.04, 0.07, t.accent), (0.105, 0.035, t.cell)];
+        for (inset, width, colour) in rings {
+            let (a, b, width) = (inset * side, (1.0 - inset) * side, width * side);
+            c.line(x + a - width / 2.0, y + a, x + b + width / 2.0, y + a, width, colour);
+            c.line(x + a - width / 2.0, y + b, x + b + width / 2.0, y + b, width, colour);
+            c.line(x + a, y + a, x + a, y + b, width, colour);
+            c.line(x + b, y + a, x + b, y + b, width, colour);
+        }
     }
 }
 
@@ -187,7 +193,8 @@ mod tests {
         assert!(lines(&c, 0.0, 30.0).is_empty());
         c.key(key::UP);
         let near = lines(&c, 0.0, 30.0);
-        assert!(near[1..3] == [1.04, 2.04], "{near:?}");
+        // The top line: it starts half its width left of the frame, to close the corner.
+        assert!((near[1] - 1.005).abs() < 1e-4 && near[2] == 2.04, "{near:?}");
         assert!(lines(&c, 20.0, 30.0).is_empty());
         let far = lines(&c, 0.0, 1.0);
         assert!(far[3] - far[1] > 8.0, "{far:?}");
