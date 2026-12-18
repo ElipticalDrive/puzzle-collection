@@ -2,27 +2,34 @@
 //!
 //! Generation:
 //! 1. Scatter `n` distinct points on an integer lattice in a square of side
-//!    about 4·sqrt(n) units.
+//!    about 4·sqrt(n).
 //! 2. Offer every point its few nearest neighbours as edges, shortest first,
 //!    and accept an edge when it crosses no accepted edge, passes through no
 //!    other point and keeps both degrees at most [`MAX_DEG`] (a point still
 //!    alone afterwards may exceed that). This layout is planar by
-//!    construction and is the stored solution.
-//! 3. Place the points for play: evenly on a circle in shuffled order up to
-//!    [`CIRCLE_MAX`] points; above that on a regular lattice in roughly their
-//!    solution order, shuffled within tiles of 3×3 sites so that the tangles
-//!    are local and a huge board stays playable.
+//!    construction and, stretched over the whole world, is the solution.
+//! 3. Draw a uniformly random order of all points: the start has them evenly
+//!    on one circle in that order, at every size. The world grows with `n` so
+//!    that neighbours on the circle are always about [`SPACING`] units apart.
 //!
-//! Positions are integers in 1/[`FP`] of a world unit, so every crossing test
-//! is exact (i64 cross products). Two edges sharing an endpoint do not cross
-//! unless one runs along the other; a point lying on a line it does not end
-//! on counts as a crossing. Any layout without crossings wins.
+//! The description holds the edges, the solution's lattice points and the
+//! order around the circle.
 //!
-//! The crossing count is kept per edge and in total. A move removes the
-//! crossings of the moved point's edges at the old place and adds those at
-//! the new one, testing only against edges registered in the grid buckets the
-//! moved edges pass through. Each bucket also counts its crossed edges, which
-//! is what the far zoomed-out view draws.
+//! Positions are integers in 1/[`FP`] of a world unit, fine enough that even
+//! the largest circle is strictly convex after rounding: no point of the start
+//! lies on another's line, and two chords cross exactly when their ends
+//! interleave. Crossing tests are exact (f64 with an error bound, i128 where
+//! that cannot decide). Two edges sharing an endpoint do not cross unless one
+//! runs along the other; a point lying on a line it does not end on counts as
+//! a crossing. Any layout without crossings wins.
+//!
+//! The crossing count is kept per edge and in total. At the start it comes
+//! from the order around the circle in O(m log m). A move of one point tests
+//! its few edges against all others once, which on a tangled board is what the
+//! move changes.
+//!
+//! Drawing is bounded by the pixels on screen: edges are stored in random
+//! order, so the first ones in view are a fair sample of them.
 
 use std::cell::Cell;
 
@@ -33,25 +40,29 @@ use crate::{
 pub struct Untangle;
 
 /// Fixed-point steps per world unit.
-const FP: i64 = 64;
+const FP: i64 = 1 << 17;
+/// Moved points land on multiples of this (1/64 unit), exact in `f32` at every size.
+const SNAP: i64 = FP / 64;
+/// Distance between neighbours on the starting circle, in units.
+const SPACING: f64 = 2.0;
 const MIN_N: usize = 4;
 const MAX_N: usize = 200_000;
-/// Up to this many points the start is a circle and one bucket holds everything.
-const CIRCLE_MAX: usize = 300;
 /// Degree limit while adding edges.
 const MAX_DEG: usize = 4;
 /// Nearest neighbours offered as edges per point.
 const NEAR: usize = 6;
-/// Bucket side in play, above [`CIRCLE_MAX`] points.
-const BUCKET: i64 = 8 * FP;
-/// Bucket side while generating (about one point per bucket).
-const GEN_BUCKET: i64 = 4 * FP;
-/// Side of the tiles of lattice sites shuffled for a large start.
-const TILE: usize = 2;
-/// Below this many pixels per unit (with more than one bucket) buckets are drawn as blocks.
-const FAR_SCALE: f32 = 1.5;
-/// Below this many pixels per unit lines are hairlines and points small squares.
-const THIN_SCALE: f32 = 4.0;
+/// Bucket side on the solution's lattice (about one point per bucket).
+const GEN_BUCKET: i64 = 4;
+/// No edge of a solution is longer than this along either axis, in lattice steps.
+const REACH: i64 = 3 * GEN_BUCKET;
+/// With at most this many points in view all their lines are drawn.
+const ALL_LINES: usize = 300;
+/// With more points in view than this all are drawn small.
+const MAX_SIZED: usize = 1000;
+/// Most lines drawn besides those.
+const MAX_LINES: usize = 6000;
+/// Share of the view's pixels that sampled lines may cover.
+const COVER: f64 = 0.3;
 
 static SPEC: [ParamSpec; 1] = [ParamSpec::int("n", "Points", MIN_N as i64, MAX_N as i64, 10)];
 
@@ -68,9 +79,11 @@ impl Puzzle for Untangle {
         "Drag the points until no two lines cross."
     }
     fn help(&self) -> &'static str {
-        "Press on a point, drag it and let go to move it. Lines that cross are drawn in red. Lines meeting at a \
-         shared point do not cross, but a point lying on a line counts as a crossing. Every puzzle can be \
-         untangled, and any layout without crossings wins, not only the one the puzzle was made from."
+        "The points start on a circle in random order. Press on a point, drag it and let go to move it. Lines that \
+         cross are drawn in red. Lines meeting at a shared point do not cross, but a point lying on a line counts \
+         as a crossing. Every puzzle can be untangled, and any layout without crossings wins, not only the one the \
+         puzzle was made from. When a great many lines are in view only some of them are drawn; zoom in on a point \
+         to see all of its lines."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -92,23 +105,25 @@ impl Puzzle for Untangle {
         let n = p.usize("n").clamp(MIN_N, MAX_N);
         loop {
             let sol = scatter(n, rng);
-            let ends = connect(&sol);
+            let mut ends = connect(&sol);
             // A graph whose edges all share a point never crosses; try another.
             if ends.len() < 2 {
                 continue;
             }
+            rng.shuffle(&mut ends);
+            let mut order: Vec<u32> = (0..n as u32).collect();
             for _ in 0..20 {
-                let start = if n <= CIRCLE_MAX { circle(n, rng) } else { lattice(&sol, rng) };
-                if tangled(&ends, &start) {
-                    return Ok(encode(&ends, &sol, &start));
+                rng.shuffle(&mut order);
+                if interleaved(&ends, &order).iter().any(|&k| k > 0) {
+                    return Ok(encode(&ends, &sol, &order));
                 }
             }
         }
     }
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
-        let (ends, sol, pos) = decode(desc)?;
-        Ok(Session::boxed(Tangle::new(ends, sol, pos)))
+        let (ends, sol, order) = decode(desc)?;
+        Ok(Session::boxed(Tangle::new(ends, &sol, &order)))
     }
 }
 
@@ -122,55 +137,76 @@ fn side(n: usize) -> i64 {
     l
 }
 
-/// The world's side in fixed-point steps: the square plus a unit of margin all round.
+/// The world's side in units: room for the circle and the solution's
+/// lattice, plus a unit of margin all round.
 fn world(n: usize) -> i64 {
-    (side(n) + 2) * FP
+    let circle = (n as f64 * SPACING / std::f64::consts::PI) as i64 + 1;
+    side(n).max(circle) + 2
 }
 
-fn encode(ends: &[(u32, u32)], sol: &[Pt], pos: &[Pt]) -> Vec<u8> {
+fn encode(ends: &[(u32, u32)], sol: &[Pt], order: &[u32]) -> Vec<u8> {
     let mut out = Writer::new();
-    out.var(pos.len() as u64);
+    out.var(sol.len() as u64);
     out.var(ends.len() as u64);
     for &(a, b) in ends {
         out.var(a as u64);
         out.var(b as u64);
     }
-    for p in sol.iter().chain(pos) {
+    for p in sol {
         out.var(p.0 as u64);
         out.var(p.1 as u64);
+    }
+    for &i in order {
+        out.var(i as u64);
     }
     out.0
 }
 
-type Parts = (Vec<(u32, u32)>, Vec<Pt>, Vec<Pt>);
+/// Edges, the solution on its lattice, the points in order around the circle.
+type Parts = (Vec<(u32, u32)>, Vec<Pt>, Vec<u32>);
 
 fn decode(desc: &[u8]) -> Result<Parts, String> {
+    let corrupt = || "puzzle description is corrupt".to_string();
     let mut r = Reader::new(desc);
     let n = r.range(MIN_N, MAX_N)?;
     let m = r.range(1, 3 * n)?;
-    let wf = world(n) as usize;
     let mut ends = Vec::with_capacity(m);
     for _ in 0..m {
-        let a = r.range(0, n - 1)? as u32;
-        let b = r.range(0, n - 1)? as u32;
-        if a == b {
-            return Err("puzzle description is corrupt".into());
-        }
-        ends.push((a, b));
+        ends.push((r.range(0, n - 1)? as u32, r.range(0, n - 1)? as u32));
     }
-    let pts = |r: &mut Reader| -> Result<Vec<Pt>, String> {
-        (0..n).map(|_| Ok((r.range(0, wf)? as i64, r.range(0, wf)? as i64))).collect()
-    };
-    let sol = pts(&mut r)?;
-    let pos = pts(&mut r)?;
-    Ok((ends, sol, pos))
+    let l = side(n) as usize;
+    let mut sol = Vec::with_capacity(n);
+    for _ in 0..n {
+        sol.push((r.range(1, l)? as i64, r.range(1, l)? as i64));
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    for _ in 0..n {
+        let i = r.range(0, n - 1)?;
+        if std::mem::replace(&mut seen[i], true) {
+            return Err(corrupt());
+        }
+        order.push(i as u32);
+    }
+    if !planar(&ends, &sol) {
+        return Err(corrupt());
+    }
+    Ok((ends, sol, order))
 }
 
 // ---------------------------------------------------------------- geometry
 
 /// Sign of the cross product (b - a) × (c - a).
-fn orient(a: Pt, b: Pt, c: Pt) -> i64 {
-    ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).signum()
+fn orient(a: Pt, b: Pt, c: Pt) -> i32 {
+    let (ux, uy, vx, vy) = (b.0 - a.0, b.1 - a.1, c.0 - a.0, c.1 - a.1);
+    // The differences are below 2^53, so only the products and their
+    // difference are rounded, each by at most 2^-53 of itself.
+    let (l, r) = (ux as f64 * vy as f64, uy as f64 * vx as f64);
+    let det = l - r;
+    if det.abs() > (l.abs() + r.abs()) * 4e-16 {
+        return if det > 0.0 { 1 } else { -1 };
+    }
+    (ux as i128 * vy as i128 - uy as i128 * vx as i128).signum() as i32
 }
 
 /// For `p` collinear with segment ab: whether it lies on the closed segment.
@@ -180,7 +216,18 @@ fn within(a: Pt, b: Pt, p: Pt) -> bool {
 
 /// Whether the closed segments ab and cd meet.
 fn segs_meet(a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
-    let (d1, d2, d3, d4) = (orient(c, d, a), orient(c, d, b), orient(a, b, c), orient(a, b, d));
+    sides_meet(orient(c, d, a), orient(c, d, b), a, b, c, d)
+}
+
+/// The same, given the sides `d1` of a and `d2` of b of the line cd.
+fn sides_meet(d1: i32, d2: i32, a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
+    if d1 * d2 > 0 {
+        return false;
+    }
+    let (d3, d4) = (orient(a, b, c), orient(a, b, d));
+    if d3 * d4 > 0 {
+        return false;
+    }
     if d1 * d2 < 0 && d3 * d4 < 0 {
         return true;
     }
@@ -202,7 +249,8 @@ fn edges_cross(pos: &[Pt], e: (u32, u32), f: (u32, u32)) -> bool {
             let (a, b) = if e.0 == f.0 || e.0 == f.1 { (e.0, e.1) } else { (e.1, e.0) };
             let c = if f.0 == a { f.1 } else { f.0 };
             let (pa, pb, pc) = (p(a), p(b), p(c));
-            orient(pa, pb, pc) == 0 && (pb.0 - pa.0) * (pc.0 - pa.0) + (pb.1 - pa.1) * (pc.1 - pa.1) > 0
+            let dot = |u: i64, v: i64| u as i128 * v as i128;
+            orient(pa, pb, pc) == 0 && dot(pb.0 - pa.0, pc.0 - pa.0) + dot(pb.1 - pa.1, pc.1 - pa.1) > 0
         }
     }
 }
@@ -225,7 +273,7 @@ fn sin_cos(t: f64) -> (f64, f64) {
 
 // ---------------------------------------------------------------- buckets
 
-/// A square grid of buckets of ids over the world.
+/// A square grid of buckets of ids over a square of side `wf`.
 struct Grid {
     g: usize,
     b: i64,
@@ -234,8 +282,18 @@ struct Grid {
 
 impl Grid {
     fn new(wf: i64, b: i64) -> Grid {
-        let g = if b > wf { 1 } else { (wf / b + 1) as usize };
+        let g = (wf / b + 1) as usize;
         Grid { g, b, cells: vec![Vec::new(); g * g] }
+    }
+
+    /// All of `pts`, each bucket in order of id.
+    fn of_points(wf: i64, b: i64, pts: &[Pt]) -> Grid {
+        let mut grid = Grid::new(wf, b);
+        for (i, &p) in pts.iter().enumerate() {
+            let c = grid.of(p);
+            grid.cells[c].push(i as u32);
+        }
+        grid
     }
 
     fn cell(&self, v: i64) -> usize {
@@ -255,46 +313,27 @@ impl Grid {
         }
     }
 
-    /// Every bucket the segment passes through (and perhaps a neighbour or
-    /// two: the segment is widened by one step so that touching counts).
-    fn seg(&self, a: Pt, b: Pt, mut f: impl FnMut(usize)) {
-        if self.g == 1 {
-            f(0);
-            return;
-        }
-        let (xl, xh) = (a.0.min(b.0) - 1, a.0.max(b.0) + 1);
-        let (yl, yh) = (a.1.min(b.1) - 1, a.1.max(b.1) + 1);
-        let (c0, c1) = (self.cell(xl), self.cell(xh));
-        for cx in c0..=c1 {
-            let (r0, r1) = if a.0 == b.0 || c0 == c1 {
-                (self.cell(yl), self.cell(yh))
-            } else {
-                let lo = xl.max(cx as i64 * self.b);
-                let hi = xh.min((cx as i64 + 1) * self.b);
-                let slope = (b.1 - a.1) as f64 / (b.0 - a.0) as f64;
-                let ya = a.1 as f64 + (lo - a.0) as f64 * slope;
-                let yb = a.1 as f64 + (hi - a.0) as f64 * slope;
-                let y0 = (ya.min(yb).floor() as i64 - 1).max(yl);
-                let y1 = (ya.max(yb).ceil() as i64 + 1).min(yh);
-                (self.cell(y0), self.cell(y1))
-            };
-            for cy in r0..=r1 {
-                f(cy * self.g + cx);
-            }
-        }
+    /// Every bucket meeting the segment's bounding box.
+    fn span(&self, a: Pt, b: Pt, f: impl FnMut(usize)) {
+        self.rect(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1), f);
     }
 
-    fn remove(&mut self, cell: usize, id: u32) {
-        let v = &mut self.cells[cell];
-        if let Some(k) = v.iter().position(|&x| x == id) {
-            v.swap_remove(k);
+    /// Move `id` between buckets, keeping them sorted so that the order does
+    /// not depend on the moves played.
+    fn shift(&mut self, id: u32, from: Pt, to: Pt) {
+        let (c, d) = (self.of(from), self.of(to));
+        if let Ok(k) = self.cells[c].binary_search(&id) {
+            self.cells[c].remove(k);
+        }
+        if let Err(k) = self.cells[d].binary_search(&id) {
+            self.cells[d].insert(k, id);
         }
     }
 }
 
 // ---------------------------------------------------------------- generation
 
-/// `n` distinct lattice points in [1, side]², in fixed point.
+/// `n` distinct lattice points in [1, side]².
 fn scatter(n: usize, rng: &mut Rng) -> Vec<Pt> {
     let l = side(n) as usize;
     let mut taken = vec![false; l * l];
@@ -303,7 +342,7 @@ fn scatter(n: usize, rng: &mut Rng) -> Vec<Pt> {
         let k = rng.below(l * l);
         if !taken[k] {
             taken[k] = true;
-            out.push((((k % l) as i64 + 1) * FP, ((k / l) as i64 + 1) * FP));
+            out.push(((k % l) as i64 + 1, (k / l) as i64 + 1));
         }
     }
     out
@@ -312,11 +351,7 @@ fn scatter(n: usize, rng: &mut Rng) -> Vec<Pt> {
 /// Planar edges between near neighbours, shortest first.
 fn connect(pts: &[Pt]) -> Vec<(u32, u32)> {
     let n = pts.len();
-    let mut pg = Grid::new(world(n), GEN_BUCKET);
-    for (i, &p) in pts.iter().enumerate() {
-        let c = pg.of(p);
-        pg.cells[c].push(i as u32);
-    }
+    let pg = Grid::of_points(side(n), GEN_BUCKET, pts);
     let d2 = |a: Pt, b: Pt| (a.0 - b.0).pow(2) + (a.1 - b.1).pow(2);
     let mut cand: Vec<(i64, u32, u32)> = Vec::with_capacity(n * NEAR);
     let mut near: Vec<(i64, u32)> = Vec::new();
@@ -339,7 +374,7 @@ fn connect(pts: &[Pt]) -> Vec<(u32, u32)> {
     cand.sort_unstable();
     cand.dedup();
 
-    let mut eg = Grid::new(world(n), GEN_BUCKET);
+    let mut eg = Grid::new(side(n), GEN_BUCKET);
     let mut ends: Vec<(u32, u32)> = Vec::new();
     let mut deg = vec![0usize; n];
     for pass in 0..2 {
@@ -351,9 +386,8 @@ fn connect(pts: &[Pt]) -> Vec<(u32, u32)> {
                 continue;
             }
             let (pa, pb) = (pts[ua], pts[ub]);
-            let (x0, y0, x1, y1) = (pa.0.min(pb.0), pa.1.min(pb.1), pa.0.max(pb.0), pa.1.max(pb.1));
             let mut ok = true;
-            pg.rect(x0, y0, x1, y1, |c| {
+            pg.span(pa, pb, |c| {
                 for &q in &pg.cells[c] {
                     if q != a && q != b && orient(pa, pb, pts[q as usize]) == 0 && within(pa, pb, pts[q as usize]) {
                         ok = false;
@@ -363,7 +397,7 @@ fn connect(pts: &[Pt]) -> Vec<(u32, u32)> {
             if !ok {
                 continue;
             }
-            eg.rect(x0, y0, x1, y1, |c| {
+            eg.span(pa, pb, |c| {
                 for &f in &eg.cells[c] {
                     if edges_cross(pts, (a, b), ends[f as usize]) {
                         ok = false;
@@ -378,7 +412,7 @@ fn connect(pts: &[Pt]) -> Vec<(u32, u32)> {
             deg[ua] += 1;
             deg[ub] += 1;
             let mut cells = Vec::new();
-            eg.rect(x0, y0, x1, y1, |c| cells.push(c));
+            eg.span(pa, pb, |c| cells.push(c));
             for c in cells {
                 eg.cells[c].push(id);
             }
@@ -387,160 +421,154 @@ fn connect(pts: &[Pt]) -> Vec<(u32, u32)> {
     ends
 }
 
-/// Whether any two edges cross, stopping at the first pair found.
-fn tangled(ends: &[(u32, u32)], pos: &[Pt]) -> bool {
-    let n = pos.len();
-    let b = if n <= CIRCLE_MAX { world(n) + 1 } else { BUCKET };
-    let mut eg = Grid::new(world(n), b);
+/// Whether the edges are as [`connect`] makes them: none longer than
+/// [`REACH`], none of length zero and no two crossing (or equal).
+fn planar(ends: &[(u32, u32)], sol: &[Pt]) -> bool {
+    let mut eg = Grid::new(side(sol.len()), GEN_BUCKET);
     let mut cells = Vec::new();
     for (e, &(a, b)) in ends.iter().enumerate() {
+        let (pa, pb) = (sol[a as usize], sol[b as usize]);
+        if pa == pb || (pa.0 - pb.0).abs() > REACH || (pa.1 - pb.1).abs() > REACH {
+            return false;
+        }
         cells.clear();
-        eg.seg(pos[a as usize], pos[b as usize], |c| cells.push(c));
+        eg.span(pa, pb, |c| cells.push(c));
         for &c in &cells {
-            if eg.cells[c].iter().any(|&f| edges_cross(pos, (a, b), ends[f as usize])) {
-                return true;
+            if eg.cells[c].iter().any(|&f| edges_cross(sol, (a, b), ends[f as usize])) {
+                return false;
             }
         }
         for &c in &cells {
             eg.cells[c].push(e as u32);
         }
     }
-    false
+    true
 }
 
-/// Points evenly on a circle in shuffled order.
-fn circle(n: usize, rng: &mut Rng) -> Vec<Pt> {
-    let wf = world(n);
-    let centre = wf as f64 / 2.0;
+/// The solution's lattice points stretched over the whole world.
+fn stretch(sol: &[Pt]) -> Vec<Pt> {
+    let n = sol.len();
+    let step = (world(n) - 2) * FP / (side(n) - 1) / SNAP * SNAP;
+    sol.iter().map(|p| (FP + (p.0 - 1) * step, FP + (p.1 - 1) * step)).collect()
+}
+
+/// Points evenly on a circle in the given order.
+fn circle(order: &[u32]) -> Vec<Pt> {
+    let n = order.len();
+    let centre = (world(n) * FP) as f64 / 2.0;
     let radius = centre - FP as f64;
-    let mut order: Vec<usize> = (0..n).collect();
-    rng.shuffle(&mut order);
     let mut out = vec![(0, 0); n];
     for (k, &i) in order.iter().enumerate() {
         let (s, c) = sin_cos(2.0 * std::f64::consts::PI * k as f64 / n as f64);
-        out[i] = ((centre + radius * c).round() as i64, (centre + radius * s).round() as i64);
+        out[i as usize] = ((centre + radius * c).round() as i64, (centre + radius * s).round() as i64);
     }
     out
 }
 
-/// A site (row * c + column) of the c×c lattice for every point, one point
-/// per site, keeping points near each other in the solution near each other:
-/// the sites and the points are halved together, splitting the points at the
-/// matching share along the longer side.
-fn bisect(sol: &[Pt], c: usize) -> Vec<usize> {
-    let mut site = vec![0; sol.len()];
-    let mut ids: Vec<u32> = (0..sol.len() as u32).collect();
-    // (first id, last id + 1, column, row, columns, rows)
-    let mut stack = vec![(0, ids.len(), 0, 0, c, c)];
-    while let Some((lo, hi, x, y, w, h)) = stack.pop() {
-        let len = hi - lo;
-        if len == 0 {
-            continue;
+/// Crossings of every edge when the points are in convex position in the
+/// given order: for a chord (l, r), the chords with exactly one end strictly
+/// between l and r and the other strictly outside. Edges must be distinct.
+fn interleaved(ends: &[(u32, u32)], order: &[u32]) -> Vec<u32> {
+    let n = order.len();
+    let mut place = vec![0u32; n];
+    for (k, &i) in order.iter().enumerate() {
+        place[i as usize] = k as u32;
+    }
+    // Chord ends at places before k.
+    let mut before = vec![0u32; n + 1];
+    let mut chords: Vec<(u32, u32, u32)> = Vec::with_capacity(ends.len());
+    for (e, &(a, b)) in ends.iter().enumerate() {
+        let (a, b) = (place[a as usize], place[b as usize]);
+        before[a as usize + 1] += 1;
+        before[b as usize + 1] += 1;
+        chords.push((a.min(b), a.max(b), e as u32));
+    }
+    for k in 0..n {
+        before[k + 1] += before[k];
+    }
+    let mut cross: Vec<u32> = vec![0; ends.len()];
+    for &(l, r, e) in &chords {
+        cross[e as usize] = before[r as usize] - before[l as usize + 1];
+    }
+    // Those sharing an end with (l, r), the other end strictly between.
+    chords.sort_unstable_by_key(|&(l, r, _)| (r, std::cmp::Reverse(l)));
+    for same in chords.chunk_by(|a, b| a.1 == b.1) {
+        for (k, c) in same.iter().enumerate() {
+            cross[c.2 as usize] -= k as u32;
         }
-        if w * h == 1 {
-            site[ids[lo] as usize] = y * c + x;
-            continue;
+    }
+    chords.sort_unstable();
+    for same in chords.chunk_by(|a, b| a.0 == b.0) {
+        for (k, c) in same.iter().enumerate() {
+            cross[c.2 as usize] -= k as u32;
         }
-        let along_x = w >= h;
-        let (first, total) = if along_x { ((w / 2) * h, w * h) } else { (w * (h / 2), w * h) };
-        let k = (len * first + total / 2) / total;
-        let k = k.min(first).max(len.saturating_sub(total - first));
-        let part = &mut ids[lo..hi];
-        if k > 0 && k < len {
-            if along_x {
-                part.select_nth_unstable_by_key(k, |&i| (sol[i as usize].0, sol[i as usize].1, i));
-            } else {
-                part.select_nth_unstable_by_key(k, |&i| (sol[i as usize].1, sol[i as usize].0, i));
+    }
+    // Those strictly inside (l, r) have both ends there: a Fenwick tree over
+    // right ends, filled from the last left end backwards.
+    let mut tree = vec![0u32; n + 1];
+    for same in chords.chunk_by(|a, b| a.0 == b.0).rev() {
+        for &(_, r, e) in same {
+            let (mut k, mut inside) = (r as usize, 0);
+            while k > 0 {
+                inside += tree[k];
+                k &= k - 1;
+            }
+            cross[e as usize] -= 2 * inside;
+        }
+        for &(_, r, _) in same {
+            let mut k = r as usize + 1;
+            while k <= n {
+                tree[k] += 1;
+                k += k & k.wrapping_neg();
             }
         }
-        if along_x {
-            stack.push((lo, lo + k, x, y, w / 2, h));
-            stack.push((lo + k, hi, x + w / 2, y, w - w / 2, h));
-        } else {
-            stack.push((lo, lo + k, x, y, w, h / 2));
-            stack.push((lo + k, hi, x, y + h / 2, w, h - h / 2));
-        }
     }
-    site
-}
-
-/// Points on a regular lattice in about their solution order, shuffled
-/// within tiles of `TILE`×`TILE` sites.
-fn lattice(sol: &[Pt], rng: &mut Rng) -> Vec<Pt> {
-    let n = sol.len();
-    let mut c = (n as f64).sqrt() as usize;
-    while c * c < n {
-        c += 1;
-    }
-    let site = bisect(sol, c);
-    // (tile, site) per point, sites as row * c + column.
-    let tiles_per_row = c.div_ceil(TILE);
-    let mut by_tile: Vec<(usize, u32, usize)> = site
-        .iter()
-        .enumerate()
-        .map(|(i, &k)| {
-            let (row, col) = (k / c, k % c);
-            ((row / TILE) * tiles_per_row + col / TILE, i as u32, k)
-        })
-        .collect();
-    by_tile.sort_unstable();
-    let l = side(n);
-    let at = |k: usize| FP + ((2 * k as i64 + 1) * l * FP) / (2 * c as i64);
-    let mut out = vec![(0, 0); n];
-    let mut sites: Vec<usize> = Vec::new();
-    let mut s = 0;
-    while s < by_tile.len() {
-        let mut e = s;
-        sites.clear();
-        while e < by_tile.len() && by_tile[e].0 == by_tile[s].0 {
-            sites.push(by_tile[e].2);
-            e += 1;
-        }
-        rng.shuffle(&mut sites);
-        for (t, &site) in by_tile[s..e].iter().zip(&sites) {
-            out[t.1 as usize] = (at(site % c), at(site / c));
-        }
-        s = e;
-    }
-    out
+    cross
 }
 
 // ---------------------------------------------------------------- play
 
 enum TMove {
     Point(u32, Pt),
-    All(Vec<Pt>),
+    All(Box<Layout>),
+}
+
+/// Where the points are, with the crossings that gives.
+#[derive(Clone)]
+struct Layout {
+    pos: Vec<Pt>,
+    /// Crossings per edge and in total, and the number of edges with any.
+    cross: Vec<u32>,
+    total: u64,
+    crossed: usize,
 }
 
 struct Tangle {
+    /// The world's side in fixed-point steps.
     wf: i64,
     ends: Vec<(u32, u32)>,
     /// Edges at each point, compressed: `inc[off[p]..off[p + 1]]`.
     off: Vec<u32>,
     inc: Vec<u32>,
     sol: Vec<Pt>,
-    pos: Vec<Pt>,
-    /// Crossings per edge and in total.
-    cross: Vec<u32>,
-    total: u64,
-    /// Edges registered in the buckets they pass through; points in theirs.
-    eg: Grid,
+    now: Layout,
+    /// Points by place.
     pg: Grid,
-    /// Crossed edges per edge bucket.
-    bad: Vec<u32>,
-    stamp: Vec<u32>,
-    tick: u32,
-    cand: Vec<u32>,
     /// The point being dragged, its preview position and the grab offset.
     drag: Option<(u32, Pt, Pt)>,
     /// The scale last drawn at, for the grab radius.
     scale: Cell<f32>,
 }
 
+/// `p` on the grid moved points land on.
+fn snapped(p: Pt) -> Pt {
+    let s = |v: i64| (v + SNAP / 2).div_euclid(SNAP) * SNAP;
+    (s(p.0), s(p.1))
+}
+
 impl Tangle {
-    fn new(ends: Vec<(u32, u32)>, sol: Vec<Pt>, pos: Vec<Pt>) -> Tangle {
-        let n = pos.len();
-        let wf = world(n);
+    fn new(ends: Vec<(u32, u32)>, sol: &[Pt], order: &[u32]) -> Tangle {
+        let n = order.len();
         let mut off = vec![0u32; n + 1];
         for &(a, b) in &ends {
             off[a as usize + 1] += 1;
@@ -557,30 +585,19 @@ impl Tangle {
                 next[p as usize] += 1;
             }
         }
-        let b = if n <= CIRCLE_MAX { wf + 1 } else { BUCKET };
-        let eg = Grid::new(wf, b);
-        let pg = Grid::new(wf, b);
-        let m = ends.len();
-        let mut t = Tangle {
-            wf,
-            bad: vec![0; eg.cells.len()],
-            ends,
-            off,
-            inc,
-            sol,
-            pos,
-            cross: vec![0; m],
-            total: 0,
-            eg,
-            pg,
-            stamp: vec![0; m],
-            tick: 0,
-            cand: Vec::new(),
-            drag: None,
-            scale: Cell::new(32.0),
-        };
-        t.recount();
-        t
+        let cross = interleaved(&ends, order);
+        let total = cross.iter().map(|&k| k as u64).sum::<u64>() / 2;
+        let crossed = cross.iter().filter(|&&k| k > 0).count();
+        let pos = circle(order);
+        let wf = world(n) * FP;
+        let pg = Grid::of_points(wf, Tangle::bucket(n), &pos);
+        let now = Layout { pos, cross, total, crossed };
+        Tangle { wf, ends, off, inc, sol: stretch(sol), now, pg, drag: None, scale: Cell::new(32.0) }
+    }
+
+    /// Side of the point buckets: about as many buckets as points.
+    fn bucket(n: usize) -> i64 {
+        world(n) * FP / (n as f64).sqrt() as i64
     }
 
     fn edges_at(&self, p: u32) -> &[u32] {
@@ -589,152 +606,111 @@ impl Tangle {
 
     fn end_pts(&self, e: u32) -> (Pt, Pt) {
         let (a, b) = self.ends[e as usize];
-        (self.pos[a as usize], self.pos[b as usize])
+        (self.now.pos[a as usize], self.now.pos[b as usize])
     }
 
-    fn next_tick(&mut self) -> u32 {
-        if self.tick == u32::MAX {
-            self.stamp.fill(0);
-            self.tick = 0;
-        }
-        self.tick += 1;
-        self.tick
+    /// Add `up` and take away `down` crossings of edge `e`.
+    fn bump(&mut self, e: u32, up: u32, down: u32) {
+        let k = &mut self.now.cross[e as usize];
+        let was = *k > 0;
+        *k = *k + up - down;
+        let is = *k > 0;
+        self.now.crossed = self.now.crossed + is as usize - was as usize;
     }
 
-    /// Distinct edges registered in the buckets `e` passes through, into `cand`.
-    fn gather(&mut self, e: u32) {
-        let tick = self.next_tick();
-        let (a, b) = self.end_pts(e);
-        let mut cand = std::mem::take(&mut self.cand);
-        cand.clear();
-        let (eg, stamp) = (&self.eg, &mut self.stamp);
-        eg.seg(a, b, |c| {
-            for &f in &eg.cells[c] {
-                if stamp[f as usize] != tick {
-                    stamp[f as usize] = tick;
-                    cand.push(f);
-                }
+    /// Put point `i` at `to`, testing its edges against every other edge
+    /// before and after.
+    fn shift(&mut self, i: u32, to: Pt) {
+        let from = self.now.pos[i as usize];
+        let mine: Vec<u32> = self.edges_at(i).to_vec();
+        // The far end of each edge, and its crossings gained and lost.
+        let far = |t: &Tangle, e: u32| {
+            let (a, b) = t.ends[e as usize];
+            if a == i { b } else { a }
+        };
+        let fars: Vec<(u32, Pt)> = mine.iter().map(|&e| far(self, e)).map(|o| (o, self.now.pos[o as usize])).collect();
+        let mut change = vec![(0u32, 0u32); mine.len()];
+        for f in 0..self.ends.len() {
+            let (c, d) = self.ends[f];
+            if c == i || d == i {
+                continue;
             }
-        });
-        self.cand = cand;
-    }
-
-    fn mark_bad(&mut self, e: u32, up: bool) {
-        let (a, b) = self.end_pts(e);
-        let (eg, bad) = (&self.eg, &mut self.bad);
-        eg.seg(a, b, |c| {
-            if up {
-                bad[c] += 1;
-            } else {
-                bad[c] -= 1;
-            }
-        });
-    }
-
-    fn bump(&mut self, e: u32, up: bool) {
-        let k = &mut self.cross[e as usize];
-        if up {
-            *k += 1;
-            if *k == 1 {
-                self.mark_bad(e, true);
-            }
-        } else {
-            *k -= 1;
-            if *k == 0 {
-                self.mark_bad(e, false);
-            }
-        }
-    }
-
-    /// Add (`up`) or remove the crossings of the edges at point `p`.
-    fn count_at(&mut self, p: u32, up: bool) {
-        for k in self.off[p as usize]..self.off[p as usize + 1] {
-            let e = self.inc[k as usize];
-            self.gather(e);
-            for j in 0..self.cand.len() {
-                let f = self.cand[j];
-                let fe = self.ends[f as usize];
-                if f == e || ((fe.0 == p || fe.1 == p) && f < e) {
-                    continue;
-                }
-                if edges_cross(&self.pos, self.ends[e as usize], fe) {
-                    self.bump(e, up);
-                    self.bump(f, up);
-                    if up {
-                        self.total += 1;
+            let (pc, pd) = (self.now.pos[c as usize], self.now.pos[d as usize]);
+            let (side_from, side_to) = (orient(pc, pd, from), orient(pc, pd, to));
+            let (mut up, mut down) = (0, 0);
+            for (&(o, po), ch) in fars.iter().zip(&mut change) {
+                let side = orient(pc, pd, po);
+                let meets = |p: Pt, side_p: i32| {
+                    if o == c || o == d {
+                        // Sharing `o`: only when one runs along the other.
+                        let q = if o == c { pd } else { pc };
+                        orient(po, p, q) == 0 && (within(po, p, q) || within(po, q, p))
                     } else {
-                        self.total -= 1;
+                        sides_meet(side_p, side, p, po, pc, pd)
+                    }
+                };
+                let (old, new) = (meets(from, side_from) as u32, meets(to, side_to) as u32);
+                up += new;
+                down += old;
+                ch.0 += new;
+                ch.1 += old;
+            }
+            if up != down {
+                self.bump(f as u32, up, down);
+            }
+        }
+        for &(up, down) in &change {
+            self.now.total = self.now.total + up as u64 - down as u64;
+        }
+        for (&e, &(up, down)) in mine.iter().zip(&change) {
+            self.bump(e, up, down);
+        }
+        // Its own edges among each other.
+        for up in [false, true] {
+            if up {
+                self.now.pos[i as usize] = to;
+            }
+            for (k, &e) in mine.iter().enumerate() {
+                for &f in &mine[..k] {
+                    if edges_cross(&self.now.pos, self.ends[e as usize], self.ends[f as usize]) {
+                        self.bump(e, up as u32, !up as u32);
+                        self.bump(f, up as u32, !up as u32);
+                        self.now.total = if up { self.now.total + 1 } else { self.now.total - 1 };
                     }
                 }
             }
         }
+        self.pg.shift(i, from, to);
     }
 
-    fn register(&mut self, e: u32, add: bool) {
-        let (a, b) = self.end_pts(e);
-        let mut cells = Vec::new();
-        self.eg.seg(a, b, |c| cells.push(c));
-        for c in cells {
-            if add {
-                self.eg.cells[c].push(e);
-            } else {
-                self.eg.remove(c, e);
-            }
-        }
-    }
-
-    /// Everything from scratch.
-    fn recount(&mut self) {
-        for v in self.eg.cells.iter_mut().chain(self.pg.cells.iter_mut()) {
-            v.clear();
-        }
-        self.bad.fill(0);
-        self.cross.fill(0);
-        self.total = 0;
-        for e in 0..self.ends.len() as u32 {
-            self.register(e, true);
-        }
-        for (i, &p) in self.pos.iter().enumerate() {
-            let c = self.pg.of(p);
-            self.pg.cells[c].push(i as u32);
-        }
-        for e in 0..self.ends.len() as u32 {
-            self.gather(e);
-            for j in 0..self.cand.len() {
-                let f = self.cand[j];
-                if f > e && edges_cross(&self.pos, self.ends[e as usize], self.ends[f as usize]) {
-                    self.cross[e as usize] += 1;
-                    self.cross[f as usize] += 1;
-                    self.total += 1;
-                }
-            }
-        }
-        for e in 0..self.ends.len() as u32 {
-            if self.cross[e as usize] > 0 {
-                self.mark_bad(e, true);
-            }
-        }
+    /// Where the dragged point goes with the pointer at (x, y).
+    fn target(&self, i: u32, grab: Pt, x: f32, y: f32) -> Pt {
+        let q = self.snap(x, y);
+        let to = ((q.0 + grab.0).clamp(0, self.wf), (q.1 + grab.1).clamp(0, self.wf));
+        let at = self.now.pos[i as usize];
+        // Points of the circle are off the grid; not moved is not moved.
+        if to == snapped(at) { at } else { to }
     }
 
     fn snap(&self, x: f32, y: f32) -> Pt {
-        let s = |v: f32| ((v * FP as f32).round() as i64).clamp(0, self.wf);
-        (s(x), s(y))
+        let s = |v: f32| ((v as f64 * FP as f64) as i64).clamp(0, self.wf);
+        snapped((s(x), s(y)))
     }
 
     fn point_at(&self, p: Pt) -> Option<u32> {
-        self.pg.cells[self.pg.of(p)].iter().copied().find(|&i| self.pos[i as usize] == p)
+        self.pg.cells[self.pg.of(p)].iter().copied().find(|&i| self.now.pos[i as usize] == p)
     }
 
     /// The nearest point within the grab radius of (x, y).
     fn nearest(&self, x: f32, y: f32) -> Option<u32> {
-        let r = ((0.6f32).max(14.0 / self.scale.get().max(1e-3)) * FP as f32) as i64;
-        let (px, py) = ((x * FP as f32) as i64, (y * FP as f32) as i64);
-        let mut best: Option<(i64, u32)> = None;
+        let r = (0.6f64.max(14.0 / self.scale.get().max(1e-5) as f64) * FP as f64) as i64;
+        let (px, py) = ((x as f64 * FP as f64) as i64, (y as f64 * FP as f64) as i64);
+        let mut best: Option<(i128, u32)> = None;
         self.pg.rect(px - r, py - r, px + r, py + r, |c| {
             for &i in &self.pg.cells[c] {
-                let q = self.pos[i as usize];
-                let d = (q.0 - px).pow(2) + (q.1 - py).pow(2);
-                if d <= r * r && best.is_none_or(|b| (d, i) < b) {
+                let q = self.now.pos[i as usize];
+                let d = ((q.0 - px) as i128).pow(2) + ((q.1 - py) as i128).pow(2);
+                if d <= (r as i128).pow(2) && best.is_none_or(|b| (d, i) < b) {
                     best = Some((d, i));
                 }
             }
@@ -755,15 +731,15 @@ impl Rules for Tangle {
         match *input {
             Input::Down { x, y, button } if button != Button::Middle => {
                 let Some(i) = self.nearest(x, y) else { return Act::None };
-                let p = self.pos[i as usize];
+                let p = self.now.pos[i as usize];
+                let home = snapped(p);
                 let grab = self.snap(x, y);
-                self.drag = Some((i, p, (p.0 - grab.0, p.1 - grab.1)));
+                self.drag = Some((i, p, (home.0 - grab.0, home.1 - grab.1)));
                 Act::Redraw
             }
             Input::Drag { x, y, .. } => {
                 let Some((i, at, d)) = self.drag else { return Act::None };
-                let q = self.snap(x, y);
-                let to = ((q.0 + d.0).clamp(0, self.wf), (q.1 + d.1).clamp(0, self.wf));
+                let to = self.target(i, d, x, y);
                 if to == at {
                     return Act::None;
                 }
@@ -772,9 +748,8 @@ impl Rules for Tangle {
             }
             Input::Up { x, y, .. } => {
                 let Some((i, _, d)) = self.drag.take() else { return Act::None };
-                let q = self.snap(x, y);
-                let to = ((q.0 + d.0).clamp(0, self.wf), (q.1 + d.1).clamp(0, self.wf));
-                if to == self.pos[i as usize] || self.point_at(to).is_some() {
+                let to = self.target(i, d, x, y);
+                if to == self.now.pos[i as usize] || self.point_at(to).is_some() {
                     return Act::Redraw;
                 }
                 Act::Move(TMove::Point(i, to))
@@ -786,45 +761,32 @@ impl Rules for Tangle {
     fn apply(&mut self, mv: TMove) -> TMove {
         match mv {
             TMove::Point(i, to) => {
-                let from = self.pos[i as usize];
-                if from == to {
-                    return TMove::Point(i, from);
+                let from = self.now.pos[i as usize];
+                if from != to {
+                    self.shift(i, to);
                 }
-                self.count_at(i, false);
-                for k in self.off[i as usize]..self.off[i as usize + 1] {
-                    let e = self.inc[k as usize];
-                    self.register(e, false);
-                }
-                let c = self.pg.of(from);
-                self.pg.remove(c, i);
-                self.pos[i as usize] = to;
-                let c = self.pg.of(to);
-                self.pg.cells[c].push(i);
-                for k in self.off[i as usize]..self.off[i as usize + 1] {
-                    let e = self.inc[k as usize];
-                    self.register(e, true);
-                }
-                self.count_at(i, true);
                 TMove::Point(i, from)
             }
-            TMove::All(new) => {
-                let old = std::mem::replace(&mut self.pos, new);
-                self.recount();
-                TMove::All(old)
+            TMove::All(mut new) => {
+                std::mem::swap(&mut self.now, &mut new);
+                self.pg = Grid::of_points(self.wf, self.pg.b, &self.now.pos);
+                TMove::All(new)
             }
         }
     }
 
     fn solved(&self) -> bool {
-        self.total == 0
+        self.now.total == 0
     }
 
     fn solve_move(&self) -> TMove {
-        TMove::All(self.sol.clone())
+        // `decode` has checked that the solution has no crossings.
+        let cross = vec![0; self.ends.len()];
+        TMove::All(Box::new(Layout { pos: self.sol.clone(), cross, total: 0, crossed: 0 }))
     }
 
     fn status(&self) -> String {
-        match self.total {
+        match self.now.total {
             0 => "No crossings: untangled.".into(),
             1 => "1 crossing.".into(),
             k => format!("{k} crossings."),
@@ -834,84 +796,123 @@ impl Rules for Tangle {
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
         self.scale.set(v.scale);
         let s = v.scale.max(1e-6);
+        let f = FP as f64;
         let w = (self.wf / FP) as f32;
-        let f = FP as f32;
         c.rect(0.0, 0.0, w, w, t.cell);
-        let thin = s < THIN_SCALE;
-        let width = if thin { 0.0 } else { (2.0 / s).clamp(0.02, 0.1) };
-        let radius = (7.0 / s).clamp(0.12, 0.3);
-        let pad = radius.max(4.0 / s);
-        let to_fp = |v: f32| (v * f) as i64;
+        let pad = 0.12f32.max(7.0 / s);
+        let to_fp = |v: f32| (v as f64 * f) as i64;
         let (vx0, vy0, vx1, vy1) = (to_fp(v.x0 - pad), to_fp(v.y0 - pad), to_fp(v.x1 + pad), to_fp(v.y1 + pad));
-        let unit = |p: Pt| (p.0 as f32 / f, p.1 as f32 / f);
+        let in_view = |p: Pt| p.0 >= vx0 && p.0 <= vx1 && p.1 >= vy0 && p.1 <= vy1;
+        let unit = |p: Pt| ((p.0 as f64 / f) as f32, (p.1 as f64 / f) as f32);
         let dragged = self.drag.map(|d| d.0);
-        let moving = |e: u32| {
-            let (a, b) = self.ends[e as usize];
-            dragged.is_some_and(|d| d == a || d == b)
-        };
 
-        if self.eg.g > 1 && s < FAR_SCALE {
-            // One block per group of buckets: red where many registered
-            // edges are crossed, pale red where a few are, grey where none.
-            let bu = (self.eg.b / FP) as f32;
-            let step = ((6.0 / (s * bu)).ceil() as usize).max(1);
-            let g = self.eg.g;
-            let (bx0, by0) = (self.eg.cell(vx0) / step * step, self.eg.cell(vy0) / step * step);
-            let (bx1, by1) = (self.eg.cell(vx1), self.eg.cell(vy1));
-            for by in (by0..=by1).step_by(step) {
-                for bx in (bx0..=bx1).step_by(step) {
-                    let (mut bad, mut all) = (0usize, 0usize);
-                    for y in by..(by + step).min(g) {
-                        for x in bx..(bx + step).min(g) {
-                            bad += self.bad[y * g + x] as usize;
-                            all += self.eg.cells[y * g + x].len();
-                        }
-                    }
-                    let any = all > 0;
-                    if any {
-                        let (x0, y0) = (bx as f32 * bu, by as f32 * bu);
-                        let side = step as f32 * bu;
-                        let colour = match bad {
-                            0 => t.ink_soft,
-                            b if b * 4 >= all => t.err,
-                            _ => t.err_bg,
-                        };
-                        c.rect(x0, y0, side.min(w - x0), side.min(w - y0), colour);
+        let mut pts: Vec<u32> = Vec::new();
+        self.pg.rect(vx0, vy0, vx1, vy1, |k| {
+            let ids = self.pg.cells[k].iter().copied();
+            pts.extend(ids.filter(|&i| Some(i) != dragged && in_view(self.now.pos[i as usize])));
+        });
+
+        // Lines: all those of the points in view when these are few, then
+        // others passing through, until enough of the view is covered.
+        let (mut red, mut ink) = (Vec::new(), Vec::new());
+        let close = pts.len() <= ALL_LINES;
+        if close {
+            for &i in &pts {
+                for &e in self.edges_at(i) {
+                    let (a, b) = self.ends[e as usize];
+                    let o = if a == i { b } else { a };
+                    if Some(o) != dragged && (i < o || !in_view(self.now.pos[o as usize])) {
+                        if self.now.cross[e as usize] > 0 { red.push(e) } else { ink.push(e) }
                     }
                 }
             }
-        } else {
-            let mut ids: Vec<u32> = Vec::new();
-            self.eg.rect(vx0, vy0, vx1, vy1, |k| ids.extend_from_slice(&self.eg.cells[k]));
-            ids.sort_unstable();
-            ids.dedup();
+        }
+        let area = (v.x1.min(w) - v.x0.max(0.0)).max(0.0) as f64 * (v.y1.min(w) - v.y0.max(0.0)).max(0.0) as f64;
+        // Lengths are summed in fixed-point steps.
+        let budget = area * s as f64 * COVER * f;
+        let (mut red_len, mut ink_len) = (0.0, 0.0);
+        let mut more: Vec<(u32, f64)> = Vec::new();
+        let (near_red, mut ink_left) = (red.len(), self.ends.len() - self.now.crossed);
+        for (e, &k) in self.now.cross.iter().enumerate() {
+            let red_full = red_len >= budget || red.len() >= near_red + MAX_LINES;
+            let ink_full = ink_left == 0 || ink_len >= budget || more.len() >= MAX_LINES;
+            if red_full && ink_full {
+                break;
+            }
+            ink_left -= (k == 0) as usize;
+            if if k > 0 { red_full } else { ink_full } {
+                continue;
+            }
+            let (a, b) = self.ends[e];
+            if Some(a) == dragged || Some(b) == dragged {
+                continue;
+            }
+            let (pa, pb) = (self.now.pos[a as usize], self.now.pos[b as usize]);
+            if close && (in_view(pa) || in_view(pb)) {
+                continue;
+            }
+            let len = inside(pa, pb, (vx0, vy0), (vx1, vy1));
+            if len <= 0.0 {
+                continue;
+            }
+            if k > 0 {
+                red.push(e as u32);
+                red_len += len;
+            } else {
+                more.push((e as u32, len));
+                ink_len += len;
+            }
+        }
+        // Lines without crossings take what the crossed ones leave, at least a quarter.
+        let room = (budget - red_len).max(budget / 4.0);
+        let mut used = 0.0;
+        for (e, len) in more {
+            if used >= room {
+                break;
+            }
+            used += len;
+            ink.push(e);
+        }
+        let width = if red.len() + ink.len() > 150 { 0.0 } else { (2.0 / s).max(0.02) };
+        for (ids, colour) in [(ink, t.ink), (red, t.err)] {
             for e in ids {
-                if moving(e) {
-                    continue;
-                }
                 let (a, b) = self.end_pts(e);
-                if a.0.max(b.0) < vx0 || a.0.min(b.0) > vx1 || a.1.max(b.1) < vy0 || a.1.min(b.1) > vy1 {
-                    continue;
-                }
-                let colour = if self.cross[e as usize] > 0 { t.err } else { t.ink };
                 let ((x1, y1), (x2, y2)) = (unit(a), unit(b));
                 c.line(x1, y1, x2, y2, width, colour);
             }
-            let mut pts: Vec<u32> = Vec::new();
-            self.pg.rect(vx0, vy0, vx1, vy1, |k| pts.extend_from_slice(&self.pg.cells[k]));
-            pts.sort_unstable();
-            for i in pts {
-                let p = self.pos[i as usize];
-                if Some(i) == dragged || p.0 < vx0 || p.0 > vx1 || p.1 < vy0 || p.1 > vy1 {
-                    continue;
+        }
+
+        // A point leaves room for its nearest neighbour. Small ones, and all
+        // when there are many, are squares of three pixels, one per such place.
+        let sized = pts.len() <= MAX_SIZED;
+        let radius = |i: u32| {
+            let p = self.now.pos[i as usize];
+            let most = 7.0 / s as f64 * f;
+            let reach = (most / 0.4) as i64;
+            let mut near = reach as f64;
+            self.pg.rect(p.0 - reach, p.1 - reach, p.0 + reach, p.1 + reach, |k| {
+                for &j in self.pg.cells[k].iter().filter(|&&j| j != i && Some(j) != dragged) {
+                    let q = self.now.pos[j as usize];
+                    let (dx, dy) = ((p.0 - q.0) as f64, (p.1 - q.1) as f64);
+                    near = near.min((dx * dx + dy * dy).sqrt());
                 }
-                let (x, y) = unit(p);
-                if thin {
-                    let r = 1.5 / s;
-                    c.rect(x - r, y - r, 2.0 * r, 2.0 * r, t.accent);
-                } else {
-                    c.disc(x, y, radius, t.accent);
-                }
+            });
+            ((0.4 * near / f) as f32).max(0.12)
+        };
+        let px = 3.0 / s;
+        let (cols, rows) =
+            (((v.x1 - v.x0 + 2.0 * pad) / px) as usize + 2, ((v.y1 - v.y0 + 2.0 * pad) / px) as usize + 2);
+        let mut taken = vec![false; if cols.saturating_mul(rows) <= 1 << 22 { cols * rows } else { 0 }];
+        for i in pts {
+            let r = if sized { radius(i) } else { 0.0 };
+            let (x, y) = unit(self.now.pos[i as usize]);
+            if r > 0.7 * px {
+                c.disc(x, y, r, t.accent);
+                continue;
+            }
+            let k = ((y - v.y0 + pad) / px) as usize * cols + ((x - v.x0 + pad) / px) as usize;
+            if !taken.get_mut(k).is_some_and(|k| std::mem::replace(k, true)) {
+                c.rect(x - px / 2.0, y - px / 2.0, px, px, t.accent);
             }
         }
 
@@ -920,12 +921,30 @@ impl Rules for Tangle {
             for &e in self.edges_at(i) {
                 let (a, b) = self.ends[e as usize];
                 let other = if a == i { b } else { a };
-                let (ox, oy) = unit(self.pos[other as usize]);
-                c.line(x, y, ox, oy, width.max(1.5 / s), t.accent);
+                let (ox, oy) = unit(self.now.pos[other as usize]);
+                c.line(x, y, ox, oy, (2.0 / s).max(0.02), t.accent);
             }
-            c.disc(x, y, radius.max(3.0 / s), t.good);
+            c.disc(x, y, (7.0 / s).clamp(0.12, 0.3).max(4.0 / s), t.good);
         }
     }
+}
+
+/// Length of the part of segment ab inside the rectangle from `lo` to `hi`.
+fn inside(a: Pt, b: Pt, lo: Pt, hi: Pt) -> f64 {
+    if a.0.max(b.0) < lo.0 || a.0.min(b.0) > hi.0 || a.1.max(b.1) < lo.1 || a.1.min(b.1) > hi.1 {
+        return 0.0;
+    }
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, q, l, h) in [(a.0, b.0, lo.0, hi.0), (a.1, b.1, lo.1, hi.1)] {
+        if p != q {
+            let d = (q - p) as f64;
+            let (u, v) = ((l - p) as f64 / d, (h - p) as f64 / d);
+            t0 = t0.max(u.min(v));
+            t1 = t1.min(u.max(v));
+        }
+    }
+    let (dx, dy) = ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
+    (t1 - t0).max(0.0) * (dx * dx + dy * dy).sqrt()
 }
 
 #[cfg(test)]
@@ -938,19 +957,19 @@ mod tests {
         decode(&desc).unwrap()
     }
 
-    /// Independent count: every pair of edges, closed segments in i128,
-    /// endpoints shared by index excused, plus every point lying on an edge it
-    /// is not an end of.
-    fn brute(ends: &[(u32, u32)], pos: &[Pt]) -> u64 {
+    /// Independent count per edge: every pair of edges, closed segments in
+    /// i128, endpoints shared by index excused, plus every point lying on an
+    /// edge it is not an end of.
+    fn brute(ends: &[(u32, u32)], pos: &[Pt]) -> Vec<u32> {
         let cr = |o: Pt, a: Pt, b: Pt| -> i128 {
             (a.0 - o.0) as i128 * (b.1 - o.1) as i128 - (a.1 - o.1) as i128 * (b.0 - o.0) as i128
         };
         let on = |a: Pt, b: Pt, p: Pt| {
             cr(a, b, p) == 0 && p.0 >= a.0.min(b.0) && p.0 <= a.0.max(b.0) && p.1 >= a.1.min(b.1) && p.1 <= a.1.max(b.1)
         };
-        let mut k = 0;
+        let mut k = vec![0; ends.len()];
         for (i, &(a, b)) in ends.iter().enumerate() {
-            for &(c, d) in &ends[i + 1..] {
+            for (j, &(c, d)) in ends.iter().enumerate().skip(i + 1) {
                 let (pa, pb, pc, pd) = (pos[a as usize], pos[b as usize], pos[c as usize], pos[d as usize]);
                 let hit = if a == c || a == d || b == c || b == d {
                     // Shared end: a crossing only if the far end of one lies on the other.
@@ -968,7 +987,8 @@ mod tests {
                         || on(pa, pb, pc)
                         || on(pa, pb, pd)
                 };
-                k += hit as u64;
+                k[i] += hit as u32;
+                k[j] += hit as u32;
             }
         }
         k
@@ -976,37 +996,102 @@ mod tests {
 
     #[test]
     fn solutions_are_planar_and_starts_tangled() {
-        for n in [4, 5, 6, 10, 15, 25, 50, 200, 400] {
+        for n in [4, 5, 6, 10, 15, 25, 50, 200, 300] {
             for seed in ["a", "b", "c", "d"] {
-                let (ends, sol, start) = make(n, seed);
-                assert_eq!(brute(&ends, &sol), 0, "n={n} {seed}: solution has crossings");
-                // No point lies on an edge it does not end on.
-                for (i, &p) in sol.iter().enumerate() {
-                    for &(a, b) in &ends {
-                        if a as usize != i && b as usize != i {
-                            let (pa, pb) = (sol[a as usize], sol[b as usize]);
-                            assert!(!(orient(pa, pb, p) == 0 && within(pa, pb, p)), "n={n}: point on a line");
+                let (ends, sol, order) = make(n, seed);
+                let sol = stretch(&sol);
+                assert!(brute(&ends, &sol).iter().all(|&k| k == 0), "n={n} {seed}: solution has crossings");
+                let start = circle(&order);
+                // No point lies on an edge it does not end on, home or at the start.
+                for pos in [&sol, &start] {
+                    for (i, &p) in pos.iter().enumerate() {
+                        for &(a, b) in &ends {
+                            if a as usize != i && b as usize != i {
+                                let (pa, pb) = (pos[a as usize], pos[b as usize]);
+                                assert!(!(orient(pa, pb, p) == 0 && within(pa, pb, p)), "n={n}: point on a line");
+                            }
                         }
                     }
                 }
-                let start_count = brute(&ends, &start);
-                assert!(start_count > 0, "n={n} {seed}: starts untangled");
-                assert_eq!(Tangle::new(ends.clone(), sol.clone(), start).total, start_count, "n={n}");
+                let count = brute(&ends, &start);
+                let sum = count.iter().map(|&k| k as u64).sum::<u64>() / 2;
+                assert!(sum > 0, "n={n} {seed}: starts untangled");
+                let m = ends.len();
+                let g = Tangle::new(ends, &make(n, seed).1, &order);
+                assert_eq!((&g.now.cross, g.now.total), (&count, sum), "n={n}");
                 if n >= 10 {
-                    assert!(ends.len() >= n, "n={n}: only {} edges", ends.len());
+                    assert!(m >= n, "n={n}: only {m} edges");
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_start_is_a_circle_in_random_order() {
+        for n in [4, 10, 500, 5000, 200_000] {
+            let (ends, sol, order) = make(n, "ring");
+            let g = Tangle::new(ends, &sol, &order);
+            let pos = &g.now.pos;
+            let mut places = pos.clone();
+            places.sort_unstable();
+            places.dedup();
+            assert_eq!(places.len(), n, "n={n}: points share a place");
+            let (centre, radius) = (g.wf as f64 / 2.0, g.wf as f64 / 2.0 - FP as f64);
+            for p in pos {
+                let d = (p.0 as f64 - centre).hypot(p.1 as f64 - centre);
+                assert!((d - radius).abs() < 2.0, "n={n}: {p:?} is off the circle");
+            }
+            let at = |k: usize| pos[order[k % n] as usize];
+            for k in 0..n {
+                // Strictly convex, so no three points are in line.
+                assert_eq!(orient(at(k), at(k + 1), at(k + 2)), 1, "n={n}: flat at {k}");
+                let (p, q) = (at(k), at(k + 1));
+                let gap = ((p.0 - q.0) as f64).hypot((p.1 - q.1) as f64) / FP as f64;
+                assert!(gap > 1.9, "n={n}: gap of {gap}");
+                assert!(n < 100 || gap < 2.1, "n={n}: gap of {gap}");
+            }
+            if n >= 500 {
+                // Joined points are as far apart around the circle as random
+                // ones (a quarter of the way on average), and so are points
+                // with neighbouring numbers.
+                let mut place = vec![0usize; n];
+                for (k, &i) in order.iter().enumerate() {
+                    place[i as usize] = k;
+                }
+                let apart = |a: usize, b: usize| {
+                    let d = place[a].abs_diff(place[b]);
+                    d.min(n - d) as f64 / n as f64
+                };
+                let joined =
+                    g.ends.iter().map(|e| apart(e.0 as usize, e.1 as usize)).sum::<f64>() / g.ends.len() as f64;
+                let next = (1..n).map(|i| apart(i - 1, i)).sum::<f64>() / (n - 1) as f64;
+                assert!((joined - 0.25).abs() < 0.03 && (next - 0.25).abs() < 0.03, "n={n}: {joined} {next}");
+            }
+            // The count from the order is the count from the places.
+            for e in (0..g.ends.len()).step_by(g.ends.len() / 5) {
+                let k = g.ends.iter().enumerate().filter(|&(f, &fe)| f != e && edges_cross(pos, g.ends[e], fe)).count();
+                assert_eq!(g.now.cross[e] as usize, k, "n={n}: edge {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn orientation_is_exact_where_floats_are_not() {
+        let k = 1i64 << 33;
+        assert_eq!(orient((0, 0), (k + 1, k), (k, k - 1)), -1);
+        assert_eq!(orient((0, 0), (k, k - 1), (k + 1, k)), 1);
+        assert_eq!(orient((1, 1), (k + 1, k + 1), (2 * k + 1, 2 * k + 1)), 0);
     }
 
     /// Move every point to its solution through `Game::input`; points whose
     /// target is still occupied wait for a later round.
     fn play_to_solution(n: usize, seed: &str) {
         let desc = crate::generate("untangle", &format!("n={n}"), seed).unwrap();
-        let (_, sol, start) = decode(&desc).unwrap();
+        let (_, sol, order) = decode(&desc).unwrap();
+        let (sol, start) = (stretch(&sol), circle(&order));
         let mut game = crate::load("untangle", &desc).unwrap();
         let mut pos = start.clone();
-        let u = |v: i64| v as f32 / FP as f32;
+        let u = |v: i64| (v as f64 / FP as f64) as f32;
         let button = Button::Left;
         let mut left: Vec<usize> = (0..n).filter(|&i| pos[i] != sol[i]).collect();
         assert!(!game.solved());
@@ -1039,50 +1124,58 @@ mod tests {
 
     #[test]
     fn incremental_count_matches_scratch() {
-        for (n, seed) in [(25, 1u64), (120, 2), (2000, 3)] {
-            let (ends, sol, start) = make(n, &format!("inc{seed}"));
-            let mut g = Tangle::new(ends.clone(), sol, start.clone());
-            let start_cross = g.cross.clone();
-            let mut rng = Rng::new(seed);
-            let mut undo = Vec::new();
-            for step in 0..300 {
-                let i = rng.below(n) as u32;
-                let to = match rng.below(3) {
-                    // Onto another point's line: next to or onto a neighbour.
-                    0 => {
-                        let j = rng.below(n);
-                        let p = g.pos[j];
-                        (p.0 + rng.below(3) as i64 - 1, p.1)
-                    }
-                    1 => (rng.below(g.wf as usize + 1) as i64, rng.below(g.wf as usize + 1) as i64),
-                    _ => {
-                        let p = g.pos[i as usize];
-                        (
-                            (p.0 + rng.below(1025) as i64 - 512).clamp(0, g.wf),
-                            (p.1 + rng.below(1025) as i64 - 512).clamp(0, g.wf),
-                        )
-                    }
-                };
-                if g.point_at(to).is_some() {
-                    continue;
+        for (n, seed) in [(25, 1u64), (120, 2), (300, 3)] {
+            let (ends, sol, order) = make(n, &format!("inc{seed}"));
+            let mut g = Tangle::new(ends.clone(), &sol, &order);
+            for solved in [false, true] {
+                if solved {
+                    let mv = g.solve_move();
+                    g.apply(mv);
                 }
-                undo.push(g.apply(TMove::Point(i, to)));
-                if step % 10 == 0 || n < 200 {
-                    let mut fresh = Tangle::new(ends.clone(), Vec::new(), g.pos.clone());
-                    fresh.sol = Vec::new();
-                    assert_eq!(g.total, fresh.total, "n={n} step {step}");
-                    assert_eq!(g.cross, fresh.cross, "n={n} step {step}");
-                    assert_eq!(g.bad, fresh.bad, "n={n} step {step}");
-                    if n < 200 {
-                        assert_eq!(g.total, brute(&ends, &g.pos), "n={n} step {step}");
+                let start = g.now.clone();
+                let buckets = g.pg.cells.clone();
+                let mut rng = Rng::new(seed);
+                let mut undo = Vec::new();
+                for step in 0..300 {
+                    let i = rng.below(n) as u32;
+                    let to = match rng.below(4) {
+                        // Next to another point.
+                        0 => {
+                            let p = g.now.pos[rng.below(n)];
+                            (p.0 + rng.below(3) as i64 - 1, p.1)
+                        }
+                        // Onto the middle of a line.
+                        1 => {
+                            let (p, q) = g.end_pts(rng.below(ends.len()) as u32);
+                            ((p.0 + q.0) / 2, (p.1 + q.1) / 2)
+                        }
+                        // Onto a coarse lattice, where much is in line.
+                        2 => (rng.below(9) as i64 * g.wf / 8, rng.below(9) as i64 * g.wf / 8),
+                        _ => (rng.below(g.wf as usize + 1) as i64, rng.below(g.wf as usize + 1) as i64),
+                    };
+                    if g.point_at(to).is_some() {
+                        continue;
+                    }
+                    undo.push(g.apply(TMove::Point(i, to)));
+                    if step % 10 == 0 || n < 200 {
+                        let scratch = brute(&ends, &g.now.pos);
+                        assert_eq!(g.now.cross, scratch, "n={n} step {step}");
+                        assert_eq!(
+                            g.now.total,
+                            scratch.iter().map(|&k| k as u64).sum::<u64>() / 2,
+                            "n={n} step {step}"
+                        );
+                        assert_eq!(g.now.crossed, scratch.iter().filter(|&&k| k > 0).count(), "n={n} step {step}");
                     }
                 }
+                while let Some(mv) = undo.pop() {
+                    g.apply(mv);
+                }
+                assert_eq!(g.now.pos, start.pos);
+                assert_eq!(g.now.cross, start.cross);
+                assert_eq!((g.now.total, g.now.crossed), (start.total, start.crossed));
+                assert_eq!(g.pg.cells, buckets);
             }
-            while let Some(mv) = undo.pop() {
-                g.apply(mv);
-            }
-            assert_eq!(g.pos, start);
-            assert_eq!(g.cross, start_cross);
         }
     }
 
@@ -1092,26 +1185,45 @@ mod tests {
         let desc = crate::generate("untangle", "n=200000", "big").unwrap();
         let made = t.elapsed();
         let t = std::time::Instant::now();
-        let (ends, sol, start) = decode(&desc).unwrap();
-        let mut g = Tangle::new(ends, sol, start);
+        let (ends, sol, order) = decode(&desc).unwrap();
+        let mut g = Tangle::new(ends, &sol, &order);
         let load = t.elapsed();
-        println!(
-            "n=200000: generated in {made:.2?}, loaded in {load:.2?}, {} edges, {} crossings",
-            g.ends.len(),
-            g.total
-        );
-        assert!(g.total > 0);
-        let t = std::time::Instant::now();
-        for k in 0..1000u32 {
-            let i = k * 197;
-            let p = g.pos[i as usize];
-            let to = ((p.0 + 300).min(g.wf), p.1);
-            if g.point_at(to).is_none() {
-                g.apply(TMove::Point(i, to));
+        let (m, total) = (g.ends.len(), g.now.total);
+        println!("n=200000: generated in {made:.2?}, loaded in {load:.2?}, {m} edges, {total} crossings");
+        assert!(made.as_secs_f64() < 20.0 && load.as_secs_f64() < 10.0);
+        // Of the order of m², more than fits in u32.
+        assert!(total > m as u64 * m as u64 / 10);
+
+        let moves = |g: &mut Tangle, what: &str| {
+            let t = std::time::Instant::now();
+            for k in 0..20u32 {
+                let i = k * 9973;
+                let p = g.now.pos[i as usize];
+                g.apply(TMove::Point(i, (g.wf - p.1, p.0 / 2)));
             }
-        }
-        let moves = t.elapsed();
-        println!("1000 moves in {moves:.2?}");
-        assert!(moves.as_secs_f64() < 1.0, "moves too slow: {moves:?}");
+            let each = t.elapsed() / 20;
+            println!("a move, {what}: {each:.2?}");
+            assert!(each.as_secs_f64() < 0.25, "moves too slow: {each:?}");
+        };
+        let views = |g: &Tangle, what: &str| {
+            let w = g.size().0;
+            for zoom in [1.0, 10.0, 100.0, 1000.0, 10000.0] {
+                // The right edge of the circle, at the height of its centre.
+                let (side, scale) = (w / zoom, 1000.0 * zoom / w);
+                let v = View { x0: w - side, y0: (w - side) / 2.0, x1: w, y1: (w + side) / 2.0, scale };
+                let mut c = Canvas::default();
+                let t = std::time::Instant::now();
+                g.draw(&v, &Theme::LIGHT, &mut c);
+                let took = t.elapsed();
+                println!("frame, {what}, zoom {zoom}: {took:.2?}, {} numbers", c.cmds.len());
+                assert!(c.cmds.len() < 1_000_000, "{what}, zoom {zoom}: {}", c.cmds.len());
+            }
+        };
+        views(&g, "start");
+        moves(&mut g, "start");
+        let mv = g.solve_move();
+        g.apply(mv);
+        views(&g, "solved");
+        moves(&mut g, "solved");
     }
 }
