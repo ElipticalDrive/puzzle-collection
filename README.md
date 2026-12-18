@@ -120,12 +120,20 @@ kept in each browser only.
 cargo xtask pages        # ./target/pages: the site and a _headers file
 ```
 
-On Cloudflare Pages (free): "Workers & Pages", "Create", "Pages", "Upload
-assets", name the project and drop the directory `target/pages` there; the
-site is then at `https://NAME.pages.dev`. Later versions: "Create deployment"
-in the project, or `npx wrangler pages deploy target/pages --project-name NAME`.
-`_headers` gives the headers `efpc-server` sends; a host that ignores it still
-serves a working site.
+This repository's own site is on GitHub Pages: every push to `main` builds
+that directory and deploys it (`.github/workflows/pages.yml`), to
+<https://elipticaldrive.github.io/puzzle-collection/>. On Cloudflare Pages:
+"Workers & Pages", "Create", "Pages", "Upload assets", and drop the directory
+there. `_headers` gives the headers `efpc-server` sends; a host that ignores
+it (GitHub Pages) still serves a working site.
+
+A site built this way updates itself. It carries a version name and a service
+worker that keeps that version whole in the browser, so nobody plays a mix of
+two deployments and the site opens without a network. A new deployment is
+fetched in the background; the page moves to it by itself when it has not been
+touched yet or is out of sight, and otherwise shows an "Update" button. The
+game on screen is kept either way. `scripts/update_test.py` shows all of this
+in a headless Chromium.
 
 ### Progress on the server
 

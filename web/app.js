@@ -7,6 +7,7 @@ import { TileView } from './tiles.js';
 import { Icons } from './icons.js';
 import { KEEP_DESC, firstOf, keepPending, putSave, putView, unfinished } from './saves.js';
 import { initSync, latest, saved as sendSave, showVersions } from './sync.js';
+import { initUpdate } from './update.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('board');
@@ -1795,6 +1796,7 @@ async function boot() {
   resize();
 
   initSync(forSync);
+  initUpdate(() => !pending);
   const marks = unfinished().then((ids) => ids.forEach((id) => markUnfinished(id, true)));
   // Without an address: the game last on screen.
   const { id, params, seed } = location.hash.length > 1 ? parseHash() : parseHash(store.get('efpc.last') ?? '');

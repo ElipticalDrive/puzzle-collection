@@ -377,7 +377,7 @@ main {
 #status { flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
 #status.solved { color: var(--good); font-weight: 650; }
 #versions { color: var(--ink-soft); }
-#versions button { height: auto; padding: 0.05rem 0.5rem; color: var(--ink); }
+#versions button, #update { height: auto; padding: 0.05rem 0.5rem; color: var(--ink); }
 #how { color: var(--ink-soft); }
 #how summary { cursor: pointer; text-align: right; }
 /* Over the board, so that opening it does not resize the board. */

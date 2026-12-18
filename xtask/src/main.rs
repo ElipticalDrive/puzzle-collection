@@ -75,6 +75,40 @@ fn dist() {
     println!("dist/ is ready: copy it to the server and run `./{exe} --listen 0.0.0.0:8080` inside it");
 }
 
+/// Makes the site in `dir` one version: a name worked out from all of `files`, written into the
+/// index (the page then registers the service worker) and, with the list of the files, into
+/// `sw.js`, which keeps that version whole and moves to the next one whole (web/update.js).
+fn stamp(dir: &Path, files: &[PathBuf]) {
+    let mut names: Vec<String> = files
+        .iter()
+        .map(|f| f.strip_prefix(dir).expect("a file of the site").to_string_lossy().replace('\\', "/"))
+        .collect();
+    names.sort();
+    // FNV-1a over names and contents.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes.iter().chain(&[0]) {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for name in &names {
+        feed(name.as_bytes());
+        feed(&fs::read(dir.join(name)).expect("read file"));
+    }
+    let version = format!("{hash:016x}");
+    let fill = |name: &str, from: &str, to: &str| {
+        let text = fs::read_to_string(dir.join(name)).expect("read file");
+        assert!(text.contains(from), "{name} has no `{from}`");
+        fs::write(dir.join(name), text.replacen(from, to, 1)).expect("write file");
+    };
+    let list: Vec<String> = names.iter().filter(|n| *n != "sw.js").map(|n| format!("'{n}'")).collect();
+    fill("sw.js", "const VERSION = 'dev';", &format!("const VERSION = '{version}';"));
+    fill("sw.js", "const FILES = [];", &format!("const FILES = [{}];", list.join(", ")));
+    let charset = "<meta charset=\"utf-8\">";
+    fill("index.html", charset, &format!("{charset}\n  <meta name=\"efpc-version\" content=\"{version}\">"));
+    println!("version {version}: {} files", list.len());
+}
+
 /// The headers `efpc-server` sends, in the form static hosts read.
 const HEADERS: &str = "/*
   Cache-Control: no-cache
@@ -88,11 +122,14 @@ fn pages() {
     web(true);
     let out = root().join("target/pages");
     let _ = fs::remove_dir_all(&out);
-    copy_tree(&root().join("web"), &out, &mut Vec::new());
+    let mut files = Vec::new();
+    copy_tree(&root().join("web"), &out, &mut files);
     // No server part there: the sign-in page would lead nowhere.
     for name in ["signin.html", "signin.js"] {
         let _ = fs::remove_file(out.join(name));
     }
+    files.retain(|f| f.is_file());
+    stamp(&out, &files);
     fs::write(out.join("_headers"), HEADERS).expect("write _headers");
     // With a 404 page of its own the host answers unknown addresses (api/config) with 404,
     // not with the index page.
