@@ -21,6 +21,8 @@ const MAX_MOVES: usize = 1_000_000;
 const INSET: f32 = 0.05;
 const MAX_TEXT: f32 = 0.55;
 const MIN_TEXT_PX: f32 = 6.0;
+const TURN_MS: u32 = 140;
+const SHRINK: f32 = 0.1;
 
 static SPEC: [ParamSpec; 6] = [
     ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 3),
@@ -48,6 +50,9 @@ impl Puzzle for Twiddle {
          within a row wins; with orientation on, a mark on each tile's edge shows which way is up and every \
          tile must also end upright. Every puzzle is scrambled by random turns, so it can always be solved; \
          any arrangement that meets the goal wins."
+    }
+    fn animated(&self) -> bool {
+        true
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -108,7 +113,7 @@ impl Puzzle for Twiddle {
         if seen.iter().any(|&c| c != each) {
             return Err("puzzle description is corrupt".into());
         }
-        let mut game = TwiddleGame { w, h, k, rows, orient, tiles, right: 0, moves: 0 };
+        let mut game = TwiddleGame { w, h, k, rows, orient, tiles, right: 0, moves: 0, turned: None };
         game.right = game.count_right();
         Ok(Session::boxed(game))
     }
@@ -205,6 +210,8 @@ struct TwiddleGame {
     /// Tiles in place (and upright with `orient`).
     right: usize,
     moves: usize,
+    /// Block and direction (clockwise) of the last turn, for its animation.
+    turned: Option<(u32, u32, bool)>,
 }
 
 impl TwiddleGame {
@@ -226,6 +233,81 @@ impl TwiddleGame {
             }
         }
         n
+    }
+
+    /// The board with the block of the last turn still `left` of its quarter
+    /// turn short of where it now is (0: at rest). The tiles' centres travel
+    /// on arcs around the block's centre; the squares stay upright, but the
+    /// orientation marks turn with them.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
+        let (w, h, k) = (self.w, self.h, self.k);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        let turned = self.turned.filter(|_| left > 0.0 && s == 1);
+        c.rect(0.0, 0.0, w as f32, h as f32, t.grid);
+        let labels = if self.rows { h } else { w * h };
+        let digits = labels.to_string().len() as f32;
+        let size = MAX_TEXT.min(if self.orient { 0.85 } else { 1.4 } / digits);
+        let text = s == 1 && v.scale * size >= MIN_TEXT_PX;
+        let inset = if s == 1 && v.scale >= 6.0 { INSET } else { 0.0 };
+        let marks = s == 1 && v.scale >= 8.0 && self.orient;
+        // Tile `i` with its top-left corner at (fx, fy), turned by `angle`.
+        let tile_at = |c: &mut Canvas, i: usize, fx: f32, fy: f32, angle: f32| {
+            let tile = self.tiles[i];
+            let colour = if self.is_right(i, tile) { t.good_bg } else { t.cell };
+            let (cw, ch) = (s.min(w - i % w) as f32, s.min(h - i / w) as f32);
+            // Halfway through a turn the squares draw in, so that diagonal
+            // neighbours do not run together.
+            let shrink = SHRINK * (2.0 * angle).sin().abs();
+            let edge = inset + shrink;
+            c.rect(fx + edge, fy + edge, cw - 2.0 * edge, ch - 2.0 * edge, colour);
+            if text {
+                c.num(fx + 0.5, fy + 0.5, size, t.ink, (tile >> 2) as u64 + 1);
+            }
+            if marks {
+                // A bar along the tile's own top edge: top, right, bottom, left.
+                let scale = 1.0 - 2.0 * shrink;
+                let (a, b, d) = (-0.3 * scale, 0.3 * scale, 0.36 * scale);
+                let col = if tile & 3 == 0 { t.good } else { t.accent };
+                let ends = match tile & 3 {
+                    0 => [(a, -d), (b, -d)],
+                    1 => [(d, a), (d, b)],
+                    2 => [(a, d), (b, d)],
+                    _ => [(-d, a), (-d, b)],
+                };
+                let (sin, cos) = angle.sin_cos();
+                let [p, q] = ends.map(|(x, y)| (fx + 0.5 + x * cos - y * sin, fy + 0.5 + x * sin + y * cos));
+                c.line(p.0, p.1, q.0, q.1, 0.1, col);
+            }
+        };
+        let in_block = |x: usize, y: usize| {
+            turned.is_some_and(|(bx, by, _)| {
+                (bx as usize..bx as usize + k).contains(&x) && (by as usize..by as usize + k).contains(&y)
+            })
+        };
+        for y in (y0..y1).step_by(s) {
+            for x in (x0..x1).step_by(s) {
+                if !in_block(x, y) {
+                    tile_at(c, y * w + x, x as f32, y as f32, 0.0);
+                }
+            }
+        }
+        c.frame(t, w, h);
+        // The turning block goes on top: it sweeps over its neighbours. All of
+        // it is drawn, since a tile may pass through the view from outside.
+        if let Some((bx, by, cw)) = turned {
+            let (bx, by) = (bx as usize, by as usize);
+            let angle = if cw { -left } else { left } * std::f32::consts::FRAC_PI_2;
+            let (sin, cos) = angle.sin_cos();
+            let half = k as f32 / 2.0;
+            let (mx, my) = (bx as f32 + half, by as f32 + half);
+            for y in by..by + k {
+                for x in bx..bx + k {
+                    let (dx, dy) = (x as f32 + 0.5 - mx, y as f32 + 0.5 - my);
+                    let (px, py) = (mx + dx * cos - dy * sin, my + dx * sin + dy * cos);
+                    tile_at(c, y * w + x, px - 0.5, py - 0.5, angle);
+                }
+            }
+        }
     }
 }
 
@@ -259,12 +341,14 @@ impl Rules for TwiddleGame {
                 turn(&mut self.tiles, self.w, self.k, xu, yu, cw, self.orient);
                 self.right = self.right + self.block_right(xu, yu) - before;
                 self.moves = if undo { self.moves - 1 } else { self.moves + 1 };
+                self.turned = Some((x, y, cw));
                 Move::Turn { x, y, cw: !cw, undo: !undo }
             }
             Move::All { tiles, moves } => {
                 let old = std::mem::replace(&mut self.tiles, tiles);
                 let old_moves = std::mem::replace(&mut self.moves, moves);
                 self.right = self.count_right();
+                self.turned = None;
                 Move::All { tiles: old, moves: old_moves }
             }
         }
@@ -290,41 +374,15 @@ impl Rules for TwiddleGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        let (w, h) = (self.w, self.h);
-        let (x0, y0, x1, y1, s) = v.cells(w, h);
-        c.rect(0.0, 0.0, w as f32, h as f32, t.grid);
-        let labels = if self.rows { h } else { w * h };
-        let digits = labels.to_string().len() as f32;
-        let size = MAX_TEXT.min(if self.orient { 0.85 } else { 1.4 } / digits);
-        let text = s == 1 && v.scale * size >= MIN_TEXT_PX;
-        let inset = if s == 1 && v.scale >= 6.0 { INSET } else { 0.0 };
-        let marks = s == 1 && v.scale >= 8.0 && self.orient;
-        for y in (y0..y1).step_by(s) {
-            for x in (x0..x1).step_by(s) {
-                let i = y * w + x;
-                let tile = self.tiles[i];
-                let colour = if self.is_right(i, tile) { t.good_bg } else { t.cell };
-                let (cw, ch) = (s.min(w - x) as f32, s.min(h - y) as f32);
-                let (fx, fy) = (x as f32, y as f32);
-                c.rect(fx + inset, fy + inset, cw - 2.0 * inset, ch - 2.0 * inset, colour);
-                if text {
-                    c.num(fx + 0.5, fy + 0.5, size, t.ink, (tile >> 2) as u64 + 1);
-                }
-                if marks {
-                    // A bar along the tile's own top edge: top, right, bottom, left.
-                    let (a, b, d) = (0.2, 0.8, 0.14);
-                    let col = if tile & 3 == 0 { t.good } else { t.accent };
-                    let (x1, y1, x2, y2) = match tile & 3 {
-                        0 => (fx + a, fy + d, fx + b, fy + d),
-                        1 => (fx + 1.0 - d, fy + a, fx + 1.0 - d, fy + b),
-                        2 => (fx + a, fy + 1.0 - d, fx + b, fy + 1.0 - d),
-                        _ => (fx + d, fy + a, fx + d, fy + b),
-                    };
-                    c.line(x1, y1, x2, y2, 0.1, col);
-                }
-            }
-        }
-        c.frame(t, w, h);
+        self.paint(v, t, c, 0.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.turned.is_some() { TURN_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, 1.0 - t);
     }
 }
 
@@ -457,6 +515,31 @@ mod tests {
         assert!(!g.can_undo());
         // The status counts moves; undone, they are gone.
         assert!(g.status().ends_with("0 moves."));
+    }
+
+    #[test]
+    fn a_turn_is_seen_halfway_and_ends_at_rest() {
+        let shot = |g: &dyn Game, t: Option<f32>| {
+            let (v, mut c) = (View { x0: 0.0, y0: 0.0, x1: 3.0, y1: 3.0, scale: 40.0 }, Canvas::default());
+            match t {
+                Some(t) => g.draw_anim(&v, &Theme::LIGHT, &mut c, t),
+                None => g.draw(&v, &Theme::LIGHT, &mut c),
+            }
+            (c.cmds, c.text)
+        };
+        for orient in [false, true] {
+            let mut g = Twiddle.load(&describe(3, 3, 2, false, orient, &[4, 0, 8, 12, 16, 20, 24, 28, 32])).unwrap();
+            assert_eq!(g.anim_ms(), 0);
+            click(&mut *g, 1.0, 1.0, Button::Left);
+            for _ in 0..2 {
+                assert_eq!(g.anim_ms(), TURN_MS);
+                assert_ne!(shot(&*g, Some(0.5)), shot(&*g, None));
+                assert_eq!(shot(&*g, Some(1.0)), shot(&*g, None));
+                assert!(g.undo() || g.redo());
+            }
+            assert!(g.solve());
+            assert_eq!(g.anim_ms(), 0);
+        }
     }
 
     #[test]
