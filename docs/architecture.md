@@ -261,14 +261,27 @@ under Linux. Loading the engine is not counted.
 | Longest Run | 1000x1000, hard | 41.2 s | 33.0 s | 1.25 |
 | Suguru | 1000x1000, k=9 | 16.6 s | 11.4 s | 1.45 |
 | Arrow Path | 2000x8 | 13.5 s | 9.5 s | 1.42 |
+| Tapa | 600x600, normal | 10.3 s | 7.7 s | 1.34 |
 | Ripple Effect | 1000x500, k=9 | 10.2 s | 7.9 s | 1.30 |
 | Longest Run | 1000x1000, normal | 9.4 s | 7.3 s | 1.29 |
 | Nurikabe | 2000x2000 | 6.3 s | 5.4 s | 1.15 |
 | Longest Run | 100x100, hard | 3.5 s | 2.9 s | 1.19 |
+| Tapa | 300x300, hard | 3.2 s | 2.4 s | 1.32 |
+| Beam Sums | 1000x1000, hard | 3.1 s | 2.3 s | 1.35 |
+| Beam Sums | 1000x1000, normal | 2.8 s | 2.1 s | 1.32 |
 | Longest Run | 100x100, normal | 2.0 s | 1.7 s | 1.20 |
+| Tapa | 300x300, normal (largest preset) | 2.0 s | 1.6 s | 1.22 |
+| Beam Sums | 1000x1000, easy (largest preset) | 0.92 s | 0.66 s | 1.40 |
 | Longest Run | 1000x1000, easy (largest preset) | 0.87 s | 0.66 s | 1.31 |
+| Beam Sums | 100x100, normal | 0.81 s | 0.63 s | 1.28 |
+| Tapa | 100x100, hard | 0.71 s | 0.54 s | 1.31 |
+| Beam Sums | 100x100, hard | 0.58 s | 0.44 s | 1.30 |
+| Tapa | 100x100, normal | 0.41 s | 0.32 s | 1.28 |
 | Hashiwokakero | 2000x2000, max=4, islands=40 | 0.39 s | 0.22 s | 1.80 |
 | Longest Run | 100x100, easy | 0.38 s | 0.33 s | 1.17 |
+| Beam Sums | 100x100, easy | 0.37 s | 0.27 s | 1.35 |
+| Tapa | 100x100, easy | 0.30 s | 0.21 s | 1.39 |
+| Tapa | 300x300, easy | 0.29 s | 0.22 s | 1.33 |
 | Slitherlink | 700x500 (largest preset) | 0.12 s | 0.06 s | 2.02 |
 | Sudoku | 25x25, easy (largest preset) | 3 ms | 1 ms | 3.2 |
 | Hashiwokakero | 45x45 | under 1 ms | under 1 ms | |

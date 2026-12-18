@@ -41,6 +41,8 @@ const REACH: usize = 9;
 const LANTERNS: usize = 26;
 /// How many numbers are worked out to see where a supposed beam leads.
 const PROBE_LOOKS: usize = 40;
+/// How long a lantern takes to turn from one way to another.
+const TURN_MS: u32 = 120;
 
 const EASY: i64 = 0;
 const HARD: i64 = 2;
@@ -69,8 +71,8 @@ impl Puzzle for BeamSums {
          answer. Easy: looking at one number at a time is enough. Normal: now and then suppose a way and see a number nearby become \
          impossible. Hard: follow such a supposition further. Lanterns on a \
          grey cell are given. Drag from a lantern to shine it that way, or click or tap it to turn it to the next way; \
-         right click turns it back. Dragging with the right button (or after a long press) crosses a way off, or \
-         allows it again; clicks skip the ways crossed off. A number fades when every lantern in its sight is turned and \
+         right click (or press and hold) turns it back. Dragging with the right button crosses a way off, or allows \
+         it again (without a mouse button: W, A, S or D with Shift); clicks skip the ways crossed off. A number fades when every lantern in its sight is turned and \
          it is right, and turns red when it can no longer be right. Keys: the arrows move a frame, W, A, S and D \
          shine the lantern in it up, left, down and right, with Shift they cross that way off, Enter clicks it, X \
          right-clicks it, Backspace clears it."
@@ -92,8 +94,18 @@ impl Puzzle for BeamSums {
         ]
     }
 
+    /// No board of 4×4 is known to need the hard level.
+    fn adjust(&self, p: &mut Params) {
+        let diff = level(p.usize("w"), p.usize("h"), p.get("diff"));
+        p.set("diff", diff);
+    }
+    fn animated(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
-        let (w, h, diff) = (p.usize("w"), p.usize("h"), p.get("diff"));
+        let (w, h) = (p.usize("w"), p.usize("h"));
+        let diff = level(w, h, p.get("diff"));
         // A board should need what its level is named for; a small one may
         // take some tries.
         let mut tries = if diff > EASY { 200_000 / (w * h) } else { 0 };
@@ -119,6 +131,11 @@ impl Puzzle for BeamSums {
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
         Ok(Session::boxed(BeamGame::parse(desc)?))
     }
+}
+
+/// The level a board of this size is made at, asked for `diff`.
+fn level(w: usize, h: usize, diff: i64) -> i64 {
+    if w * h <= 16 { diff.min(HARD - 1) } else { diff }
 }
 
 fn pack(bits: impl Iterator<Item = bool>) -> Vec<u8> {
@@ -695,6 +712,8 @@ struct BeamGame {
     /// Pairs of lanterns that shine at each other.
     facing: usize,
     press: Option<Press>,
+    /// The lantern the last move turned, and the way it shone before.
+    turned: Option<(usize, usize)>,
     cursor: Cursor,
 }
 
@@ -744,6 +763,7 @@ impl BeamGame {
             wrong: 0,
             facing: 0,
             press: None,
+            turned: None,
             cursor: Cursor::new(w, h),
             lamp,
         };
@@ -970,10 +990,15 @@ impl Rules for BeamGame {
         match mv {
             BeamMove::Set(i, new) => {
                 let old = self.st[i as usize];
+                let from = self.way(i as usize);
                 self.set(i as usize, new);
+                let to = self.way(i as usize);
+                // Only from one way to another: an open lantern points nowhere.
+                self.turned = from.filter(|&f| to.is_some_and(|to| to != f)).map(|f| (i as usize, f));
                 BeamMove::Set(i, old)
             }
             BeamMove::Many(list) => {
+                self.turned = None;
                 // Many at once: turn them all, then look at every number once.
                 let bulk = list.len() > self.st.len() / 64;
                 let mut back = Vec::with_capacity(list.len());
@@ -1023,14 +1048,32 @@ impl Rules for BeamGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c, 1.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.turned.is_some() { TURN_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
+        self.paint(v, t, c, done);
+    }
+}
+
+impl BeamGame {
+    /// The board with the last lantern turned `done` of the way. Beams and
+    /// numbers are those after the move.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         let beam = tint(PALETTE[3], t.cell, 48, 100);
         let plain = s > 1 || v.scale < 9.0;
+        // Stronger than a given cell elsewhere: nothing else marks such a lantern.
+        let given = tint(t.ink_soft, t.cell, 40, 100);
         let fill = |i: usize| match () {
             _ if plain && self.lamp[i] => t.ink_soft,
             _ if plain && self.lit[i] != 0 => beam,
-            _ if self.lamp[i] && self.fixed(i) => t.given,
+            _ if self.lamp[i] && self.fixed(i) => given,
             _ => t.cell,
         };
         for y in (y0..y1).step_by(s) {
@@ -1060,7 +1103,7 @@ impl Rules for BeamGame {
             for x in x0..x1 {
                 let i = y * w + x;
                 if self.lamp[i] {
-                    self.lantern(t, c, i);
+                    self.lantern(t, c, i, self.short(i, done));
                 } else if self.fixed(i) {
                     let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
                     let ink = match self.mark[i] {
@@ -1078,9 +1121,20 @@ impl Rules for BeamGame {
         }
         self.cursor.draw(v, t, c);
     }
-}
 
-impl BeamGame {
+    /// How far lantern `i` still is from where it points, `done` of its turn
+    /// made: an angle, clockwise, the shorter way round.
+    fn short(&self, i: usize, done: f32) -> f32 {
+        let quarter = |way: usize| [2, 0, 3, 1][way]; // clockwise from right
+        match (self.turned, self.way(i)) {
+            (Some((j, from)), Some(to)) if j == i => {
+                let turn: i32 = (quarter(to) - quarter(from) + 5) % 4 - 1; // -1..=2
+                -(turn as f32) * (1.0 - done) * std::f32::consts::FRAC_PI_2
+            }
+            _ => 0.0,
+        }
+    }
+
     /// The beams in view, each run of lit cells in one piece, from the middle
     /// of its lantern.
     fn beams(&self, v: &View, colour: u32, c: &mut Canvas) {
@@ -1118,7 +1172,7 @@ impl BeamGame {
         (x0..x1).for_each(|x| run(2, y0, y1, &|y| y * w + x, x));
     }
 
-    fn lantern(&self, t: &Theme, c: &mut Canvas, i: usize) {
+    fn lantern(&self, t: &Theme, c: &mut Canvas, i: usize, short: f32) {
         let (x, y) = ((i % self.w) as f32 + 0.5, (i / self.w) as f32 + 0.5);
         // A point `a` towards `way` from the middle and `b` to its side.
         let at = |way: usize, a: f32, b: f32| match way {
@@ -1133,11 +1187,18 @@ impl BeamGame {
         }
         let Some(way) = self.way(i) else {
             c.disc(x, y, 0.27, t.ink_soft);
-            c.disc(x, y, 0.18, if self.fixed(i) { t.given } else { t.cell });
+            c.disc(x, y, 0.18, t.cell);
             return;
         };
         let body = if self.faces(i) { t.err } else { t.ink };
-        let (tip, a, b) = (at(way, -0.1, 0.0), at(way, 0.4, -0.3), at(way, 0.4, 0.3));
+        let turned = |(px, py): (f32, f32)| {
+            if short == 0.0 {
+                return (px, py);
+            }
+            let ((sin, cos), dx, dy) = (short.sin_cos(), px - x, py - y);
+            (x + dx * cos - dy * sin, y + dx * sin + dy * cos)
+        };
+        let [tip, a, b] = [at(way, -0.1, 0.0), at(way, 0.4, -0.3), at(way, 0.4, 0.3)].map(turned);
         c.tri(tip, a, b, body);
         c.disc(x, y, 0.25, body);
         c.disc(x, y, 0.1, PALETTE[3]);
@@ -1414,6 +1475,27 @@ mod tests {
         let all = g.solve_move();
         g.apply(all);
         assert!(g.solved() && (0..g.st.len()).all(|i| g.lamp[i] || !g.fixed(i) || g.mark[i] == Mark::Met));
+    }
+
+    #[test]
+    fn a_turn_from_way_to_way_is_animated() {
+        let (_, mut g) = parsed("w=8,h=8", "turn");
+        let i = lanterns(&g).into_iter().find(|&i| !g.fixed(i)).unwrap();
+        let free = free_ways(g.w, g.h, &g.lamp, i);
+        let ways: Vec<u8> = ROUND.into_iter().filter(|&w| free >> w & 1 == 1).collect();
+        g.apply(BeamMove::Set(i as u32, ways[0] + 1));
+        assert_eq!(g.anim_ms(), 0, "an open lantern points nowhere");
+        g.apply(BeamMove::Set(i as u32, ways[1] + 1));
+        assert_eq!(g.anim_ms(), TURN_MS);
+        let (half, end) = (g.short(i, 0.5), g.short(i, 1.0));
+        assert!(half != 0.0 && half.abs() <= std::f32::consts::FRAC_PI_2 && end == 0.0);
+        g.apply(BeamMove::Set(i as u32, (ways[1] + 1) | 1 << (CROSS + ways[0])));
+        assert_eq!(g.anim_ms(), 0, "crossing off turns nothing");
+    }
+
+    #[test]
+    fn a_small_board_is_not_called_hard() {
+        assert_eq!([level(4, 4, HARD), level(5, 5, HARD), level(4, 4, EASY)], [1, HARD, EASY]);
     }
 
     #[test]
