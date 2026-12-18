@@ -10,8 +10,9 @@
            check names), only efpc-core tests whose name contains one of them
   wasm     the engine builds for wasm32-unknown-unknown (release)
   page     the page and every puzzle of it run without an error in a headless Chromium
-           (page_test.py, with drags, the wheel and leaving), and a built site moves to a new version (update_test.py); skipped
-           without a Chromium or the `websockets` module, unless CI is set: then it fails
+           (page_test.py, with drags, the wheel and leaving), and a built site moves to a new
+           version (update_test.py), after cdp.py's self-test of its time limits; skipped without
+           a Chromium or the `websockets` module, unless CI is set: then it fails
 
 Exit 0 when everything named passed. Run it alone, never through a pipe: a pipe's exit code
 is the last command's, so `check.py ... | tail && git commit` commits on a failure."""
@@ -68,7 +69,8 @@ def page():
         failed = bool(os.environ.get("CI"))
         print(f"page: {'FAILED' if failed else 'skipped'}, {missing}")
         return not failed
-    return (run("page-web", "cargo", "xtask", "web")
+    return (run("page-cdp", sys.executable, "scripts/cdp.py", "--self-test")
+            and run("page-web", "cargo", "xtask", "web")
             and run("page", sys.executable, "scripts/page_test.py")
             and run("page-pages", "cargo", "xtask", "pages")
             and run("page-update", sys.executable, "scripts/update_test.py"))
