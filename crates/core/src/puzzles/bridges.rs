@@ -89,7 +89,7 @@ impl Puzzle for Bridges {
         let tries = if proving { TRIES } else { 1 };
         let mut best: Option<(Layout, Vec<u8>)> = None;
         for _ in 0..tries {
-            let (cells, edges) = grow(w, h, max, target, rng);
+            let (cells, edges) = if proving { grow(w, h, max, target, rng) } else { spread(w, h, max, target, rng) };
             if cells.len() < 2 {
                 continue;
             }
@@ -260,6 +260,138 @@ fn neighbour(w: usize, h: usize, i: usize, d: usize) -> Option<usize> {
         2 => (x > 0).then(|| i - 1),
         _ => (y > 0).then(|| i - w),
     }
+}
+
+/// Grows a network on a board too large to prove, filling all of it: islands
+/// sprout from islands that still have room until none has, and then ends of
+/// branches and straight-through islands are taken away again, all over the
+/// board, down to `target`. Stopping the growth at the target would leave the
+/// parts not yet reached empty. Short bridges pack tighter, so dense boards
+/// get shorter ones; about 31% of the cells is as dense as this gets.
+fn spread(w: usize, h: usize, max: usize, target: usize, rng: &mut Rng) -> (Vec<u32>, Vec<(u32, u32, u8)>) {
+    let step = match target * 100 / (w * h) {
+        0..=21 => MAX_STEP,
+        22..=25 => 5,
+        26..=27 => 4,
+        _ => 3,
+    };
+    // As in `grow`.
+    let mut occ = vec![0u8; w * h];
+    let mut cells = vec![rng.below(w * h) as u32];
+    occ[cells[0] as usize] = 1;
+    // Per island and direction: the island its bridge leads to, and how many.
+    let mut nb = vec![[NONE; 4]];
+    let mut cnt = vec![[0u8; 4]];
+    let mut open = vec![0u32];
+    while !open.is_empty() {
+        let at = rng.below(open.len());
+        let i = open[at] as usize;
+        let c = cells[i] as usize;
+        // The directions with room, each with the lengths that fit as bits.
+        let mut room = [(0usize, 0u32); 4];
+        let mut n = 0;
+        for d in 0..4 {
+            let (mut cur, mut fit) = (c, 0u32);
+            for dist in 1..=step {
+                let Some(nx) = neighbour(w, h, cur, d).filter(|&q| occ[q] == 0) else { break };
+                cur = nx;
+                let back = (d + 2) % 4;
+                let touches = (0..4).any(|e| e != back && neighbour(w, h, cur, e).is_some_and(|q| occ[q] == 1));
+                if dist >= 2 && !touches {
+                    fit |= 1 << dist;
+                }
+            }
+            if fit != 0 {
+                room[n] = (d, fit);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            open.swap_remove(at);
+            continue;
+        }
+        let (d, mut fit) = room[rng.below(n)];
+        for _ in 0..rng.below(fit.count_ones() as usize) {
+            fit &= fit - 1;
+        }
+        let mut p = c;
+        for _ in 1..fit.trailing_zeros() {
+            p = neighbour(w, h, p, d).unwrap();
+            occ[p] = 2 + (d % 2) as u8;
+        }
+        p = neighbour(w, h, p, d).unwrap();
+        occ[p] = 1;
+        let (j, back, k) = (cells.len(), (d + 2) % 4, (rng.below(max) + 1) as u8);
+        cells.push(p as u32);
+        nb.push([NONE; 4]);
+        cnt.push([0; 4]);
+        (nb[i][d], cnt[i][d]) = (j as u32, k);
+        (nb[j][back], cnt[j][back]) = (i as u32, k);
+        open.push(j as u32);
+    }
+
+    // Thin out. The network is a tree here, so there is always a branch end.
+    let mut left: Vec<u32> = (0..cells.len() as u32).collect();
+    while left.len() > target {
+        let at = rng.below(left.len());
+        let i = left[at] as usize;
+        let c = cells[i] as usize;
+        let mut dirs = (0..4).filter(|&d| nb[i][d] != NONE);
+        let (Some(d), e) = (dirs.next(), dirs.next()) else { continue };
+        if dirs.next().is_some() || e.is_some_and(|e| e != (d + 2) % 4) {
+            continue;
+        }
+        let a = nb[i][d] as usize;
+        if let Some(e) = e {
+            // Straight through: the two bridges become one.
+            let b = nb[i][e] as usize;
+            let k = cnt[i][d].min(cnt[i][e]);
+            (nb[a][e], cnt[a][e]) = (b as u32, k);
+            (nb[b][d], cnt[b][d]) = (a as u32, k);
+            occ[c] = 2 + (d % 2) as u8;
+        } else {
+            nb[a][(d + 2) % 4] = NONE;
+            let mut p = c;
+            while p != cells[a] as usize {
+                occ[p] = 0;
+                p = neighbour(w, h, p, d).unwrap();
+            }
+        }
+        left.swap_remove(at);
+    }
+
+    // Close some loops between islands that face each other.
+    left.sort_unstable();
+    let mut edges = Vec::new();
+    for &i in &left {
+        let i = i as usize;
+        for (d, &to) in nb[i].iter().enumerate().take(2) {
+            if to != NONE || rng.below(4) != 0 {
+                continue;
+            }
+            let (mut cur, mut free) = (cells[i] as usize, 0);
+            while let Some(nx) = neighbour(w, h, cur, d).filter(|&q| occ[q] == 0 && free < 12) {
+                cur = nx;
+                free += 1;
+            }
+            let Some(other) = neighbour(w, h, cur, d).filter(|&q| occ[q] == 1 && free >= 1) else { continue };
+            let mut p = cells[i] as usize;
+            for _ in 0..free {
+                p = neighbour(w, h, p, d).unwrap();
+                occ[p] = 2 + d as u8;
+            }
+            edges.push((cells[i], other as u32, (rng.below(max) + 1) as u8));
+        }
+    }
+    for &i in &left {
+        let i = i as usize;
+        for (&to, &k) in nb[i].iter().zip(&cnt[i]).take(2) {
+            if to != NONE {
+                edges.push((cells[i], cells[to as usize], k));
+            }
+        }
+    }
+    (left.iter().map(|&i| cells[i as usize]).collect(), edges)
 }
 
 /// Grows a network of islands. Returns the island cells and the bridges.
@@ -1122,6 +1254,46 @@ mod tests {
         let mut game = load("bridges", &d).unwrap();
         assert!(game.solve() && game.solved());
         eprintln!("1500x1000 took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn large_boards_fill_evenly() {
+        // 31% of the cells is as dense as the growth gets, whatever is asked.
+        for percent in [10, 25, 30, 40] {
+            let (lay, sol) = make(&format!("w=300,h=300,islands={percent}"), "fill");
+            let want = 900 * percent.min(31);
+            assert!(lay.cells.len() * 10 >= want * 9, "{percent}%: {} islands", lay.cells.len());
+            assert!(valid_fast(&lay, &sol), "{percent}%");
+            for y in 0..=250 {
+                for x in 0..=250 {
+                    let empty = (y..y + 50).all(|y| lay.island_at[y * 300 + x..][..50].iter().all(|&i| i == NONE));
+                    assert!(!empty, "{percent}%: no island in the window at {x},{y}");
+                }
+            }
+        }
+    }
+
+    /// No two bridges cross and all islands are joined; the numbers are
+    /// taken from the bridges, so they need no check.
+    fn valid_fast(lay: &Layout, cnt: &[u8]) -> bool {
+        let used = |l: u32| l != NONE && cnt[l as usize] > 0;
+        if (0..lay.w * lay.h).any(|c| used(lay.hl[c]) && used(lay.vl[c])) {
+            return false;
+        }
+        let mut seen = vec![false; lay.cells.len()];
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        while let Some(i) = stack.pop() {
+            for &l in lay.nb[i].iter().filter(|&&l| used(l)) {
+                let lk = &lay.links[l as usize];
+                let j = if lk.a as usize == i { lk.b } else { lk.a } as usize;
+                if !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        seen.iter().all(|&s| s)
     }
 
     #[test]
