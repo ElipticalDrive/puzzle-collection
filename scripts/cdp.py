@@ -6,7 +6,7 @@ import asyncio, contextlib, functools, http.server, json, os, subprocess, thread
 
 import websockets
 
-from shot import browser
+from shot import browser, stop
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -31,7 +31,7 @@ def chromium(profile):
     chrome = subprocess.Popen([*browser(), "--headless", "--disable-gpu", "--no-first-run", *sandbox,
                                "--remote-debugging-port=0", f"--user-data-dir={profile}",
                                "--window-size=1280,800", "about:blank"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
         for line in chrome.stderr:
             if "DevTools listening on" in line:
@@ -42,8 +42,7 @@ def chromium(profile):
         threading.Thread(target=lambda: [None for _ in chrome.stderr], daemon=True).start()
         yield port
     finally:
-        chrome.terminate()
-        chrome.wait()
+        stop(chrome)
 
 
 @contextlib.asynccontextmanager

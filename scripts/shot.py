@@ -23,8 +23,10 @@ status line then names what has the focus), `find=loopy` (that is typed in the p
 the view took, panning: `shot.py t pipes/w=1000,h=1000/demo --time --query zoom=20`.
 Needs Chromium: the flatpak org.chromium.Chromium, or `chromium` / `google-chrome` on PATH."""
 import argparse
+import os
 import pathlib
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -45,13 +47,31 @@ def browser():
     sys.exit("shot.py: no Chromium found")
 
 
+def stop(process):
+    """End a browser started with `start_new_session=True`, with everything it started.
+
+    Under flatpak the process here is only the sandbox's launcher: ending that alone leaves the
+    browser running for good (190 of them had 40 GB on 2026-12-18)."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(0.5)
+    process.wait()
+
+
 def time_frames(url, size):
     """Open the page with a real clock and print the console line of its `frames` switch."""
     page = subprocess.Popen([*browser(), "--headless", "--disable-gpu", "--no-first-run", "--remote-debugging-port=0",
                              f"--user-data-dir={SHOTS / '.profile-time'}", f"--window-size={size.replace('x', ',')}",
                              "--enable-logging=stderr", "--v=0", url],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    watchdog = threading.Timer(120, page.terminate)
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    watchdog = threading.Timer(120, stop, [page])
     watchdog.start()
     try:
         for line in page.stderr:
@@ -62,8 +82,7 @@ def time_frames(url, size):
         return 1
     finally:
         watchdog.cancel()
-        page.terminate()
-        page.wait()
+        stop(page)
 
 
 def main():
