@@ -67,7 +67,7 @@ pub const RECIPES: &[Recipe] = &[
     board("boxpusher", MOVING, "w=6,h=6,boxes=2,depth=20", "i", "").crop(0.5, 0.5, 5.0, 5.0),
     board("bridges", PATHS, "w=5,h=5,max=2,islands=40", "b", "solve"),
     board("calcudoku", NUMBERS, "n=3,ops=all,diff=easy", "a", "solve"),
-    board("codebreaker", FINDING, "colours=6,pegs=4,guesses=6,dup=on,blank=off", "b", "1234 enter 2156 enter 6123 enter 4415 enter").crop(0.0, 0.0, 5.8, 5.8),
+    board("codebreaker", FINDING, "colours=6,pegs=4,guesses=6,dup=on,blank=off", "b", "1234 enter 2156 enter 6123 enter 4415 enter").crop(0.0, 0.0, 3.0, 3.0),
     board("cube", MOVING, "solid=cube,w=3,h=3", "j", "down left"),
     board("dominosa", DIVIDING, "n=2,diff=easy", "h", "solve"),
     board("fillomino", NUMBERS, "w=4,h=4", "k", "solve"),
@@ -79,21 +79,21 @@ pub const RECIPES: &[Recipe] = &[
     board("grouptable", NUMBERS, "n=4,identity=shown,diff=easy", "a", "solve"),
     board("hanoi", MOVING, "discs=5,pegs=3,start=tower", "a", "click:2:3 click:6:3").crop(0.0, 0.5, 8.0, 6.5),
     board("haunted", FINDING, "w=3,h=3,mirrors=30,diff=easy", "a", "solve"),
-    board("heyawake", SHADING, "w=4,h=4", "l", "solve"),
+    board("heyawake", SHADING, "w=4,h=4", "s", "click:3.5:3.5 click:1.5:2.5").crop(1.7, 1.7, 2.3, 2.3),
     board("hitori", SHADING, "w=4,h=4", "a", "solve"),
-    board("kakurasu", SHADING, "w=4,h=4", "a", "solve"),
-    board("kakuro", NUMBERS, "w=4,h=4,diff=easy", "a", "solve"),
-    board("killer", NUMBERS, "bw=2,bh=2,diff=easy", "a", "solve"),
+    board("kakurasu", SHADING, "w=3,h=3", "a", "solve").crop(1.8, 1.8, 3.2, 3.2),
+    board("kakuro", NUMBERS, "w=4,h=4,diff=easy", "a", "solve").crop(1.0, 1.0, 2.8, 2.8),
+    board("killer", NUMBERS, "bw=2,bh=2,diff=easy", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
     board("knightstour", PATHS, "w=5,h=5,closed=off,holes=0,given=start", "l", "solve").crop(0.0, 0.0, 3.0, 3.0),
     board("kurodoko", SHADING, "w=4,h=4", "b", "solve"),
     board("lights", MOVING, "w=3,h=3", "a", ""),
     board("lits", SHADING, "w=5,h=5", "l", "solve"),
-    board("magnets", FINDING, "w=4,h=4,diff=easy,strip=off", "a", "solve"),
+    board("magnets", FINDING, "w=4,h=4,diff=easy,strip=off", "a", "solve").crop(0.0, 0.0, 3.0, 3.0),
     board("map", DIVIDING, "w=12,h=12,n=8,c=4", "a", "solve"),
     board("masyu", PATHS, "w=5,h=5,d=easy", "f", "solve"),
     board("mines", FINDING, "w=4,h=4,mines=20", "h", "solve"),
     board("mosaic", SHADING, "w=4,h=4,diff=easy", "a", "solve"),
-    board("nonogram", SHADING, "w=4,h=4", "a", "solve"),
+    board("nonogram", SHADING, "w=4,h=4", "a", "solve").crop(0.0, 0.0, 4.0, 4.0),
     board("norinori", SHADING, "w=5,h=5", "a", "solve"),
     board("numberlink", PATHS, "w=5,h=5,fill=on", "a", "solve"),
     board("numberpath", PATHS, "w=4,h=4,mode=king", "a", "solve"),
@@ -120,7 +120,7 @@ pub const RECIPES: &[Recipe] = &[
     board("tubesort", MOVING, "colours=3,cap=4,spare=1,rule=match", "c", ""),
     board("twiddle", MOVING, "w=3,h=3,k=2,rows=off,orient=on,moves=0", "a", ""),
     board("untangle", MOVING, "n=7,space=box", "f", "").scale(10.0),
-    board("yajilin", PATHS, "w=5,h=5", "a", "solve"),
+    board("yajilin", PATHS, "w=5,h=5", "a", "solve").crop(0.0, 2.0, 3.0, 3.0),
 ];
 
 pub fn recipe(id: &str) -> Option<&'static Recipe> {
@@ -233,6 +233,17 @@ mod tests {
                 panic!("{id} looks like {other}");
             }
             seen.push((id, canvas.cmds));
+        }
+    }
+
+    /// No two puzzles are shown by the same setup.
+    #[test]
+    fn no_recipe_twice() {
+        for (i, a) in RECIPES.iter().enumerate() {
+            for b in &RECIPES[i + 1..] {
+                let setup = |r: &Recipe| (r.id, r.params, r.seed, r.play, r.crop);
+                assert!(setup(a) != setup(b), "{} and {}", a.id, b.id);
+            }
         }
     }
 
