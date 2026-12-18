@@ -461,6 +461,102 @@ async def open_space(board):
             f"({before.rstrip('.')}, {after.rstrip('.')} with it out, and back)")
 
 
+async def carried_out(board):
+    await board.open("untangle", "n=6,space=open", "carried")
+    await board.fitted(12, 12)
+    before = await board.status()
+
+    async def colour(point):
+        left, top, _, _ = await board.rect()
+        return await board.page.js(f"""(() => {{
+            const c = {CANVAS}, k = c.width / c.getBoundingClientRect().width;
+            const d = c.getContext('2d').getImageData(({point[0] - left}) * k, ({point[1] - top}) * k, 1, 1).data;
+            return d[0] << 16 | d[1] << 8 | d[2];
+        }})()""")
+
+    # Six points on a circle of radius 5 about (6, 6); the square is 12 wide.
+    home, away, still = (11, 6), (-5, 3), (1, 6)
+    accent = await colour(await board.at(*home))
+
+    async def placed(there, not_there, what):
+        check(await colour(await board.at(*there)) == accent, f"{what}: the point is not at {there}")
+        if not_there:
+            check(await colour(await board.at(*not_there)) != accent, f"{what}: the point is still at {not_there}")
+
+    await board.drag([await board.at(*home), await board.at(*away)])
+    out = await board.status()
+    check(out != before, f"dragging a point out of the square changed nothing: {out}")
+    await placed(away, home, "dragged out")
+    # Close in on the middle until the point is out of view, then back out and over to it.
+    await board.wheel(0, 0, -900)
+    await board.wheel(0, 0, 1200)
+    await board.pan(150, 20)
+    await placed(away, home, "zoomed and panned")
+    await board.drag([await board.at(*away), await board.at(*home)])
+    check(await board.status() == before, f"brought back, the status says {await board.status()!r}, not {before!r}")
+    await placed(home, away, "brought back")
+    await board.button("undo")
+    check(await board.status() == out, "Undo did not take the point out again")
+    await placed(away, home, "one Undo")
+    await board.button("undo")
+    check(await board.status() == before, "a second Undo did not take the point home")
+    await placed(home, away, "two Undos")
+
+    # Carried to the left edge and held there.
+    await board.button("fit")
+    await board.fitted(12, 12)
+    left, top, w, h = await board.rect()
+
+    async def shift():
+        """How far right of its fitted place the still point is, in window pixels."""
+        await board.settle()
+        x, y = await board.at(*still)
+        # A column that has the colour 4 px above and below too is in a point: the carried lines are thin.
+        return await board.page.js(f"""(() => {{
+            const c = {CANVAS}, r = c.getBoundingClientRect(), k = c.width / r.width;
+            const rows = [-4, 0, 4].map((d) => c.getContext('2d').getImageData(0, ({y - top} + d) * k, c.width, 1).data);
+            const has = (i) => rows.every((row) => (row[4 * i] << 16 | row[4 * i + 1] << 8 | row[4 * i + 2]) === {accent});
+            let a = 0;
+            while (a < c.width && !has(a)) a++;
+            let b = a;
+            while (b < c.width && has(b)) b++;
+            return (a + b) / 2 / k + r.left;
+        }})()""") - x
+
+    held = {"button": "left", "buttons": 1}
+    start = await board.at(*home)
+    edge = (left + 8, (await board.at(6, 3))[1])
+    await board.mouse("mouseMoved", start)
+    await board.mouse("mousePressed", start, clickCount=1, **held)
+    await board.mouse("mouseMoved", edge, **held)
+    await asyncio.sleep(0.4)
+    early = await shift()
+    await board.shot("untangle-carried")
+    await asyncio.sleep(0.4)
+    late = await shift()
+    check(early > 40 and late > early + 40, f"at the edge the view moved {early:.0f} px, then {late:.0f} px")
+    inside = (left + w / 2, edge[1])
+    await board.mouse("mouseMoved", inside, **held)
+    stopped = await shift()
+    await asyncio.sleep(0.3)
+    check(abs(await shift() - stopped) < 1, "the view went on moving with the pointer back inside")
+    await board.mouse("mouseMoved", edge, **held)
+    await asyncio.sleep(0.3)
+    await board.mouse("mouseReleased", edge, button="left", buttons=0, clickCount=1)
+    released = await shift()
+    check(released > stopped + 40, "at the edge again the view did not move")
+    await asyncio.sleep(0.3)
+    check(abs(await shift() - released) < 1, "the view went on moving after the release")
+    board.x -= released / board.scale
+    there = (board.x + (edge[0] - left - w / 2) / board.scale, board.y + (edge[1] - top - h / 2) / board.scale)
+    check(there[0] < -3, f"the point was left at {there}, not well outside the square")
+    await placed(there, None, "released at the edge")
+    await board.button("undo")
+    check(await board.status() == before, "Undo did not take the point back from the edge")
+    return ("a Planar Untangle point dragged out of the square is brought back after zoom and pan, Undo returns it; "
+            f"held at the edge the view follows ({released:.0f} px), and stops")
+
+
 async def pan_and_zoom(board):
     await board.open("lights", "w=5,h=5")
     await board.fitted(5, 5)
@@ -795,5 +891,6 @@ async def narrow_screens(board):
 PARTS = [("beside the board", beside_the_board), ("the hand", the_hand), ("narrow screens", narrow_screens),
          ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
-         ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
+         ("open space", open_space), ("carried out", carried_out),
+         ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
          ("leaving", leaving), ("first visit", first_visit)]

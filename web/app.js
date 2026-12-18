@@ -121,9 +121,13 @@ function setFullDetail(on) {
 
 /** The scale to ask the engine for, showing the world rectangle up to (x1, y1) at `s`. */
 function engineScale(s, x1, y1) {
-  // A game without edges has no cells to make small.
-  if (engine.extent()) return s;
   const [w, h] = engine.size();
+  // A game without edges zooms out without end: once its board is smaller than a closed one can
+  // get (half the view), lines and points keep their size on screen.
+  if (engine.extent() && s * Math.max(w, h) < Math.min(canvas.width, canvas.height) / 2) {
+    noteTooMany(false);
+    return s;
+  }
   const cells = Math.max(0, Math.min(w, x1) - Math.max(0, view.ox)) * Math.max(0, Math.min(h, y1) - Math.max(0, view.oy));
   const wanted = s < DETAIL.scale && fullDetail();
   // The note can wrap the status line and so shrink the view: the margin keeps it from flickering.
@@ -936,6 +940,29 @@ function send(kind, button, clientX, clientY) {
   return engine.pointer(kind, button, x, y);
 }
 
+/** A point carried this near the edge of a board without edges pans the view; CSS pixels, and a second. */
+const EDGE_PAN = { near: 24, speed: 400 };
+
+/** Pan under the carried point while the pointer is near the canvas's edge or past it, until the stroke ends. */
+function edgePan(carried, then, now) {
+  if (stroke !== carried || current !== carried.game) return;
+  const p = pointers.get(carried.id);
+  const rect = canvas.getBoundingClientRect();
+  const way = (at, from, to) => (at < from + EDGE_PAN.near ? -1 : at > to - EDGE_PAN.near ? 1 : 0);
+  const dx = way(p.x, rect.left, rect.right);
+  const dy = way(p.y, rect.top, rect.bottom);
+  if (dx || dy) {
+    // A frame that came late does not jump.
+    const step = EDGE_PAN.speed * Math.min(50, Math.max(0, now - then)) / 1000 / view.scale;
+    view.ox += dx * step;
+    view.oy += dy * step;
+    view.fitted = false;
+    send(1, carried.button, p.x, p.y);
+    requestRender();
+  }
+  requestAnimationFrame((next) => edgePan(carried, now, next));
+}
+
 function endStroke(clientX, clientY) {
   if (!stroke) return;
   send(2, stroke.button, clientX, clientY);
@@ -1076,6 +1103,12 @@ canvas.addEventListener('pointermove', (e) => {
       if (send(1, stroke.button, c.clientX, c.clientY)) changed = true;
     }
     if (changed) refresh();
+    // A drag that changes something is carrying a point.
+    if (changed && !stroke.game && engine.extent()) {
+      const carried = stroke;
+      carried.game = current;
+      requestAnimationFrame((now) => edgePan(carried, now, now));
+    }
   }
 });
 
