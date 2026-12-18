@@ -25,7 +25,8 @@
 //! `2i + 1` the side below it.
 
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 
 pub struct FiveCells;
@@ -79,7 +80,9 @@ impl Puzzle for FiveCells {
          Boards of up to 600 cells with regions of 4 or more cells have exactly one solution, reachable by \
          deduction (nearly always; when the generator cannot prove one, every number is shown). With regions of \
          3 that holds on small boards only, with regions of 2 never. On larger boards half the numbers are \
-         shown and there may be several solutions."
+         shown and there may be several solutions. \
+         Keys: the arrows move a frame, Enter draws or erases the border on the right of its cell, X the one \
+         below it."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -925,6 +928,7 @@ fn parse(desc: &[u8]) -> Result<FiveGame, String> {
         walls: vec![0; n],
         off: 0,
         won: false,
+        cursor: Cursor::new(w, h),
         stroke: NONE,
     };
     game.recount();
@@ -946,6 +950,7 @@ struct FiveGame {
     /// Numbered cells whose border count differs from the number.
     off: usize,
     won: bool,
+    cursor: Cursor,
     /// What the current drag sets edges to, [`NONE`] outside a drag.
     stroke: u8,
 }
@@ -1000,6 +1005,18 @@ impl FiveGame {
             (ly >= 1 && ly < self.h).then(|| 2 * ((ly - 1) * self.w + cx) + 1)
         }
     }
+
+    /// A press at edge `e`: draw or take back a wall (left) or a "no wall"
+    /// mark (right). A drag goes on with the same.
+    fn click(&mut self, e: usize, button: Button) -> Act<FiveMove> {
+        let s = match button {
+            Button::Left => WALL,
+            Button::Right => OPEN,
+            Button::Middle => return Act::None,
+        };
+        self.stroke = if self.edge[e] == s { UNKNOWN } else { s };
+        Act::Move(FiveMove::Set(e as u32, self.stroke))
+    }
 }
 
 impl Rules for FiveGame {
@@ -1012,16 +1029,25 @@ impl Rules for FiveGame {
     fn input(&mut self, input: &Input) -> Act<FiveMove> {
         match *input {
             Input::Down { x, y, button } => {
+                let hidden = self.cursor.pointer(crate::game::cell_at(x, y, self.w, self.h));
                 self.stroke = NONE;
-                let Some(e) = self.edge_at(x, y) else { return Act::None };
-                let s = match button {
-                    Button::Left => WALL,
-                    Button::Right => OPEN,
-                    Button::Middle => return Act::None,
-                };
-                self.stroke = if self.edge[e] == s { UNKNOWN } else { s };
-                Act::Move(FiveMove::Set(e as u32, self.stroke))
+                self.edge_at(x, y).map_or(Act::None, |e| self.click(e, button)).or_redraw(hidden)
             }
+            // The pointer acts on edges, so the keys name one: Enter the side
+            // right of the cursor's cell, X the side below, both with a wall.
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => {
+                    let e = 2 * i + (button == Button::Right) as usize;
+                    if !edge_exists(self.w, self.h, e) {
+                        return Act::None;
+                    }
+                    let act = self.click(e, Button::Left);
+                    self.stroke = NONE;
+                    act
+                }
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             Input::Drag { x, y, .. } if self.stroke != NONE => match self.edge_at(x, y) {
                 Some(e) if self.edge[e] != self.stroke => Act::Move(FiveMove::Set(e as u32, self.stroke)),
                 _ => Act::None,
@@ -1180,12 +1206,15 @@ impl Rules for FiveGame {
         c.line(-e, fh, fw + e, fh, WALL_W, t.ink);
         c.line(0.0, -e, 0.0, fh + e, WALL_W, t.ink);
         c.line(fw, -e, fw, fh + e, WALL_W, t.ink);
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
     use std::collections::HashSet;
 
     fn regions_ok(w: usize, h: usize, k: usize, reg: &[u32]) {
@@ -1371,6 +1400,27 @@ mod tests {
             assert!(game.undo() && !game.solved());
             assert!(game.redo() && game.solved());
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("fivecells", "", "keys").unwrap();
+        let mut game = crate::load("fivecells", &desc).unwrap();
+        let mut r = Reader::new(&desc);
+        let (w, h) = (r.var().unwrap() as usize, r.var().unwrap() as usize);
+        r.var().unwrap();
+        let bytes = r.take(w * h).unwrap().to_vec();
+        assert!(game.input(&Input::Key(key::ENTER)) && !game.can_undo());
+        let mut at = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            for (bit, code) in [(1, key::ENTER), (2, 'x' as u32)] {
+                if b & bit != 0 {
+                    assert!(!game.solved());
+                    press_at(game.as_mut(), w, &mut at, i, code);
+                }
+            }
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

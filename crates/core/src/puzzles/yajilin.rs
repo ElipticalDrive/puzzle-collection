@@ -39,7 +39,8 @@
 //! two lines. Only when the last is zero is the loop walked.
 
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer, key,
 };
 
 pub struct Yajilin;
@@ -166,7 +167,9 @@ impl Puzzle for Yajilin {
          Shaded cells may not touch by a side, every other white cell is visited once by a single closed loop, \
          and a clue counts the shaded cells in its arrow's direction. \
          Boards up to 1600 cells (40x40) have exactly one solution, found by deduction with some looking ahead; \
-         on larger boards any answer that keeps the rules wins. No clue's number is above 9."
+         on larger boards any answer that keeps the rules wins. No clue's number is above 9. \
+         Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it; W, A, S and D draw or lift \
+         the line from its cell up, left, down and right."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -1310,6 +1313,7 @@ fn parse(desc: &[u8]) -> Result<YajilinGame, String> {
         bad: n - clues,
         yes_total: 0,
         one_loop: false,
+        cursor: Cursor::new(w, h),
         press: None,
         drag_cell: None,
         dragged: false,
@@ -1372,6 +1376,7 @@ struct YajilinGame {
     yes_total: usize,
     /// When `bad` is zero: whether the lines form a single loop.
     one_loop: bool,
+    cursor: Cursor,
     press: Option<(f32, f32, Button)>,
     drag_cell: Option<usize>,
     dragged: bool,
@@ -1493,38 +1498,55 @@ impl YajilinGame {
     }
 
     fn click(&self, x: f32, y: f32, button: Button) -> Act<YajilinMove> {
-        let n = self.n();
-        let Some(target) = self.hit(x, y) else { return Act::None };
-        match target {
-            Ok(e) => {
-                if self.locked(e) {
-                    return Act::None;
+        match self.hit(x, y) {
+            Some(Ok(e)) => self.click_edge(e, button),
+            Some(Err(i)) => self.click_cell(i, button),
+            None => Act::None,
+        }
+    }
+
+    fn click_edge(&self, e: usize, button: Button) -> Act<YajilinMove> {
+        if self.locked(e) {
+            return Act::None;
+        }
+        let want = if button == Button::Left { YES } else { NO };
+        let v = if self.edge[e] == want { UNK } else { want };
+        Act::Move(vec![(e as u32, v)])
+    }
+
+    fn click_cell(&self, i: usize, button: Button) -> Act<YajilinMove> {
+        if is_clue(self.kind[i]) {
+            return Act::None;
+        }
+        let want = if button == Button::Left { 1 } else { 2 };
+        let v = if self.mark[i] == want { 0 } else { want };
+        let mut mv = Vec::new();
+        if v == 1 {
+            // Shading a cell lifts its lines.
+            for d in 0..4 {
+                if let Some((e, _)) = side(self.w, self.h, i, d)
+                    && self.edge[e] == YES
+                {
+                    mv.push((e as u32, UNK));
                 }
-                let want = if button == Button::Left { YES } else { NO };
-                let v = if self.edge[e] == want { UNK } else { want };
-                Act::Move(vec![(e as u32, v)])
-            }
-            Err(i) => {
-                if is_clue(self.kind[i]) {
-                    return Act::None;
-                }
-                let want = if button == Button::Left { 1 } else { 2 };
-                let v = if self.mark[i] == want { 0 } else { want };
-                let mut mv = Vec::new();
-                if v == 1 {
-                    // Shading a cell lifts its lines.
-                    for d in 0..4 {
-                        if let Some((e, _)) = side(self.w, self.h, i, d)
-                            && self.edge[e] == YES
-                        {
-                            mv.push((e as u32, UNK));
-                        }
-                    }
-                }
-                mv.push(((2 * n + i) as u32, v));
-                Act::Move(mv)
             }
         }
+        mv.push(((2 * self.n() + i) as u32, v));
+        Act::Move(mv)
+    }
+
+    /// W, A, S, D: a left click on that side of the cursor's cell. While the
+    /// cursor is hidden they only show it, as its own keys do.
+    fn side_key(&mut self, code: u32) -> Act<YajilinMove> {
+        // In the order of `side`: right, down, left, up.
+        let Some(d) = char::from_u32(code).and_then(|c| "dsaw".find(c.to_ascii_lowercase())) else {
+            return Act::None;
+        };
+        let Some(i) = self.cursor.cell() else {
+            self.cursor.key(key::ENTER);
+            return Act::Redraw;
+        };
+        side(self.w, self.h, i, d).map_or(Act::None, |(e, _)| self.click_edge(e, Button::Left))
     }
 
     /// Draw (or lift) lines from the drag's last cell to cell `j`, one grid
@@ -1586,12 +1608,16 @@ impl Rules for YajilinGame {
 
     fn input(&mut self, input: &Input) -> Act<YajilinMove> {
         match *input {
-            Input::Down { x, y, button } if button != Button::Middle => {
+            Input::Down { x, y, button } => {
+                let hidden = self.cursor.pointer(self.cell_at(x, y));
+                if button == Button::Middle {
+                    return Act::None.or_redraw(hidden);
+                }
                 self.press = Some((x, y, button));
                 self.drag_cell = if button == Button::Left { self.cell_at(x, y) } else { None };
                 self.dragged = false;
                 self.mode = UNK;
-                Act::None
+                Act::None.or_redraw(hidden)
             }
             Input::Drag { x, y, button: Button::Left } if self.press.is_some() => match self.cell_at(x, y) {
                 Some(j) => self.drag_to(j),
@@ -1601,6 +1627,11 @@ impl Rules for YajilinGame {
                 let Some((x, y, button)) = self.press.take() else { return Act::None };
                 if self.dragged { Act::None } else { self.click(x, y, button) }
             }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click_cell(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => self.side_key(code),
+            },
             _ => Act::None,
         }
     }
@@ -1695,6 +1726,7 @@ impl Rules for YajilinGame {
         }
         if !detail {
             c.frame(t, w, h);
+            self.cursor.draw(v, t, c);
             return;
         }
         c.grid(v, t, w, h, 0, 0);
@@ -1730,6 +1762,7 @@ impl Rules for YajilinGame {
             }
         }
         if v.scale < 9.0 {
+            self.cursor.draw(v, t, c);
             return;
         }
         for y in y0..y1 {
@@ -1759,12 +1792,14 @@ impl Rules for YajilinGame {
                 }
             }
         }
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
     use crate::{generate, load};
 
     fn board(w: usize, h: usize, seed: u64) -> (Vec<u8>, Vec<u8>) {
@@ -1949,6 +1984,37 @@ mod tests {
         assert!(!game.solved());
         game.redo();
         assert!(game.solved());
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let d = generate("yajilin", "", "keys").unwrap();
+        let g = parse(&d).unwrap();
+        let mut game = load("yajilin", &d).unwrap();
+        let w = g.w;
+        // A side's key only shows the hidden cursor.
+        assert!(game.input(&Input::Key('d' as u32)) && !game.can_undo());
+        let mut at = 0;
+        for (i, &kind) in g.kind.iter().enumerate().take(w * g.h) {
+            if kind == SHADED {
+                press_at(game.as_mut(), w, &mut at, i, key::ENTER);
+            }
+        }
+        for (e, &sol) in g.sol.iter().enumerate().take(2 * w * g.h) {
+            if sol == YES {
+                assert!(!game.solved());
+                // By turns from both of the line's cells, with all four keys.
+                let (a, b) = ends(w, e);
+                let (i, code) = match (e % 2 == 0, e % 4 < 2) {
+                    (true, true) => (a, 'd'),
+                    (true, false) => (b, 'A'),
+                    (false, true) => (a, 's'),
+                    (false, false) => (b, 'w'),
+                };
+                press_at(game.as_mut(), w, &mut at, i, code as u32);
+            }
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
