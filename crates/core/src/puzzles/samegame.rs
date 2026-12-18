@@ -31,6 +31,8 @@ pub struct SameGame;
 
 const MAX_SIDE: usize = 600;
 const MAX_COLOURS: usize = 9;
+/// How long a removal (or its undo) is shown.
+const FALL_MS: u32 = 150;
 /// Above this many tiles left, the status does not look for a legal move.
 const STUCK_LIMIT: usize = 1 << 16;
 /// Consecutive failed insertions after which generation stops.
@@ -80,6 +82,10 @@ impl Puzzle for SameGame {
             ("200x150, 6 colours", "w=200,h=150,c=6,soluble=on"),
             ("600x400, 6 colours", "w=600,h=400,c=6,soluble=on"),
         ]
+    }
+
+    fn animated(&self) -> bool {
+        true
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
@@ -144,7 +150,7 @@ impl Puzzle for SameGame {
         for _ in 0..k {
             clicks.push((r.range(0, w - 1)? as u32, r.range(0, h - 1)? as u32));
         }
-        Ok(Session::boxed(Board { w, h, cols, left: total, moves: 0, clicks, stuck: Cell::new(0) }))
+        Ok(Session::boxed(Board { w, h, cols, left: total, moves: 0, clicks, stuck: Cell::new(0), last: None }))
     }
 }
 
@@ -353,6 +359,17 @@ struct Board {
     clicks: Vec<(u32, u32)>,
     /// Whether a legal move exists: 0 unknown, 1 stuck, 2 not stuck.
     stuck: Cell<u8>,
+    /// What the last move moved, for its animation.
+    last: Option<Motion>,
+}
+
+/// A removed group, or with `back` one put back: the colour, the cells and
+/// the emptied columns as in [`SgMove::Insert`].
+struct Motion {
+    q: u8,
+    cells: Vec<(u32, u32)>,
+    emptied: Vec<u32>,
+    back: bool,
 }
 
 enum SgMove {
@@ -458,6 +475,7 @@ impl Rules for Board {
                 }
                 self.left -= cells.len();
                 self.moves += 1;
+                self.last = Some(Motion { q, cells: cells.clone(), emptied: emptied.clone(), back: false });
                 SgMove::Insert(q, cells, emptied)
             }
             SgMove::Insert(q, cells, emptied) => {
@@ -484,12 +502,14 @@ impl Rules for Board {
                 }
                 self.left += cells.len();
                 self.moves -= 1;
+                self.last = Some(Motion { q, cells: cells.clone(), emptied, back: true });
                 SgMove::Remove(q, cells)
             }
             SgMove::All(cols, moves) => {
                 let old = std::mem::replace(&mut self.cols, cols);
                 let old_moves = std::mem::replace(&mut self.moves, moves);
                 self.left = self.cols.iter().map(Vec::len).sum();
+                self.last = None;
                 SgMove::All(old, old_moves)
             }
         }
@@ -521,38 +541,108 @@ impl Rules for Board {
     }
 
     fn draw(&self, v: &View, t: &Theme, cv: &mut Canvas) {
+        self.paint(v, t, cv, 0.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.last.is_some() { FALL_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, cv: &mut Canvas, t: f32) {
+        self.paint(v, th, cv, 1.0 - t);
+    }
+}
+
+impl Board {
+    /// The board with the last move still `left` of the way from done (0: at
+    /// rest): the group shrinking away (or growing back), tiles and columns
+    /// that much short of their new places.
+    fn paint(&self, v: &View, t: &Theme, cv: &mut Canvas, left: f32) {
         let (w, h) = (self.w, self.h);
+        let motion = self.last.as_ref().filter(|_| left > 0.0 && v.stride() == 1);
+        let mut v = *v;
+        if let Some(m) = motion {
+            // A tile may come from a place just out of view.
+            let (dx, dy) = (m.emptied.len() as f32, m.cells.len().min(h) as f32);
+            v = View { x0: v.x0 - dx, y0: v.y0 - dy, x1: v.x1 + dx, y1: v.y1 + dy, scale: v.scale };
+        }
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         if x1 > x0 && y1 > y0 {
             cv.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
         }
-        let tile = |x: usize, y: usize| self.at(x, h - 1 - y);
-        let xs = (x0..x1.min(self.cols.len())).step_by(s);
-        if s == 1 && v.scale >= 12.0 {
-            let g = 0.06;
-            for x in xs {
-                let top = h - self.cols[x].len();
-                for y in y0.max(top)..y1 {
-                    let q = tile(x, y);
-                    cv.rect(x as f32 + g, y as f32 + g, 1.0 - 2.0 * g, 1.0 - 2.0 * g, PALETTE[q as usize - 1]);
+        let g = if s == 1 && v.scale >= 6.0 { 0.06 } else { 0.0 };
+        // The group first, so that what moves into its place covers it.
+        if let Some(m) = motion {
+            let size = (1.0 - 2.0 * g) * if m.back { 1.0 - left } else { left };
+            for &(x, j) in &m.cells {
+                let (x, y) = (x as usize, h - 1 - j as usize);
+                if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                    let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                    cv.rect(cx - size / 2.0, cy - size / 2.0, size, size, PALETTE[m.q as usize - 1]);
                 }
             }
-        } else {
-            // Vertical runs of one colour (or of one sampled colour) merged.
-            let g = if s == 1 && v.scale >= 6.0 { 0.06 } else { 0.0 };
-            for x in xs {
-                let mut y = y0;
-                while y < y1 {
-                    let q = tile(x, y);
-                    let start = y;
+        }
+        let tile = |x: usize, y: usize| self.at(x, h - 1 - y);
+        for x in (x0..x1.min(self.cols.len())).step_by(s) {
+            // The column this one was (or, undoing, comes from), and the
+            // heights removed from (or put back into) it.
+            let mut from = x;
+            let mut gone: &[(u32, u32)] = &[];
+            if let Some(m) = motion {
+                let old = if m.back {
+                    let before = m.emptied.partition_point(|&e| (e as usize) < x);
+                    from = x - before;
+                    x
+                } else {
+                    for &e in &m.emptied {
+                        from += (e as usize <= from) as usize;
+                    }
+                    from
+                };
+                let lo = m.cells.partition_point(|c| (c.0 as usize) < old);
+                let hi = m.cells.partition_point(|c| (c.0 as usize) <= old);
+                gone = &m.cells[lo..hi];
+            }
+            // The colour at row `y` (0: nothing to draw here) and how many
+            // cells the tile moves down, or up when putting back.
+            let at = |y: usize| -> (u8, usize) {
+                let q = tile(x, y);
+                let Some(m) = motion else { return (q, 0) };
+                if q == 0 || gone.is_empty() {
+                    return (q, 0);
+                }
+                let r = h - 1 - y;
+                // How many of `gone` lie below this tile.
+                let (mut n, mut end) = (0, gone.len());
+                while n < end {
+                    let mid = (n + end) / 2;
+                    let below = gone[mid].1 as usize - if m.back { 0 } else { mid };
+                    if below < r || (!m.back && below == r) {
+                        n = mid + 1;
+                    } else {
+                        end = mid;
+                    }
+                }
+                let put_back = m.back && gone.get(n).is_some_and(|c| c.1 as usize == r);
+                (if put_back { 0 } else { q }, n)
+            };
+            let px = x as f32 + (from as f32 - x as f32) * left;
+            let way = if motion.is_some_and(|m| m.back) { left } else { -left };
+            // Vertical runs of one colour (or of one sampled colour) are
+            // merged when the tiles are small.
+            let merge = !(s == 1 && v.scale >= 12.0);
+            let mut y = y0;
+            while y < y1 {
+                let (q, n) = at(y);
+                let start = y;
+                y += s;
+                while merge && y < y1 && at(y) == (q, n) {
                     y += s;
-                    while y < y1 && tile(x, y) == q {
-                        y += s;
-                    }
-                    if q != 0 {
-                        let (fw, fh) = (s.min(w - x) as f32, (y.min(h) - start) as f32);
-                        cv.rect(x as f32 + g, start as f32 + g, fw - 2.0 * g, fh - 2.0 * g, PALETTE[q as usize - 1]);
-                    }
+                }
+                if q != 0 {
+                    let (fw, fh) = (s.min(w - x) as f32, (y.min(h) - start) as f32);
+                    let py = start as f32 + n as f32 * way;
+                    cv.rect(px + g, py + g, fw - 2.0 * g, fh - 2.0 * g, PALETTE[q as usize - 1]);
                 }
             }
         }
@@ -587,7 +677,7 @@ mod tests {
             .collect();
         let k = r.var().unwrap() as usize;
         let clicks = (0..k).map(|_| (r.var().unwrap() as u32, r.var().unwrap() as u32)).collect();
-        Board { w, h, cols, left: total, moves: 0, clicks, stuck: Cell::new(0) }
+        Board { w, h, cols, left: total, moves: 0, clicks, stuck: Cell::new(0), last: None }
     }
 
     fn gen_desc(params: &str, seed: &str) -> Vec<u8> {
@@ -628,7 +718,7 @@ mod tests {
 
     fn handmade(cols: Vec<Vec<u8>>) -> Board {
         let left = cols.iter().map(Vec::len).sum();
-        Board { w: 4, h: 3, cols, left, moves: 0, clicks: Vec::new(), stuck: Cell::new(0) }
+        Board { w: 4, h: 3, cols, left, moves: 0, clicks: Vec::new(), stuck: Cell::new(0), last: None }
     }
 
     fn snapshot(game: &dyn Game) -> Vec<u32> {
@@ -670,6 +760,65 @@ mod tests {
         assert!(game.undo());
         assert_eq!(snapshot(&game), before);
         assert_eq!(game.status(), "8 tiles left, 0 moves");
+    }
+
+    /// The commands of a frame: at rest, or `t` of the last move done.
+    fn rects(game: &dyn Game, t: Option<f32>) -> Vec<u32> {
+        let mut cv = Canvas::default();
+        let view = View { x0: 0.0, y0: 0.0, x1: 4.0, y1: 3.0, scale: 32.0 };
+        match t {
+            Some(t) => game.draw_anim(&view, &Theme::LIGHT, &mut cv, t),
+            None => game.draw(&view, &Theme::LIGHT, &mut cv),
+        }
+        cv.cmds.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn removal_and_undo_are_animated_and_solve_is_not() {
+        let mut game = Session::new(handmade(vec![vec![3, 2], vec![1, 1], vec![2, 1, 3], vec![1]]));
+        assert_eq!(game.anim_ms(), 0);
+        assert!(click(&mut game, 3, 1, 0));
+        for step in ["move", "undo", "redo"] {
+            match step {
+                "undo" => assert!(game.undo()),
+                "redo" => assert!(game.redo()),
+                _ => {}
+            }
+            assert_eq!(game.anim_ms(), FALL_MS, "{step}");
+            assert_ne!(rects(&game, Some(0.5)), rects(&game, None), "{step}");
+            assert_eq!(rects(&game, Some(1.0)), rects(&game, None), "{step}");
+        }
+        assert!(game.undo());
+        // A game without stored clicks solves to the empty board too.
+        assert!(game.solve());
+        assert_eq!(game.anim_ms(), 0);
+    }
+
+    #[test]
+    fn a_motion_starts_from_where_the_tiles_were() {
+        // At t near 0 the frame holds the tiles of the board before the move.
+        let start = vec![vec![3, 2], vec![1, 1], vec![2, 1, 3], vec![1]];
+        let places = |game: &dyn Game, t: Option<f32>| {
+            let bits = rects(game, t);
+            let mut cv: Vec<[i32; 2]> = Vec::new();
+            let floats: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
+            for x in 0..4 {
+                for y in 0..3 {
+                    let at = [x as f32 + 0.06, y as f32 + 0.06];
+                    if floats.windows(2).any(|p| (p[0] - at[0]).abs() < 0.01 && (p[1] - at[1]).abs() < 0.01) {
+                        cv.push([x, y]);
+                    }
+                }
+            }
+            cv
+        };
+        let mut game = Session::new(handmade(start));
+        let before = places(&game, None);
+        assert!(click(&mut game, 3, 1, 0));
+        let after = places(&game, None);
+        assert_eq!(places(&game, Some(0.001)), before);
+        assert!(game.undo());
+        assert_eq!(places(&game, Some(0.001)), after);
     }
 
     #[test]
