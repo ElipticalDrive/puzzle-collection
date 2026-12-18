@@ -26,7 +26,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 
 pub struct Nurikabe;
@@ -70,7 +71,8 @@ impl Puzzle for Nurikabe {
     fn help(&self) -> &'static str {
         "Left-click a cell to shade it or clear it, right-click to mark it with a dot as surely unshaded; drag to do \
          the same to more cells. Numbered cells stay unshaded. Islands must not touch by a side, all shaded cells \
-         must be joined, and no 2x2 block may be all shaded (such pools are tinted). Boards of up to 2000 cells (such as 50x40) \
+         must be joined, and no 2x2 block may be all shaded (such pools are tinted). \
+         Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. Boards of up to 2000 cells (such as 50x40) \
          have exactly one solution; on bigger ones any shading that keeps the rules wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -986,7 +988,19 @@ fn parse(desc: &[u8]) -> Result<NuriGame, String> {
         return Err(corrupt());
     }
     let expected = sol.iter().filter(|&&s| s).count();
-    Ok(NuriGame { w, h, num, sol, st: vec![EMPTY; n], expected, shaded: 0, pools: 0, solved: false, stroke: None })
+    Ok(NuriGame {
+        w,
+        h,
+        num,
+        sol,
+        st: vec![EMPTY; n],
+        expected,
+        shaded: 0,
+        pools: 0,
+        solved: false,
+        stroke: None,
+        cursor: Cursor::new(w, h),
+    })
 }
 
 struct NuriGame {
@@ -1004,6 +1018,7 @@ struct NuriGame {
     solved: bool,
     /// What the current press sets cells to.
     stroke: Option<u8>,
+    cursor: Cursor,
 }
 
 enum NuriMove {
@@ -1041,6 +1056,18 @@ impl NuriGame {
             && valid(self.w, self.h, &|i| self.st[i] == SHADED, &self.num);
     }
 
+    fn click(&self, i: usize, button: Button) -> Act<NuriMove> {
+        if self.num[i] > 0 {
+            return Act::None;
+        }
+        let mark = match button {
+            Button::Left => SHADED,
+            Button::Right => DOT,
+            Button::Middle => return Act::None,
+        };
+        Act::Move(NuriMove::Set(i as u32, if self.st[i] == mark { EMPTY } else { mark }))
+    }
+
     fn paint(&self, x: f32, y: f32) -> Act<NuriMove> {
         let (Some(i), Some(v)) = (cell_at(x, y, self.w, self.h), self.stroke) else { return Act::None };
         if self.num[i] > 0 || self.st[i] == v {
@@ -1070,20 +1097,22 @@ impl Rules for NuriGame {
     fn input(&mut self, input: &Input) -> Act<NuriMove> {
         match *input {
             Input::Down { x, y, button } => {
-                self.stroke = None;
-                let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                if self.num[i] > 0 {
-                    return Act::None;
-                }
-                let here = self.st[i];
-                self.stroke = match button {
-                    Button::Left => Some(if here == SHADED { EMPTY } else { SHADED }),
-                    Button::Right => Some(if here == DOT { EMPTY } else { DOT }),
-                    Button::Middle => None,
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                let act = cell.map_or(Act::None, |i| self.click(i, button));
+                // A drag repeats what the press did.
+                self.stroke = match act {
+                    Act::Move(NuriMove::Set(_, v)) => Some(v),
+                    _ => None,
                 };
-                self.paint(x, y)
+                act.or_redraw(hidden)
             }
             Input::Drag { x, y, button } if button != Button::Middle => self.paint(x, y),
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             _ => Act::None,
         }
     }
@@ -1159,6 +1188,7 @@ impl Rules for NuriGame {
         }
         c.grid(v, t, w, h, 0, 0);
         if flat {
+            self.cursor.draw(v, t, c);
             return;
         }
         let text = v.scale >= TEXT_SCALE;
@@ -1181,13 +1211,15 @@ impl Rules for NuriGame {
                 }
             }
         }
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{generate, load};
+    use crate::cursor::press_at;
+    use crate::{generate, key, load};
 
     fn game(w: usize, h: usize, seed: &str) -> NuriGame {
         parse(&generate("nurikabe", &format!("w={w},h={h}"), seed).unwrap()).unwrap()
@@ -1320,6 +1352,20 @@ mod tests {
             click(&mut *game, numbered, w, Button::Left);
             assert!(game.solved());
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = generate("nurikabe", "", "keys").unwrap();
+        let g = parse(&desc).unwrap();
+        let mut game = load("nurikabe", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for i in (0..g.sol.len()).filter(|&i| g.sol[i]) {
+            assert!(!game.solved());
+            press_at(&mut *game, g.w, &mut at, i, key::ENTER);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

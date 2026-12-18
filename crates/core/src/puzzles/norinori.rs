@@ -19,7 +19,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 
 pub struct Norinori;
@@ -78,7 +79,8 @@ impl Puzzle for Norinori {
     fn help(&self) -> &'static str {
         "Shade exactly two cells in every outlined region, so that every shaded cell has exactly one shaded \
          side neighbour. A domino may cross a region border. Click to shade or clear a cell, right-click to \
-         mark it with a dot; drag to repeat. Boards of up to 500 cells (200 if a side \
+         mark it with a dot; drag to repeat. \
+         Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. Boards of up to 500 cells (200 if a side \
          is under 8) have exactly one solution; on larger boards any answer that keeps the rules wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -729,6 +731,7 @@ struct NoriGame {
     wrong_cells: usize,
     /// What the current drag changes, and into what.
     stroke: (u8, u8),
+    cursor: Cursor,
 }
 
 enum NoriMove {
@@ -749,6 +752,7 @@ impl NoriGame {
             wrong_regions: n,
             wrong_cells: 0,
             stroke: (EMPTY, EMPTY),
+            cursor: Cursor::new(w, h),
         }
     }
 
@@ -806,6 +810,15 @@ impl NoriGame {
         old
     }
 
+    fn click(&self, i: usize, button: Button) -> Act<NoriMove> {
+        let mark = match button {
+            Button::Left => FILL,
+            Button::Right => DOT,
+            Button::Middle => return Act::None,
+        };
+        Act::Move(NoriMove::Set(i, if self.val[i] == mark { EMPTY } else { mark }))
+    }
+
     fn paint(&self, x: f32, y: f32) -> Act<NoriMove> {
         match cell_at(x, y, self.w, self.h) {
             Some(i) if self.val[i] == self.stroke.0 && self.stroke.0 != self.stroke.1 => {
@@ -837,17 +850,21 @@ impl Rules for NoriGame {
         match *input {
             Input::Down { x, y, button } => {
                 self.stroke = (EMPTY, EMPTY);
-                let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                let here = self.val[i];
-                let mark = match button {
-                    Button::Left => FILL,
-                    Button::Right => DOT,
-                    Button::Middle => return Act::None,
-                };
-                self.stroke = (here, if here == mark { EMPTY } else { mark });
-                self.paint(x, y)
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                let act = cell.map_or(Act::None, |i| self.click(i, button));
+                // A drag repeats what the press did.
+                if let Act::Move(NoriMove::Set(i, v)) = act {
+                    self.stroke = (self.val[i], v);
+                }
+                act.or_redraw(hidden)
             }
             Input::Drag { x, y, button } if button != Button::Middle => self.paint(x, y),
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             _ => Act::None,
         }
     }
@@ -894,6 +911,7 @@ impl Rules for NoriGame {
         }
         if s > 1 || v.scale < 4.0 {
             c.frame(t, w, h);
+            self.cursor.draw(v, t, c);
             return;
         }
         if v.scale >= 7.0 {
@@ -934,6 +952,7 @@ impl Rules for NoriGame {
                 x += 1;
             }
         }
+        self.cursor.draw(v, t, c);
     }
 }
 
@@ -1020,6 +1039,20 @@ mod tests {
                 assert!(proof.is_empty(), "{w}x{h} {seed}");
             }
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("norinori", "", "keys").unwrap();
+        let mut game = crate::load("norinori", &desc).unwrap();
+        let b = board(8, 8, "norinori/w=8,h=8/keys");
+        game.input(&Input::Key(crate::key::RIGHT));
+        let mut at = 0;
+        for i in (0..64).filter(|&i| b.sol[i]) {
+            assert!(!game.solved());
+            crate::cursor::press_at(&mut *game, 8, &mut at, i, crate::key::ENTER);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
