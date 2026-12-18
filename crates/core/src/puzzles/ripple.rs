@@ -21,8 +21,10 @@ use crate::{
 
 pub struct Ripple;
 
-const MIN_SIDE: usize = 3;
-const MAX_SIDE: usize = 600;
+const MIN_SIDE: usize = 2;
+const MAX_SIDE: usize = 2000;
+/// Cells at most: generating takes about 12 s natively there.
+const MAX_AREA: usize = 500_000;
 const MIN_K: usize = 3;
 const MAX_K: usize = 9;
 /// Up to this many cells, givens are thinned out one by one.
@@ -53,7 +55,7 @@ impl Puzzle for Ripple {
         "Every room of s cells holds the numbers 1 to s. Two equal numbers n in the same row or column need at \
          least n cells between them. Pick a number from the toolbar (or press 1-9), then click cells to write it; \
          click again or right-click to clear, 0 selects the eraser. Clashing numbers are shown in red. Every \
-         puzzle has exactly one solution."
+         puzzle has exactly one solution. A board may have at most 500000 cells."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -73,6 +75,9 @@ impl Puzzle for Ripple {
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, k) = (p.usize("w"), p.usize("h"), p.usize("k"));
+        if w * h > MAX_AREA {
+            return Err(format!("the board may have at most {MAX_AREA} cells"));
+        }
         let (rooms, sol) = build(w, h, k, rng);
         let given = choose_givens(w, h, &rooms, &sol, rng);
 

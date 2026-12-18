@@ -31,7 +31,7 @@ use crate::{
 
 pub struct SlidingBlocks;
 
-const MAX_SIDE: usize = 40;
+const MAX_SIDE: usize = 200;
 /// Up to this many cells the whole position space is searched.
 const EXACT_LANES: usize = 100;
 const EXACT_FREE: usize = 30;
@@ -57,7 +57,7 @@ static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 4, MAX_SIDE as i64, 6),
     ParamSpec::int("h", "Height", 4, MAX_SIDE as i64, 6),
     ParamSpec::choice("style", "Style", &["lanes", "free"], 0),
-    ParamSpec::int("moves", "Moves at least", 4, 60, 12),
+    ParamSpec::int("moves", "Moves at least", 4, 200, 12),
 ];
 
 impl Puzzle for SlidingBlocks {
@@ -121,7 +121,13 @@ impl Puzzle for SlidingBlocks {
         out.var(slides.len() as u64);
         for (b, dir, dist) in slides {
             out.var(b as u64);
-            out.u8(dir << 6 | dist);
+            // A distance past six bits follows on its own, after a zero.
+            if dist < 64 {
+                out.u8(dir << 6 | dist);
+            } else {
+                out.u8(dir << 6);
+                out.var(dist as u64);
+            }
         }
         Ok(out.0)
     }
@@ -887,7 +893,11 @@ impl Blocks {
             let b = r.range(0, n - 1)?;
             let s = r.u8()?;
             tray.cells(b, end[b]).for_each(|c| moving[c] = FREE);
-            for _ in 0..s & 63 {
+            let dist = match s & 63 {
+                0 => r.range(64, MAX_SIDE)?,
+                d => d as usize,
+            };
+            for _ in 0..dist {
                 end[b] = tray.step(&moving, b, end[b], (s >> 6) as usize).ok_or_else(corrupt)?;
             }
             tray.cells(b, end[b]).for_each(|c| moving[c] = b as u16 + 1);

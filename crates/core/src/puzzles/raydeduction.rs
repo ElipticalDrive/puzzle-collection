@@ -14,7 +14,7 @@
 //! as a penalty and its entry shown in the error colour.
 //!
 //! Every ray is traced with a loop of at most 4*w*h steps, and a trace costs
-//! time proportional to its path, so moves stay cheap on boxes up to 60x60.
+//! time proportional to its path, so moves stay cheap on boxes up to 1000x1000.
 
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, Tool,
@@ -23,7 +23,8 @@ use crate::{
 
 pub struct RayDeduction;
 
-const MAX_SIDE: usize = 60;
+const MAX_SIDE: usize = 1000;
+const MAX_RANGE: usize = 100;
 const NONE: u32 = u32::MAX;
 /// Text on a palette colour; dark in both themes.
 const ON_PALETTE: u32 = 0x1B1C1F;
@@ -31,8 +32,8 @@ const ON_PALETTE: u32 = 0x1B1C1F;
 static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 8),
     ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 8),
-    ParamSpec::int("balls", "Balls", 1, 400, 5),
-    ParamSpec::int("range", "Extra balls (up to)", 0, 5, 0),
+    ParamSpec::int("balls", "Balls", 1, (MAX_SIDE * MAX_SIDE / 4) as i64, 5),
+    ParamSpec::int("range", "Extra balls (up to)", 0, MAX_RANGE as i64, 0),
 ];
 
 impl Puzzle for RayDeduction {
@@ -71,7 +72,8 @@ impl Puzzle for RayDeduction {
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let base = p.usize("balls").clamp(1, (w * h / 4).max(1));
-        let range = p.usize("range");
+        // Never more extra balls than the usual most, a quarter of the box.
+        let range = p.usize("range").min((w * h / 4).max(1));
         let count = base + rng.below(range + 1);
         let mut cells: Vec<u32> = (0..(w * h) as u32).collect();
         // Partial shuffle: the first `count` entries are the balls.
@@ -128,7 +130,7 @@ fn parse(desc: &[u8]) -> Result<(usize, usize, usize, usize, Vec<usize>), String
     let w = r.range(3, MAX_SIDE)?;
     let h = r.range(3, MAX_SIDE)?;
     let base = r.range(1, (w * h / 4).max(1))?;
-    let range = r.range(0, 5)?;
+    let range = r.range(0, MAX_RANGE)?;
     let count = r.range(base, base + range)?;
     let mut balls = Vec::with_capacity(count);
     let mut at = 0usize;
@@ -556,7 +558,15 @@ impl Rules for RayGame {
                         0 => {}
                         1 => c.text(cx, cy, 0.55, ink, "H"),
                         2 => c.text(cx, cy, 0.55, ink, "R"),
-                        k => c.num(cx, cy, if k > 11 { 0.45 } else { 0.55 }, ink, k as u64 - 2),
+                        k => {
+                            let size = match k - 2 {
+                                0..=9 => 0.55,
+                                10..=99 => 0.45,
+                                100..=999 => 0.36,
+                                _ => 0.28,
+                            };
+                            c.num(cx, cy, size, ink, u64::from(k - 2))
+                        }
                     }
                     if self.err == p as u32 {
                         c.ring(cx, cy, 0.42, 0.08, t.err);

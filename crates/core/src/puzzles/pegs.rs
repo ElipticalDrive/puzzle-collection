@@ -27,8 +27,8 @@ const PEG_R: f32 = 0.38;
 static BOARDS: [&str; 3] = ["cross", "octagon", "random"];
 
 static SPEC: [ParamSpec; 3] = [
-    ParamSpec::int("w", "Width", 4, MAX_SIDE as i64, 7),
-    ParamSpec::int("h", "Height", 4, MAX_SIDE as i64, 7),
+    ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7),
+    ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7),
     ParamSpec::choice("board", "Board", &BOARDS, 0),
 ];
 
@@ -237,8 +237,8 @@ struct Desc {
 fn parse(desc: &[u8]) -> Result<Desc, String> {
     let bad = || "puzzle description is corrupt".to_string();
     let mut r = Reader::new(desc);
-    let w = r.range(4, MAX_SIDE)?;
-    let h = r.range(4, MAX_SIDE)?;
+    let w = r.range(3, MAX_SIDE)?;
+    let h = r.range(3, MAX_SIDE)?;
     let mut st = Vec::with_capacity(w * h);
     while st.len() < w * h {
         let s = r.u8()?;

@@ -30,8 +30,8 @@ const MARGIN: f32 = 0.5;
 
 static DIFF: [&str; 2] = ["easy", "hard"];
 static SPEC: [ParamSpec; 3] = [
-    ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 8),
-    ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 8),
+    ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 8),
+    ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 8),
     ParamSpec::choice("diff", "Difficulty", &DIFF, 0),
 ];
 
@@ -79,8 +79,8 @@ impl Puzzle for Slants {
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
         let mut r = Reader::new(desc);
-        let w = r.range(3, MAX_SIDE)?;
-        let h = r.range(3, MAX_SIDE)?;
+        let w = r.range(2, MAX_SIDE)?;
+        let h = r.range(2, MAX_SIDE)?;
         let n = w * h;
         let np = (w + 1) * (h + 1);
         let sol_bits = r.take(n.div_ceil(8))?;

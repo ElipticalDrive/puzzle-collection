@@ -28,7 +28,7 @@ const MAX_PIECE: usize = 12;
 const NONE: u32 = u32::MAX;
 
 static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7)];
+    [ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7)];
 
 impl Puzzle for Shikaku {
     fn id(&self) -> &'static str {
@@ -105,8 +105,8 @@ impl Def {
 fn parse(desc: &[u8]) -> Result<(usize, usize, Vec<Def>), String> {
     let bad = || "puzzle description is corrupt".to_string();
     let mut r = Reader::new(desc);
-    let w = r.range(3, MAX_SIDE)?;
-    let h = r.range(3, MAX_SIDE)?;
+    let w = r.range(2, MAX_SIDE)?;
+    let h = r.range(2, MAX_SIDE)?;
     let n = r.range(1, w * h)?;
     let mut defs = Vec::with_capacity(n);
     let mut covered = vec![false; w * h];

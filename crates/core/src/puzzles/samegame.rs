@@ -29,7 +29,7 @@ use crate::{
 
 pub struct SameGame;
 
-const MAX_SIDE: usize = 600;
+const MAX_SIDE: usize = 1000;
 const MAX_COLOURS: usize = 9;
 /// How long a removal (or its undo) is shown.
 const FALL_MS: u32 = 150;
@@ -45,9 +45,9 @@ const MAX_TRIES: usize = 100;
 
 static SOLUBLE: [&str; 2] = ["off", "on"];
 static SPEC: [ParamSpec; 4] = [
-    ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 10),
-    ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 8),
-    ParamSpec::int("c", "Colours", 3, MAX_COLOURS as i64, 3),
+    ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 10),
+    ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 8),
+    ParamSpec::int("c", "Colours", 2, MAX_COLOURS as i64, 3),
     ParamSpec::choice("soluble", "Soluble", &SOLUBLE, 1),
 ];
 
@@ -120,9 +120,9 @@ impl Puzzle for SameGame {
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
         let mut r = Reader::new(desc);
-        let w = r.range(3, MAX_SIDE)?;
-        let h = r.range(3, MAX_SIDE)?;
-        let c = r.range(3, MAX_COLOURS)?;
+        let w = r.range(2, MAX_SIDE)?;
+        let h = r.range(2, MAX_SIDE)?;
+        let c = r.range(2, MAX_COLOURS)?;
         r.range(0, 1)?;
         let n = r.range(1, w)?;
         let mut lens = Vec::with_capacity(n);

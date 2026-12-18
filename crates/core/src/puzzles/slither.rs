@@ -54,7 +54,7 @@ const DETAIL_SCALE: f32 = 5.0;
 const LINE_WIDTH: f32 = 0.11;
 
 static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7)];
+    [ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7)];
 
 impl Puzzle for Slither {
     fn id(&self) -> &'static str {
@@ -603,8 +603,8 @@ pub struct SlitherMove(Vec<(u32, u8)>);
 impl SlitherGame {
     fn from_desc(desc: &[u8]) -> Result<SlitherGame, String> {
         let mut r = Reader::new(desc);
-        let w = r.range(3, MAX_SIDE)?;
-        let h = r.range(3, MAX_SIDE)?;
+        let w = r.range(2, MAX_SIDE)?;
+        let h = r.range(2, MAX_SIDE)?;
         let g = G { w, h };
         let n = g.cells();
         let inside = unpack(r.take(n.div_ceil(8))?, n);
