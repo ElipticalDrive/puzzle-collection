@@ -7,6 +7,7 @@ import { TileView } from './tiles.js';
 import { Icons } from './icons.js';
 import { HistoryList } from './history.js';
 import { KEEP_DESC, aside, firstOf, getSave, keepPending, newestAt, putOver, putSave, putView, unfinished } from './saves.js';
+import { initRecords } from './records.js';
 import { initSync, latest, saved as sendSave, showVersions } from './sync.js';
 import { initUpdate } from './update.js';
 
@@ -17,6 +18,7 @@ const ctx = canvas.getContext('2d', { alpha: false });
 let engine = null;
 /** Paints boards of tiles with small cells. */
 let tileView = null;
+let records = null;
 let catalog = [];
 /** The game on screen: { puzzle, params, seed }. */
 let current = null;
@@ -1043,6 +1045,7 @@ function showGameStatus() {
 function refresh() {
   if (!current) return;
   noticeMove();
+  records.look(current, stroke !== null);
   const flags = engine.flags();
   $('undo').disabled = !flags.canUndo;
   $('redo').disabled = !flags.canRedo;
@@ -1324,6 +1327,7 @@ const SHORTCUTS = [
     does: 'Move the view (without Shift too, if the puzzle has no use for arrows)',
     run: (key) => panArrow(key),
   },
+  { keys: ['p'], button: 'records-button', does: 'Records: what you have solved, and your best', once: true, run: () => records.toggle() },
   { keys: ['c'], button: 'colours', does: 'Colours: change them or show them in grey', once: true, run: () => openColours() },
   { keys: ['['], does: 'Previous tool', run: () => stepTool(-1) },
   { keys: [']'], does: 'Next tool', run: () => stepTool(1) },
@@ -1376,7 +1380,7 @@ function focusBoard() {
 }
 
 function command(name) {
-  engine[name]();
+  records.command(name, engine[name]());
   refresh();
 }
 
@@ -1407,11 +1411,12 @@ function toggleHelp(open = !$('how').open) {
  * to read beside the board while playing.
  */
 function closePopups() {
-  const modal = !$('new-menu').hidden || !$('chooser').hidden || !$('colour-menu').hidden || !$('tree-menu').hidden;
+  const modal = !$('records').hidden || !$('new-menu').hidden || !$('chooser').hidden || !$('colour-menu').hidden || !$('tree-menu').hidden;
   closeColours();
   closeTree();
   closeChooser();
   closeMenu();
+  records?.close();
   $('how').open = false;
   return modal;
 }
@@ -1422,6 +1427,7 @@ function closeAll() {
   closeColours();
   closeTree();
   closeChooser();
+  records?.close();
   $('how').open = false;
   focusBoard();
 }
@@ -1446,7 +1452,7 @@ window.addEventListener('keydown', (e) => {
   }
   if (target && target.closest('input:not([type=color]), select, textarea')) return;
   // In a panel to read or scroll, the arrows and Space are the browser's and the game gets nothing.
-  const reading = target && target.closest('#chooser, #how-text, #colour-menu, #tree-menu');
+  const reading = target && target.closest('#chooser, #how-text, #colour-menu, #tree-menu, #records');
   if (reading && (e.code === 'Space' || e.key.startsWith('Arrow'))) return;
   const onControl = target && target.closest('button, a, summary, input');
 
@@ -1902,7 +1908,7 @@ $('colour-menu').addEventListener('focusout', (e) => {
 // ---------------------------------------------------------------- undo tree
 
 const historyList = new HistoryList($('tree-list'), $('tree-note'), (node) => {
-  engine.goTo(node);
+  records.command('go', engine.goTo(node));
   refresh();
 });
 /** The game and its epoch when the open list was last read. */
@@ -1958,7 +1964,7 @@ $('tree-menu').addEventListener('focusout', (e) => {
 
 // ------------------------------------------------------------------ gestures
 
-const PANELS = '#chooser, #puzzles, #bar, #tools, #new-menu, #colour-menu, #tree-menu, #how-text, #foot';
+const PANELS = '#chooser, #puzzles, #bar, #tools, #new-menu, #colour-menu, #tree-menu, #how-text, #records, #foot';
 const FOCUSABLE = 'button:not(:disabled), a[href], input, select, textarea, summary, [tabindex]';
 
 const focusOn = (element) => element?.focus({ preventScroll: true });
@@ -1978,6 +1984,7 @@ document.addEventListener('pointerdown', (e) => {
   if (!e.target.closest('#chooser, #pick')) closeChooser();
   if (!e.target.closest('#colour-menu, #colours')) closeColours();
   if (!e.target.closest(WITH_TREE)) closeTree();
+  if (!e.target.closest('#records, #records-button')) records?.close();
   const panel = e.target.closest(PANELS);
   if (!panel) return;
   let item = e.target.closest('label')?.control ?? e.target.closest(FOCUSABLE);
@@ -2260,6 +2267,8 @@ window.addEventListener('hashchange', () => {
   start(id, params, seed);
 });
 
+$('records-button').addEventListener('click', () => records.toggle());
+
 labelShortcuts();
 
 // ------------------------------------------------------------------- boot
@@ -2275,7 +2284,7 @@ function pressAll(presses, t) {
       engine.pointer(0, 0, Number(x), Number(y));
       engine.pointer(2, 0, Number(x), Number(y));
     } else if (['undo', 'redo', 'restart', 'solve'].includes(press)) {
-      engine[press]();
+      records.command(press, engine[press]());
     } else if (press) {
       engine.key(KEYS[press] ?? press.codePointAt(0));
     }
@@ -2369,6 +2378,7 @@ async function boot() {
   spawnWorker();
 
   buildChooser();
+  records = initRecords({ catalog, describe, engine: () => engine, playing: () => current?.puzzle.id, closed: focusBoard });
 
   new ResizeObserver(resize).observe(canvas);
   resize();
@@ -2412,6 +2422,8 @@ async function boot() {
     toggleHelp(true);
   } else if (query.get('open') === 'tree') {
     openTree();
+  } else if (query.get('open') === 'records') {
+    records.open();
   } else if (query.get('open') === 'puzzles') {
     openChooser();
   }

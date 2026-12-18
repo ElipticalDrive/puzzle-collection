@@ -1189,7 +1189,64 @@ async def two_tabs(board):
     return "two tabs of one puzzle: the other's moves are taken over and said, a fork keeps both"
 
 
-PARTS = [("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("narrow screens", narrow_screens),
+# The record of Lights Off as the database holds it, or null.
+LIGHTS_RECORD = """new Promise((done) => { indexedDB.open('efpc-records').onsuccess = (e) => {
+  const one = e.target.result.transaction('puzzles').objectStore('puzzles').get('lights');
+  one.onsuccess = () => { e.target.result.close(); done(one.result || null); };
+}; })"""
+
+
+async def records(board):
+    """A game solved by clicks is recorded once; one shown by Solve is not; the panel opens it."""
+    page = board.page
+    await board.open("lights", "w=3,h=3", "records")
+    await board.fitted(3, 3)
+    await board.click(0.5, 0.5)
+    await board.button("undo")
+    # Every set of cells, one click apart from the last: one of them solves it.
+    for i in range(1, 512):
+        bit = (i & -i).bit_length() - 1
+        await board.click(bit % 3 + 0.5, bit // 3 + 0.5)
+        if (await board.status()).startswith("Solved"):
+            break
+    await page.until(f"{LIGHTS_RECORD}.then((r) => r?.solved === 1)", "the solve in the records")
+    kept = await page.js(LIGHTS_RECORD)
+    solve = kept["largest"]
+    check(solve["cells"] == 9 and solve["undos"] == 1 and solve["moves"] > 0 and solve["ms"] > 0 and not solve["solve"],
+          f"the record of the solve: {solve}")
+    await board.button("undo")
+    await board.button("redo")
+    await page.call("Page.reload")
+    await asyncio.sleep(0.3)
+    check(await board.opened(page, "lights", "records"), "the solved game did not come back")
+    await board.open("lights", "w=3,h=3", "records2")
+    await board.button("solve")
+    check((await board.status()).startswith("Solved"), "Solve did not solve")
+    await board.open("masyu", "w=6,h=6,d=1")
+    await board.button("records-button")
+    row = "#records-list a[data-id=lights]"
+    await page.until(f"document.querySelector('{row}') !== null", "the row of Lights Off")
+    text = await page.js(f"document.querySelector('{row}').textContent")
+    again = await page.js(LIGHTS_RECORD)
+    check(again["solved"] == 1 and "Solved1" in text and "3×3" in text, f"after a reload and Solve: {again['solved']}, {text}")
+    await board.shot("records")
+    await page.click(row)
+    await page.until("location.hash.startsWith('#lights/') && document.getElementById('records').hidden",
+                     "the row opens the puzzle")
+    await board.key("p", 80)
+    await page.until(f"document.querySelector('{row}') !== null && !document.getElementById('records').hidden",
+                     "the key p opens the records")
+    await board.button("records-clear")
+    check(await page.js(LIGHTS_RECORD) is not None, "records were cleared without asking")
+    await board.button("records-yes")
+    await page.until("!document.getElementById('records-empty').hidden", "the records empty after clearing")
+    check(await page.js(LIGHTS_RECORD) is None, "a record stayed after clearing")
+    await board.key("Escape", 27)
+    check(await page.js("document.getElementById('records').hidden"), "Escape left the records open")
+    return "a solve by clicks is recorded once, one by Solve is not; the records list it, open it and are cleared on confirmation"
+
+
+PARTS = [("records", records), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("narrow screens", narrow_screens),
          ("turned screen", turned), ("view follows", follows), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),

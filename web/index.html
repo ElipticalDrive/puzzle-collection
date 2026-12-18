@@ -65,6 +65,7 @@
         <button id="colours" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="colour-menu">Colours</button>
         <button id="screenshot" type="button" title="Save a picture of the whole board">Screenshot</button>
         <button id="share" type="button" title="Copy a link to this exact puzzle">Copy link</button>
+        <button id="records-button" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="records">Records</button>
         <button id="theme" type="button" aria-label="Theme" title="Switch between light and dark">◐</button>
       </div>
     </div>
@@ -103,6 +104,21 @@
         </details>
         <p id="account-note" role="status"></p>
       </div>
+    </section>
+
+    <section id="records" role="dialog" aria-labelledby="records-title" tabindex="-1" hidden>
+      <header>
+        <h2 id="records-title">Records</h2>
+        <button id="records-close" type="button" aria-label="Close" title="Close (Esc)">✕</button>
+      </header>
+      <p id="records-totals"></p>
+      <p id="records-empty" hidden>Nothing yet. A puzzle you solve with your own moves is recorded here, on this device: how many you solved of each kind, the largest, the hardest and your best times. Games shown by Solve do not count.</p>
+      <div id="records-head" aria-hidden="true"><span>Puzzle</span><span>Solved</span><span>Largest</span><span>Hardest</span><span>Best time</span><span>Last played</span></div>
+      <div id="records-list"></div>
+      <footer>
+        <button id="records-clear" type="button">Clear records</button>
+        <span id="records-sure" class="group" hidden><span>Clear all records on this device?</span> <button id="records-yes" type="button">Clear them</button> <button id="records-keep" type="button">Keep</button></span>
+      </footer>
     </section>
 
     <div id="tools" role="toolbar" aria-label="Tools" tabindex="-1" hidden></div>
