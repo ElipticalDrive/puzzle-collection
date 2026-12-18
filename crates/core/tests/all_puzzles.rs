@@ -318,13 +318,19 @@ fn saved_games_resume_as_they_were_left() {
 }
 
 /// The puzzles with the shared keyboard cursor (`efpc_core::Cursor`).
-const WITH_CURSOR: [&str; 3] = ["akari", "binairo", "lights"];
+/// One id per line, sorted: workers add lines and the file merges by union.
+#[rustfmt::skip]
+const WITH_CURSOR: &[&str] = &[
+    "akari",
+    "binairo",
+    "lights",
+];
 
 /// The cursor is something to look at: it shows on a key, hides on a press,
 /// is nothing to undo, and a game played with it is saved like any other.
 #[test]
 fn the_keyboard_cursor_is_not_part_of_the_game() {
-    for id in WITH_CURSOR {
+    for &id in WITH_CURSOR {
         let desc = generate(id, "", "cursor").unwrap();
         let mut play = Play::new(id, "", "cursor", &desc).unwrap();
         let start = snapshot(play.game());
