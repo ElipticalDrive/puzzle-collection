@@ -515,6 +515,32 @@ enum MinesMove {
     All(Vec<u8>),
 }
 
+/// Open `from` and, through zeros, everything a click there opens. Cells
+/// are marked shown and listed in `out`; the caller may hide them again.
+fn flood(w: usize, h: usize, mine: &[bool], cnt: &[u8], st: &mut [u8], from: usize, out: &mut Vec<u32>) {
+    if st[from] != HIDDEN {
+        return;
+    }
+    st[from] = SHOWN;
+    let mut next = out.len();
+    out.push(from as u32);
+    let mut nb = [0usize; 8];
+    while next < out.len() {
+        let i = out[next] as usize;
+        next += 1;
+        if mine[i] || cnt[i] != 0 {
+            continue;
+        }
+        let m = around(w, h, i, &mut nb);
+        for &j in &nb[..m] {
+            if st[j] == HIDDEN {
+                st[j] = SHOWN;
+                out.push(j as u32);
+            }
+        }
+    }
+}
+
 impl MinesGame {
     fn new(w: usize, h: usize, start: usize, mine: Vec<bool>) -> MinesGame {
         let cnt = counts(w, h, &mine);
@@ -551,31 +577,9 @@ impl MinesGame {
         }
     }
 
-    /// Open `from` and, through zeros, everything a click there opens. Cells
-    /// are marked shown and listed in `out`; the caller may hide them again.
+    /// See [`flood`].
     fn flood(&mut self, from: usize, out: &mut Vec<u32>) {
-        if self.st[from] != HIDDEN {
-            return;
-        }
-        self.st[from] = SHOWN;
-        let base = out.len();
-        out.push(from as u32);
-        let mut next = base;
-        let mut nb = [0usize; 8];
-        while next < out.len() {
-            let i = out[next] as usize;
-            next += 1;
-            if self.mine[i] || self.cnt[i] != 0 {
-                continue;
-            }
-            let m = around(self.w, self.h, i, &mut nb);
-            for &j in &nb[..m] {
-                if self.st[j] == HIDDEN {
-                    self.st[j] = SHOWN;
-                    out.push(j as u32);
-                }
-            }
-        }
+        flood(self.w, self.h, &self.mine, &self.cnt, &mut self.st, from, out);
     }
 
     /// The move opening the floods from `cells`, if it opens anything.
@@ -698,6 +702,32 @@ impl Rules for MinesGame {
 
     fn solve_move(&self) -> MinesMove {
         MinesMove::All(self.mine.iter().map(|&m| if m { FLAG } else { SHOWN }).collect())
+    }
+
+    /// Wrong flags off, opened mines closed, then the safe cells in as few
+    /// clicks as there are: the zeros first, since each opens its whole area.
+    /// Mines are left as they are, flagged or not.
+    fn solve_steps(&self) -> Option<Vec<MinesMove>> {
+        let mut steps = Vec::new();
+        let mut st = self.st.clone();
+        for (i, s) in st.iter_mut().enumerate() {
+            match (*s, self.mine[i]) {
+                (FLAG, false) => steps.push(MinesMove::Flag(i as u32)),
+                (SHOWN, true) => steps.push(MinesMove::Close(vec![i as u32])),
+                _ => continue,
+            }
+            *s = HIDDEN;
+        }
+        for zeros in [true, false] {
+            for i in 0..st.len() {
+                if st[i] == HIDDEN && !self.mine[i] && (self.cnt[i] == 0) == zeros {
+                    let mut out = Vec::new();
+                    flood(self.w, self.h, &self.mine, &self.cnt, &mut st, i, &mut out);
+                    steps.push(MinesMove::Open(out));
+                }
+            }
+        }
+        Some(steps)
     }
 
     fn status(&self) -> String {
@@ -990,5 +1020,62 @@ mod tests {
         let game = load("mines", &d).unwrap();
         assert!(!game.solved());
         assert!(game.status().starts_with("Mines "));
+    }
+
+    /// Solve adds `steps` entries, which undone give the state it was pressed
+    /// in, and a save made after it comes back as the same game.
+    fn solve_takes(play: &mut crate::Play, desc: &[u8], steps: usize) {
+        let look = |p: &crate::Play| {
+            let mut c = Canvas::default();
+            let (w, h) = p.game().size();
+            p.game().draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 32.0 }, &Theme::LIGHT, &mut c);
+            (format!("{:?}", c.cmds), p.game().status())
+        };
+        let before = look(play);
+        assert!(!play.game().solved() && play.command(crate::Command::Solve) && play.game().solved());
+        let solved = look(play);
+        let mut back = crate::Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+        for p in [play, &mut back] {
+            assert!(p.game().solved() && look(p) == solved);
+            for _ in 0..steps {
+                assert!(look(p) != before && p.command(crate::Command::Undo));
+            }
+            assert!(look(p) == before, "not {steps} steps");
+        }
+    }
+
+    #[test]
+    fn solving_is_a_step_for_each_thing_wrong() {
+        let desc = crate::generate("mines", "w=16,h=16,mines=16", "steps").unwrap();
+        let mut play = crate::Play::new("mines", "w=16,h=16,mines=16", "steps", &desc).unwrap();
+        let (w, h, start, mine) = parse(&desc).unwrap();
+        let cnt = counts(w, h, &mine);
+        // The clicks that open the rest of the board, found by playing them.
+        let mut left = MinesGame::new(w, h, start, mine.clone());
+        let mut clicks = Vec::new();
+        for zeros in [true, false] {
+            for i in (0..w * h).filter(|&i| !mine[i] && (cnt[i] == 0) == zeros) {
+                if let Act::Move(mv) = left.click(i, Button::Left) {
+                    left.apply(mv);
+                    clicks.push(i);
+                }
+            }
+        }
+        assert!(left.solved());
+        let click = |play: &mut crate::Play, i: usize, button| {
+            let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+            assert!(play.input(&Input::Down { x, y, button }));
+            play.input(&Input::Up { x, y, button });
+        };
+        let half = clicks.len() / 2;
+        for &i in &clicks[..half] {
+            click(&mut play, i, Button::Left);
+        }
+        let mines: Vec<usize> = (0..w * h).filter(|&i| mine[i]).collect();
+        click(&mut play, mines[0], Button::Left);
+        click(&mut play, mines[1], Button::Left);
+        click(&mut play, mines[2], Button::Right); // right
+        click(&mut play, clicks[half], Button::Right);
+        solve_takes(&mut play, &desc, 2 + 1 + clicks.len() - half);
     }
 }

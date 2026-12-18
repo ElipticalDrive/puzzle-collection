@@ -1085,6 +1085,42 @@ impl Rules for ArrowGame {
         ops
     }
 
+    /// Along the solution: a step puts right the links into and out of one
+    /// cell, as a right click takes both away. Everything before a link being
+    /// made is right already, so none closes a loop.
+    fn solve_steps(&self) -> Option<Vec<Vec<Op>>> {
+        let (mut succ, mut pred) = (self.succ.clone(), self.pred.clone());
+        let mut steps = Vec::new();
+        let mut k = 1;
+        while k < self.n {
+            if succ[self.order[k] as usize] == self.order[k + 1] {
+                k += 1;
+                continue;
+            }
+            let mut ops = Vec::with_capacity(2);
+            for p in self.order[k..].windows(2).take(2) {
+                let (c, d) = (p[0], p[1]);
+                let (s, q) = (succ[c as usize], pred[d as usize]);
+                if s == d {
+                    continue;
+                }
+                if s != NONE {
+                    ops.push(Op::Unlink(c, s));
+                    pred[s as usize] = NONE;
+                }
+                if q != NONE {
+                    ops.push(Op::Unlink(q, d));
+                    succ[q as usize] = NONE;
+                }
+                ops.push(Op::Link(c, d));
+                (succ[c as usize], pred[d as usize]) = (d, c);
+            }
+            steps.push(ops);
+            k += 2;
+        }
+        Some(steps)
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} of {} links.", self.links, self.n - 1);
         if self.bad > 0 {
@@ -1470,5 +1506,84 @@ mod tests {
         // Swap two directions: the path no longer follows the arrows.
         desc[2] = desc[2].rotate_left(4) ^ 0x11;
         let _ = parse(&desc);
+    }
+
+    /// Solve adds `steps` entries, which undone give the state it was pressed
+    /// in, and a save made after it comes back as the same game.
+    fn solve_takes(play: &mut crate::Play, desc: &[u8], steps: usize) {
+        let look = |p: &crate::Play| {
+            let mut c = Canvas::default();
+            let (w, h) = p.game().size();
+            p.game().draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 32.0 }, &Theme::LIGHT, &mut c);
+            (format!("{:?}", c.cmds), p.game().status())
+        };
+        let before = look(play);
+        assert!(!play.game().solved() && play.command(crate::Command::Solve) && play.game().solved());
+        let solved = look(play);
+        let mut back = crate::Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+        for p in [play, &mut back] {
+            assert!(p.game().solved() && look(p) == solved);
+            for _ in 0..steps {
+                assert!(look(p) != before && p.command(crate::Command::Undo));
+            }
+            assert!(look(p) == before, "not {steps} steps");
+        }
+    }
+
+    #[test]
+    fn solving_is_a_step_for_each_cell_linked_wrong() {
+        let desc = crate::generate("arrowpath", "w=8,h=8,ends=anywhere", "steps").unwrap();
+        let mut play = crate::Play::new("arrowpath", "w=8,h=8,ends=anywhere", "steps", &desc).unwrap();
+        assert!(play.command(crate::Command::Solve));
+        let g = ArrowGame::new(parse(&desc).unwrap());
+        let mut click = |k: usize, button| {
+            let (x, y) = at(8, g.order[k]);
+            assert!(play.input(&Input::Down { x, y, button }));
+            play.input(&Input::Up { x, y, button });
+        };
+        // Both links of two cells, and the only one of the last.
+        for k in [5, 20, 64] {
+            click(k, Button::Right);
+        }
+        // A wrong link from a cell in between, in place of its right one.
+        let (k, d) = (30..60)
+            .find_map(|k| {
+                let c = g.order[k] as usize;
+                ray(8, 8, c, g.dir[c]).find(|&d| g.sol[d] as usize > k + 2 && g.sol[d] < 63).map(|d| (k, d))
+            })
+            .unwrap();
+        let ((x, y), (to_x, to_y)) = (at(8, g.order[k]), at(8, d as u32));
+        play.input(&Input::Down { x, y, button: Button::Left });
+        assert!(play.input(&Input::Up { x: to_x, y: to_y, button: Button::Left }));
+        // That also took away the link into `d`: two separate places.
+        solve_takes(&mut play, &desc, 3 + 2);
+    }
+
+    /// From any links whatever, on a board with more than one solution too.
+    #[test]
+    fn the_steps_close_no_loops() {
+        for seed in 0..60 {
+            let desc = crate::generate("arrowpath", "w=7,h=7,ends=anywhere", &seed.to_string()).unwrap();
+            let mut g = ArrowGame::new(parse(&desc).unwrap());
+            let mut rng = Rng::new(seed);
+            for _ in 0..150 {
+                let c = rng.below(49);
+                let ahead: Vec<usize> = ray(7, 7, c, g.dir[c]).collect();
+                if !ahead.is_empty()
+                    && let Some(ops) = g.link_ops(c, ahead[rng.below(ahead.len())])
+                {
+                    g.apply(ops);
+                }
+            }
+            for ops in g.solve_steps().unwrap() {
+                for op in ops {
+                    if let Op::Link(c, d) = op {
+                        assert!(g.slot[c as usize] != g.slot[d as usize], "seed {seed}");
+                    }
+                    g.apply(vec![op]);
+                }
+            }
+            assert!(g.solved() && (1..49).all(|k| g.succ[g.order[k] as usize] == g.order[k + 1]), "seed {seed}");
+        }
     }
 }

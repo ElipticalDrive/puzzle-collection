@@ -62,7 +62,8 @@ impl Puzzle for KnightsTour {
          step back. Dots mark where it can go next (zoomed in, with the number of ways onward from there). Ringed \
          numbers must be visited at exactly that move. In a closed tour the last square must be a knight's move \
          from the first. Any tour that obeys these rules wins, at every size. Sizes without a tour are enlarged, \
-         boards 3 or 4 wide are at most 50 long, and there may be fewer holes than asked for."
+         boards 3 or 4 wide are at most 50 long, and there may be fewer holes than asked for. \
+         Solve steps back to where your path leaves the tour it knows, and goes on along that one."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -704,6 +705,13 @@ impl Rules for KnightGame {
         Move::All(self.sol.clone())
     }
 
+    /// Back to where the path leaves the known tour, and on along that.
+    fn solve_steps(&self) -> Option<Vec<Move>> {
+        let same = self.path.iter().zip(&self.sol).take_while(|(a, b)| a == b).count();
+        let back = (same..self.path.len()).map(|_| Move::Retract);
+        Some(back.chain(self.sol[same..].iter().map(|&s| Move::Advance(s))).collect())
+    }
+
     fn status(&self) -> String {
         let count = format!("{} of {} squares", self.path.len(), self.way_at.len());
         if self.solved() {
@@ -996,5 +1004,59 @@ mod tests {
         let mut c = Canvas::default();
         game.draw(&View { x0: 0.0, y0: 0.0, x1: 200.0, y1: 150.0, scale: 0.5 }, &Theme::LIGHT, &mut c);
         assert!(c.cmds.len() < 6 * 200);
+    }
+
+    /// Solve adds `steps` entries, which undone give the state it was pressed
+    /// in, and a save made after it comes back as the same game.
+    fn solve_takes(play: &mut crate::Play, desc: &[u8], steps: usize) {
+        let look = |p: &crate::Play| {
+            let mut c = Canvas::default();
+            let (w, h) = p.game().size();
+            p.game().draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 32.0 }, &Theme::LIGHT, &mut c);
+            (format!("{:?}", c.cmds), p.game().status())
+        };
+        let before = look(play);
+        assert!(!play.game().solved() && play.command(crate::Command::Solve) && play.game().solved());
+        let solved = look(play);
+        let mut back = crate::Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+        for p in [play, &mut back] {
+            assert!(p.game().solved() && look(p) == solved);
+            for _ in 0..steps {
+                assert!(look(p) != before && p.command(crate::Command::Undo));
+            }
+            assert!(look(p) == before, "not {steps} steps");
+        }
+    }
+
+    #[test]
+    fn solving_steps_back_to_the_known_tour() {
+        let desc = crate::generate("knightstour", "w=8,h=8", "steps").unwrap();
+        let mut play = crate::Play::new("knightstour", "w=8,h=8", "steps", &desc).unwrap();
+        let mut g = parse(&desc).unwrap();
+        let go = |play: &mut crate::Play, g: &mut KnightGame, s: usize| {
+            let (x, y) = ((s % 8) as f32 + 0.5, (s / 8) as f32 + 0.5);
+            assert!(play.input(&Input::Down { x, y, button: Button::Left }));
+            play.input(&Input::Up { x, y, button: Button::Left });
+            g.apply(Move::Advance(s as u32));
+        };
+        let mut same = 1;
+        let mut wrong = 0;
+        while wrong < 3 {
+            let next = (0..8).filter_map(|d| jump(g.current(), d, 8, 8)).filter(|&s| g.legal(s));
+            let off = next.into_iter().find(|&s| s != g.sol[g.path.len()] as usize);
+            match off {
+                Some(s) if same >= 20 => {
+                    go(&mut play, &mut g, s);
+                    wrong += 1;
+                }
+                _ => {
+                    assert!(wrong == 0, "a dead end");
+                    let s = g.sol[same] as usize;
+                    go(&mut play, &mut g, s);
+                    same += 1;
+                }
+            }
+        }
+        solve_takes(&mut play, &desc, wrong + 64 - same);
     }
 }

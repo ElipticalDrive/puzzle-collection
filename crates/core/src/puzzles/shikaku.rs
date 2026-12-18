@@ -710,6 +710,21 @@ impl Rules for ShikakuGame {
         Mv::All(self.solution.clone())
     }
 
+    /// Each rectangle of the solution that is missing, in place of those in
+    /// its way. They cover the board, so nothing wrong is left.
+    fn solve_steps(&self) -> Option<Vec<Mv>> {
+        let mut gone = vec![false; self.slots.len()];
+        let mut steps = Vec::new();
+        for s in self.solution.iter().flatten() {
+            let (x, y, w, h) = (s.x as usize, s.y as usize, s.w as usize, s.h as usize);
+            let Some(Mv::Edit { mut remove, add }) = self.place(x, y, x + w - 1, y + h - 1) else { continue };
+            remove.retain(|&id| !std::mem::replace(&mut gone[id as usize], true));
+            let id = (self.slots.len() + steps.len()) as u32;
+            steps.push(Mv::Edit { remove, add: vec![(id, add[0].1)] });
+        }
+        Some(steps)
+    }
+
     fn status(&self) -> String {
         format!("{} of {} cells in finished rectangles.", self.right_cells, self.w * self.h)
     }
@@ -1017,5 +1032,47 @@ mod tests {
         assert_eq!((w, h), (400, 300));
         assert!(defs.len() > 10_000);
         crate::work::within(done, 2, 400 * 300);
+    }
+
+    /// Solve adds `steps` entries, which undone give the state it was pressed
+    /// in, and a save made after it comes back as the same game.
+    fn solve_takes(play: &mut crate::Play, desc: &[u8], steps: usize) {
+        let look = |p: &crate::Play| {
+            let mut c = Canvas::default();
+            let (w, h) = p.game().size();
+            p.game().draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 32.0 }, &Theme::LIGHT, &mut c);
+            (format!("{:?}", c.cmds), p.game().status())
+        };
+        let before = look(play);
+        assert!(!play.game().solved() && play.command(crate::Command::Solve) && play.game().solved());
+        let solved = look(play);
+        let mut back = crate::Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+        for p in [play, &mut back] {
+            assert!(p.game().solved() && look(p) == solved);
+            for _ in 0..steps {
+                assert!(look(p) != before && p.command(crate::Command::Undo));
+            }
+            assert!(look(p) == before, "not {steps} steps");
+        }
+    }
+
+    #[test]
+    fn solving_is_a_step_for_each_rectangle_missing() {
+        let desc = crate::generate("shikaku", "w=10,h=8", "steps").unwrap();
+        let mut play = crate::Play::new("shikaku", "w=10,h=8", "steps", &desc).unwrap();
+        let (_, _, defs) = parse(&desc).unwrap();
+        let mut drag = |x: usize, y: usize, w: usize, h: usize| {
+            let button = Button::Left;
+            play.input(&Input::Down { x: x as f32 + 0.5, y: y as f32 + 0.5, button });
+            play.input(&Input::Up { x: (x + w) as f32 - 0.5, y: (y + h) as f32 - 0.5, button });
+        };
+        for d in &defs {
+            drag(d.x as usize, d.y as usize, d.w as usize, d.h as usize);
+        }
+        // Two wrong ones, over a corner of the board each.
+        drag(0, 0, 3, 3);
+        drag(6, 5, 4, 3);
+        let hit = |d: &&Def| (d.x < 3 && d.y < 3) || (d.x + d.w > 6 && d.y + d.h > 5);
+        solve_takes(&mut play, &desc, defs.iter().filter(hit).count());
     }
 }

@@ -25,6 +25,9 @@ pub struct Gems;
 const MAX_SIDE: usize = 1000;
 /// Total search steps allowed when building the stored route.
 const ROUTE_BUDGET: u64 = 400_000_000;
+/// The same for a way found when solving: half as much again as 1000x700
+/// takes. Saved games replay it, so it never changes.
+const SOLVE_BUDGET: u64 = 80_000_000;
 
 const BLANK: u8 = 0;
 const WALL: u8 = 1;
@@ -53,7 +56,8 @@ impl Puzzle for Gems {
         "The ball slides in a straight line (eight directions) until it is stopped before a wall, stops on a ring, \
          or runs onto a mine, which loses until you undo. Gems are collected by passing over them. Click a square \
          to slide towards it, or use the arrow keys and the digits 1-9 as a compass. Every gem can be collected \
-         and the ball can always return; any way of collecting them all wins."
+         and the ball can always return; any way of collecting them all wins. \
+         Solve goes on from where the ball is, always to the nearest gem; its way is not proven shortest."
     }
     fn animated(&self) -> bool {
         true
@@ -179,28 +183,10 @@ fn slide(cells: &[u8], w: usize, h: usize, pos: usize, d: usize, mut visit: impl
     ((y as usize) * w + x as usize, len, false)
 }
 
-/// One try at a board: cells, start and (maybe) a route.
-fn attempt(w: usize, h: usize, min_gems: usize, rng: &mut Rng) -> Option<(Vec<u8>, usize, Option<Vec<u8>>)> {
+/// The resting squares reachable from `start`, and for each whether the ball
+/// can get back from there.
+fn component(cells: &[u8], w: usize, h: usize, start: usize) -> (Vec<u32>, Vec<bool>) {
     let n = w * h;
-    let mut cells: Vec<u8> = (0..n)
-        .map(|_| match rng.below(100) {
-            0..24 => BLANK,
-            24..43 => WALL,
-            43..62 => STOP,
-            62..81 => MINE,
-            _ => GEM,
-        })
-        .collect();
-    let mut start = None;
-    for _ in 0..200 {
-        let i = rng.below(n);
-        if cells[i] == STOP {
-            start = Some(i);
-            break;
-        }
-    }
-    let start = start?;
-
     // Forward: the graph of resting squares reachable from the start.
     let mut id = vec![u32::MAX; n];
     let mut nodes: Vec<u32> = vec![start as u32];
@@ -210,7 +196,7 @@ fn attempt(w: usize, h: usize, min_gems: usize, rng: &mut Rng) -> Option<(Vec<u8
     let mut i = 0;
     while i < nodes.len() {
         for d in 0..8 {
-            let (e, len, mine) = slide(&cells, w, h, nodes[i] as usize, d, |_| {});
+            let (e, len, mine) = slide(cells, w, h, nodes[i] as usize, d, |_| {});
             if len == 0 || mine {
                 continue;
             }
@@ -251,6 +237,32 @@ fn attempt(w: usize, h: usize, min_gems: usize, rng: &mut Rng) -> Option<(Vec<u8
             }
         }
     }
+    (nodes, back)
+}
+
+/// One try at a board: cells, start and (maybe) a route.
+fn attempt(w: usize, h: usize, min_gems: usize, rng: &mut Rng) -> Option<(Vec<u8>, usize, Option<Vec<u8>>)> {
+    let n = w * h;
+    let mut cells: Vec<u8> = (0..n)
+        .map(|_| match rng.below(100) {
+            0..24 => BLANK,
+            24..43 => WALL,
+            43..62 => STOP,
+            62..81 => MINE,
+            _ => GEM,
+        })
+        .collect();
+    let mut start = None;
+    for _ in 0..200 {
+        let i = rng.below(n);
+        if cells[i] == STOP {
+            start = Some(i);
+            break;
+        }
+    }
+    let start = start?;
+
+    let (nodes, back) = component(&cells, w, h, start);
     let mut inc = vec![false; n];
     for (k, &c) in nodes.iter().enumerate() {
         inc[c as usize] = back[k];
@@ -282,12 +294,20 @@ fn attempt(w: usize, h: usize, min_gems: usize, rng: &mut Rng) -> Option<(Vec<u8
     if gems < min_gems {
         return None;
     }
-    let route = build_route(&cells, w, h, start, &inc, gems);
+    let route = build_route(&cells, w, h, start, &inc, gems, ROUTE_BUDGET);
     Some((cells, start, route))
 }
 
-/// Greedy route collecting every gem, or `None` if the search budget runs out.
-fn build_route(cells: &[u8], w: usize, h: usize, start: usize, inc: &[bool], mut left: usize) -> Option<Vec<u8>> {
+/// Greedy route collecting every gem, or `None` if the search takes more than `budget` steps.
+fn build_route(
+    cells: &[u8],
+    w: usize,
+    h: usize,
+    start: usize,
+    inc: &[bool],
+    mut left: usize,
+    budget: u64,
+) -> Option<Vec<u8>> {
     let n = w * h;
     let mut work = cells.to_vec();
     let mut stamp = vec![0u32; n];
@@ -297,7 +317,7 @@ fn build_route(cells: &[u8], w: usize, h: usize, start: usize, inc: &[bool], mut
     let mut route: Vec<u8> = Vec::new();
     let mut cur = start;
     let mut t = 0u32;
-    let mut budget = 0u64;
+    let mut spent = 0u64;
     while left > 0 {
         t += 1;
         queue.clear();
@@ -311,7 +331,7 @@ fn build_route(cells: &[u8], w: usize, h: usize, start: usize, inc: &[bool], mut
             for d in 0..8 {
                 let mut has = false;
                 let (e, len, mine) = slide(&work, w, h, u, d, |q| has |= work[q] == GEM);
-                budget += 1 + len as u64;
+                spent += 1 + len as u64;
                 if len == 0 || mine || !inc[e] {
                     continue;
                 }
@@ -326,7 +346,7 @@ fn build_route(cells: &[u8], w: usize, h: usize, start: usize, inc: &[bool], mut
                     queue.push(e as u32);
                 }
             }
-            if budget > ROUTE_BUDGET {
+            if spent > budget {
                 return None;
             }
         }
@@ -618,6 +638,50 @@ impl Rules for GemsGame {
         Mv::Set { pos: pos as u32, dead: false, put: Vec::new(), take, dmoves: 0 }
     }
 
+    /// Back from a mine to where that slide began, then always to the nearest
+    /// gem. A ball that has no way back to the start is put there first.
+    fn solve_steps(&self) -> Option<Vec<Mv>> {
+        let mut work = self.cells.clone();
+        let (mut ball, mut left) = (self.ball, self.left);
+        let mut steps = Vec::new();
+        let set = |pos: usize, put: Vec<u32>, dmoves: i32| Mv::Set {
+            pos: pos as u32,
+            dead: false,
+            put,
+            take: Vec::new(),
+            dmoves,
+        };
+        if self.dead {
+            match &self.run {
+                Some(run) => {
+                    for &q in &run.gone {
+                        work[q as usize] = GEM;
+                    }
+                    (ball, left) = (run.from, left + run.gone.len());
+                    steps.push(set(ball, run.gone.clone(), -1));
+                }
+                None => {
+                    ball = self.start;
+                    steps.push(set(ball, Vec::new(), 0));
+                }
+            }
+        }
+        if left > 0 {
+            let mut inc = vec![false; work.len()];
+            let (nodes, back) = component(&work, self.w, self.h, self.start);
+            for (&c, &b) in nodes.iter().zip(&back) {
+                inc[c as usize] = b;
+            }
+            if !inc[ball] {
+                ball = self.start;
+                steps.push(set(ball, Vec::new(), 0));
+            }
+            let route = build_route(&work, self.w, self.h, ball, &inc, left, SOLVE_BUDGET)?;
+            steps.extend(route.into_iter().map(Mv::Slide));
+        }
+        Some(steps)
+    }
+
     fn draw(&self, view: &View, theme: &Theme, canvas: &mut Canvas) {
         self.paint(view, theme, canvas, None);
     }
@@ -793,5 +857,84 @@ mod tests {
         let (_, _, _, _, route) = parse(&desc).unwrap();
         eprintln!("1000x700: {:?}, route {:?}", t.elapsed(), route.map(|r| r.len()));
         assert!(load("gems", &desc).is_ok());
+    }
+
+    /// Solve adds `steps` entries, which undone give the state it was pressed
+    /// in, and a save made after it comes back as the same game.
+    fn solve_takes(play: &mut crate::Play, desc: &[u8], steps: usize) {
+        let look = |p: &crate::Play| {
+            let mut c = Canvas::default();
+            let (w, h) = p.game().size();
+            p.game().draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 32.0 }, &Theme::LIGHT, &mut c);
+            (format!("{:?}", c.cmds), p.game().status())
+        };
+        let before = look(play);
+        assert!(!play.game().solved() && play.command(crate::Command::Solve) && play.game().solved());
+        let solved = look(play);
+        let mut back = crate::Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+        for p in [play, &mut back] {
+            assert!(p.game().solved() && look(p) == solved);
+            for _ in 0..steps {
+                assert!(look(p) != before && p.command(crate::Command::Undo));
+            }
+            assert!(look(p) == before, "not {steps} steps");
+        }
+    }
+
+    #[test]
+    fn solving_goes_on_from_the_ball() {
+        for seed in 0..20 {
+            let seed = seed.to_string();
+            let desc = crate::generate("gems", "w=15,h=12", &seed).unwrap();
+            let mut play = crate::Play::new("gems", "w=15,h=12", &seed, &desc).unwrap();
+            let (w, h, cells, start, _) = parse(&desc).unwrap();
+            let mut g = GemsGame::new(w, h, cells, start);
+            let mut rng = Rng::new(7);
+            for _ in 0..200 {
+                let d = rng.below(8);
+                let (e, len, _) = slide(&g.cells, w, h, g.ball, d, |_| {});
+                // Into a mine only as the last move.
+                if len == 0 || (g.cells[e] == MINE && g.moves < 8) {
+                    continue;
+                }
+                assert!(play.input(&Input::Key(DIGITS[d] as u32)));
+                g.apply(Mv::Slide(d as u8));
+                if g.dead || g.solved() {
+                    break;
+                }
+            }
+            if g.solved() {
+                continue;
+            }
+            // The way is slides by the rules, after at most a step back
+            // from the mine and one to the start.
+            let steps = g.solve_steps().unwrap();
+            let count = steps.len();
+            let mut placed = 0;
+            for mv in steps {
+                match mv {
+                    Mv::Slide(d) => assert!(matches!(g.try_slide(d), Act::Move(_))),
+                    Mv::Set { .. } => placed += 1,
+                }
+                g.apply(mv);
+                assert!(!g.dead);
+            }
+            assert!(g.solved() && placed <= 2, "seed {seed}");
+            solve_takes(&mut play, &desc, count);
+        }
+    }
+
+    #[test]
+    fn solving_steps_back_from_a_mine() {
+        // One slide down-right onto the mine; from the start one right wins.
+        let mut g = board(&["#######", "#@..*o#", "#.....#", "#..x..#", "#######"]);
+        press(&mut g, '3').unwrap();
+        assert!(g.dead);
+        let steps = g.solve_steps().unwrap();
+        assert_eq!(steps.len(), 2);
+        for mv in steps {
+            g.apply(mv);
+        }
+        assert!(g.solved() && g.moves == 1);
     }
 }

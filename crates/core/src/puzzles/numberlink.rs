@@ -1125,6 +1125,73 @@ impl Rules for LinkGame {
         (0..self.sol.len()).filter(|&c| self.sol[c] != self.state[c]).map(|c| (c as u32, self.sol[c])).collect()
     }
 
+    /// A step draws the path of one pair, cutting what is in its way.
+    fn solve_steps(&self) -> Option<Vec<LinkMove>> {
+        let pairs = self.ends.len();
+        // The cells of each pair's path in the solution: `cells[from[p]..from[p + 1]]`.
+        let mut from = vec![0usize; pairs + 2];
+        let path_of = |c: usize| (self.sol[c] >> OWN) as usize;
+        for c in (0..self.sol.len()).filter(|&c| path_of(c) != 0) {
+            from[path_of(c) + 1] += 1;
+        }
+        for p in 1..from.len() {
+            from[p] += from[p - 1];
+        }
+        let mut cells = vec![0u32; from[pairs + 1]];
+        for c in (0..self.sol.len()).filter(|&c| path_of(c) != 0) {
+            cells[from[path_of(c)]] = c as u32;
+            from[path_of(c)] += 1;
+        }
+        // Filling moved each start to the next pair's.
+        let path = |p: usize| &cells[from[p - 1]..from[p]];
+
+        let wrong = |p: usize| path(p).iter().any(|&c| self.state[c as usize] != self.sol[c as usize]);
+        let joined = |p: usize| self.state[self.ends[p - 1][0] as usize] & JOINED != 0;
+        // Where cells may stay empty a pair joined another way is right too,
+        // unless a path to be drawn needs its cells.
+        let mut redraw: Vec<bool> = (0..=pairs).map(|p| p > 0 && wrong(p) && (self.fill || !joined(p))).collect();
+        let mut todo: Vec<usize> = (1..=pairs).filter(|&p| redraw[p]).collect();
+        while let Some(p) = todo.pop() {
+            for &c in path(p) {
+                let other = self.own(c as usize) as usize;
+                if other != 0 && other != p && !std::mem::replace(&mut redraw[other], true) {
+                    todo.push(other);
+                }
+            }
+        }
+
+        let mut g = LinkGame {
+            ends: self.ends.clone(),
+            sol: Vec::new(),
+            state: self.state.clone(),
+            stroke: None,
+            cursor: Cursor::new(self.w, self.h),
+            held: None,
+            log: Vec::new(),
+            ..*self
+        };
+        let mut steps = Vec::new();
+        for p in (1..=pairs).filter(|&p| redraw[p]) {
+            for e in g.ends_of(p as u32) {
+                g.shorten(e, e);
+            }
+            for &c in path(p) {
+                let c = c as usize;
+                if g.own(c) != 0 && g.own(c) != p as u32 {
+                    g.cut_out(c);
+                }
+                g.set(c, self.sol[c]);
+            }
+            // The oldest state of each cell is the one before the step.
+            let mut log = std::mem::take(&mut g.log);
+            log.sort_by_key(|e| e.0);
+            log.dedup_by_key(|e| e.0);
+            let changed = log.iter().filter(|&&(c, old)| g.state[c as usize] != old);
+            steps.push(changed.map(|&(c, _)| (c, g.state[c as usize])).collect());
+        }
+        Some(steps)
+    }
+
     fn status(&self) -> String {
         format!("{} of {} pairs joined, {} of {} cells used", self.joined, self.ends.len(), self.used, self.w * self.h)
     }
@@ -1449,5 +1516,73 @@ mod tests {
             drag(&mut s, 1000, p);
         }
         assert!(s.status().starts_with(&format!("{} of", paths.len().div_ceil(1000))));
+    }
+
+    /// Solve adds `steps` entries, which undone give the state it was pressed
+    /// in, and a save made after it comes back as the same game.
+    fn solve_takes(play: &mut crate::Play, desc: &[u8], steps: usize) {
+        let look = |p: &crate::Play| {
+            let mut c = Canvas::default();
+            let (w, h) = p.game().size();
+            p.game().draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 32.0 }, &Theme::LIGHT, &mut c);
+            (format!("{:?}", c.cmds), p.game().status())
+        };
+        let before = look(play);
+        assert!(!play.game().solved() && play.command(crate::Command::Solve) && play.game().solved());
+        let solved = look(play);
+        let mut back = crate::Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+        for p in [play, &mut back] {
+            assert!(p.game().solved() && look(p) == solved);
+            for _ in 0..steps {
+                assert!(look(p) != before && p.command(crate::Command::Undo));
+            }
+            assert!(look(p) == before, "not {steps} steps");
+        }
+    }
+
+    /// Three paths cleared, one of them begun again.
+    #[test]
+    fn solving_is_a_step_for_each_path_wrong() {
+        for fill in ["on", "off"] {
+            let params = text(12, 12, fill);
+            let desc = crate::generate("numberlink", &params, "steps").unwrap();
+            let mut play = crate::Play::new("numberlink", &params, "steps", &desc).unwrap();
+            assert!(play.command(crate::Command::Solve));
+            let g = parse(&desc).unwrap();
+            let paths = paths(&g);
+            let mut press = |c: usize, button| {
+                let (x, y) = centre(12, c);
+                assert!(play.input(&Input::Down { x, y, button }));
+                play.input(&Input::Up { x, y, button });
+            };
+            for p in [0, 1, 3] {
+                press(paths[p][0], Button::Right);
+            }
+            // Draw part of one again, which is still one thing wrong.
+            let (x, y) = centre(12, paths[1][0]);
+            play.input(&Input::Down { x, y, button: Button::Left });
+            let (x, y) = centre(12, paths[1][1]);
+            assert!(play.input(&Input::Drag { x, y, button: Button::Left }));
+            play.input(&Input::Up { x, y, button: Button::Left });
+            solve_takes(&mut play, &desc, 3);
+        }
+    }
+
+    /// 5 wide, 3 high, cells may stay empty: only pair 1 joined.
+    #[test]
+    fn a_pair_joined_another_way_stays() {
+        let mut g = rows();
+        g.fill = false;
+        let all = g.solve_move();
+        g.apply(all);
+        for c in [5, 10] {
+            let Act::Move(mv) = g.click(c, Button::Right) else { panic!("nothing cleared") };
+            g.apply(mv);
+        }
+        // Take pair 1's solution for another way than the one drawn.
+        g.sol[2] ^= LINKS;
+        assert_eq!(g.solve_steps().unwrap().len(), 2);
+        g.fill = true;
+        assert_eq!(g.solve_steps().unwrap().len(), 3);
     }
 }
