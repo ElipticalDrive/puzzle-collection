@@ -30,12 +30,14 @@
 //! coloured with them, but need not use or require them all.
 
 use crate::cursor::frame;
-use crate::draw::colour as colour_of;
+use crate::draw::{colour as colour_of, tint};
 use crate::game::cell_at;
+use crate::save::{NEW_DRAGS, OLD_DRAGS};
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
     Tool, View, Writer, key,
 };
+use std::collections::HashSet;
 
 pub struct Map;
 
@@ -44,6 +46,9 @@ fn most_regions(w: usize, h: usize) -> usize {
     w * h / 2
 }
 
+const FADE_MS: u32 = 100;
+/// No colour: of a region the last move did not change.
+const KEPT: u8 = u8::MAX;
 const MAX_SIDE: usize = 3000;
 const MAX_COLOURS: usize = 64;
 /// Above this many colours some look alike, so coloured regions show numbers.
@@ -81,7 +86,8 @@ impl Puzzle for Map {
         "Pick a colour from the toolbar (press 1-9 for the first nine, [ and ] to step through all of them), \
          then click a region to paint it. \
          Click it again, or right-click it, to clear it. Drag from a coloured region to copy its colour onto \
-         the regions you pass; drag from an empty one to clear them. Dotted regions are given and cannot change. \
+         the regions you pass; drag from an empty one to clear them. A drag shows what it will change in stripes \
+         and changes it when you let go; to call it off, drag back into the region you began in and let go there. Dotted regions are given and cannot change. \
          With Borders set to 2, borders also run diagonally. Regions that only touch at a corner \
          are not neighbours. \
          With 3 or 4 colours there is exactly one solution; with more, any proper colouring wins. \
@@ -93,6 +99,9 @@ impl Puzzle for Map {
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
+    }
+    fn animated(&self) -> bool {
+        true
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
@@ -218,6 +227,10 @@ fn parse(desc: &[u8]) -> Result<MapGame, String> {
         blank: 0,
         tool: 0,
         press: None,
+        at_once: false,
+        marked: false,
+        faded: Vec::new(),
+        had: vec![KEPT; n],
         cursor,
     };
     game.recount();
@@ -818,6 +831,15 @@ struct MapGame {
     tool: usize,
     /// The button held on the board.
     press: Option<Press>,
+    /// A drag changes the board as it goes, as in journals written before
+    /// drags waited for the release (see `save::NEW_DRAGS`).
+    at_once: bool,
+    /// The journal has been told that its drags wait.
+    marked: bool,
+    /// The regions the last move changed, with the colours they had.
+    faded: Vec<u32>,
+    /// By region: the colour it had before the last move, or [`KEPT`].
+    had: Vec<u8>,
     cursor: Cursor,
 }
 
@@ -828,8 +850,22 @@ struct Press {
     colour: u8,
     /// Where the pointer was last.
     last: (f32, f32),
-    /// Left button only: no other region entered yet, so a release here is a click.
-    click: bool,
+    /// No other region entered yet.
+    stayed: bool,
+    /// The regions a release will set to `colour`, in the order passed.
+    held: Vec<u32>,
+    /// The same regions, to look up.
+    seen: HashSet<u32>,
+}
+
+impl Press {
+    fn hold(&mut self, r: u32) -> bool {
+        let new = self.seen.insert(r);
+        if new {
+            self.held.push(r);
+        }
+        new
+    }
 }
 
 enum MapMove {
@@ -863,8 +899,8 @@ impl MapGame {
         if self.takes(r, colour) { Act::Move(MapMove::Set(r, colour)) } else { Act::None }
     }
 
-    /// Paint every region on the straight way of the pointer from where it was
-    /// to (x, y): a fast drag reports points that lie regions apart.
+    /// Take up every region on the straight way of the pointer from where it was
+    /// to (x, y), to paint at once or to hold for the release: a fast drag reports points that lie regions apart.
     fn drag_to(&mut self, x: f32, y: f32) -> Act<MapMove> {
         let Some(mut p) = self.press.take() else { return Act::None };
         let (fx, fy) = std::mem::replace(&mut p.last, (x, y));
@@ -879,6 +915,7 @@ impl MapGame {
         let steps = ((tx - cx).abs() + (ty - cy).abs()).min(4 * (self.w + self.h) as i64);
         let mut painted: Vec<(u32, u8)> = Vec::new();
         let mut entered = 0.0;
+        let mut more = false;
         for _ in 0..=steps {
             let across = cx != tx && (cy == ty || at_x <= at_y);
             let left = if (cx, cy) == (tx, ty) {
@@ -900,8 +937,13 @@ impl MapGame {
                 let (first, last) = (tile(entered), tile(left));
                 for t in [first, last].into_iter().take(1 + (first != last) as usize) {
                     let r = self.cells[t];
-                    p.click &= r == p.region;
-                    if self.takes(r, p.colour) && painted.last().is_none_or(|&(last, _)| last != r) {
+                    p.stayed &= r == p.region;
+                    if !self.takes(r, p.colour) {
+                        continue;
+                    }
+                    if !self.at_once {
+                        more |= p.hold(r);
+                    } else if painted.last().is_none_or(|&(last, _)| last != r) {
                         painted.push((r, p.colour));
                     }
                 }
@@ -916,7 +958,29 @@ impl MapGame {
             }
         }
         self.press = Some(p);
-        if painted.is_empty() { Act::None } else { Act::Move(MapMove::Paint(painted)) }
+        if painted.is_empty() { Act::None.or_redraw(more) } else { Act::Move(MapMove::Paint(painted)) }
+    }
+
+    /// What letting go at (x, y) does.
+    fn release(&mut self, x: f32, y: f32) -> Act<MapMove> {
+        let Some(p) = self.press.take() else { return Act::None };
+        let home = self.region_at(x, y) == Some(p.region);
+        if p.stayed && home && p.button == Button::Left {
+            return self.click(p.region);
+        }
+        // Back where it began: the drag is called off.
+        let off = home && !p.stayed;
+        let list: Vec<(u32, u8)> = if off {
+            Vec::new()
+        } else {
+            p.held.iter().filter(|&&r| self.takes(r, p.colour)).map(|&r| (r, p.colour)).collect()
+        };
+        match list[..] {
+            [] => Act::None.or_redraw(!p.held.is_empty()),
+            // The right button on one region is a click too.
+            [(r, k)] if p.stayed => Act::Move(MapMove::Set(r, k)),
+            _ => Act::Move(MapMove::Paint(list)),
+        }
     }
 
     /// What a press and release on region `r` does: paint it with the chosen
@@ -1128,10 +1192,67 @@ impl MapGame {
         old
     }
 
-    fn fill(&self, region: u32, t: &Theme) -> u32 {
-        match self.col[region as usize] {
+    /// [`MapGame::recolour`], noting what the region had, to fade from.
+    fn change(&mut self, r: u32, k: u8) -> u8 {
+        let old = self.recolour(r, k);
+        if self.had[r as usize] == KEPT {
+            self.had[r as usize] = old;
+            self.faded.push(r);
+        }
+        old
+    }
+
+    /// The colour a region is shown in, with `left` of its last change of
+    /// colour still to go. One a drag holds is shown part way to what it gets.
+    fn fill(&self, region: u32, t: &Theme, left: f32) -> u32 {
+        let own = |k: u8| match k {
             0 => t.cell,
             k => colour_of(k as usize - 1),
+        };
+        let now = self.col[region as usize];
+        if let Some(p) = &self.press
+            && p.seen.contains(&region)
+        {
+            return match p.colour {
+                0 if now == 0 => t.cell,
+                0 => tint(own(now), t.cell, 1, 3),
+                k => tint(own(k), t.cell, 1, 2),
+            };
+        }
+        if left > 0.0 && self.had[region as usize] != KEPT {
+            let old = self.had[region as usize];
+            // In sixteenths, so that few colours are made.
+            let part = (left * 16.0).round().min(16.0) as u32;
+            return match now {
+                0 => tint(own(old), t.cell, part, 16),
+                k => tint(own(k), own(old), 16 - part, 16),
+            };
+        }
+        own(now)
+    }
+
+    /// Stripes over the regions a drag holds: what they show is not yet set.
+    fn stripes(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let Some(p) = self.press.as_ref().filter(|p| !p.held.is_empty()) else { return };
+        let (x0, y0, x1, y1, _) = v.cells(self.w, self.h);
+        let colour = match p.colour {
+            0 => t.cell,
+            k => colour_of(k as usize - 1),
+        };
+        for y in y0..y1 {
+            for i in self.grid.left(x0, y)..self.grid.left(x1, y) {
+                if !p.seen.contains(&self.cells[i]) {
+                    continue;
+                }
+                let (x, _) = self.grid.square(i);
+                let (x, y) = (x as f32, y as f32);
+                if self.grid.m == 1 {
+                    c.line(x + 0.14, y + 0.86, x + 0.86, y + 0.14, 0.2, colour);
+                } else {
+                    let (mx, my) = middle(&self.grid.triangle(i).0);
+                    c.line(mx - 0.1, my + 0.1, mx + 0.1, my - 0.1, 0.12, colour);
+                }
+            }
         }
     }
 }
@@ -1149,6 +1270,14 @@ impl Rules for MapGame {
 
     fn input(&mut self, input: &Input) -> Act<MapMove> {
         match *input {
+            Input::Key(NEW_DRAGS) => {
+                self.at_once = false;
+                Act::None.or_redraw(!std::mem::replace(&mut self.marked, true))
+            }
+            Input::Key(OLD_DRAGS) => {
+                self.at_once = true;
+                Act::None
+            }
             Input::Down { x, y, button } => {
                 self.press = None;
                 let hidden = self.cursor.pointer(self.grid.tile_at(x, y));
@@ -1158,16 +1287,36 @@ impl Rules for MapGame {
                 }
                 let left = button == Button::Left;
                 let colour = if left { self.col[r as usize] } else { 0 };
-                self.press = Some(Press { button, region: r, colour, last: (x, y), click: left });
-                // The right button clears at once; the left one waits to see
-                // whether this is a click or a drag.
-                if left { Act::None.or_redraw(hidden) } else { self.set(r, 0).or_redraw(hidden) }
+                let mut p = Press {
+                    button,
+                    region: r,
+                    colour,
+                    last: (x, y),
+                    stayed: true,
+                    held: Vec::new(),
+                    seen: HashSet::new(),
+                };
+                // The left button waits to see whether this is a click or a
+                // drag. The right one clears: at release, or in an old journal
+                // at once.
+                let act = if left {
+                    Act::None
+                } else if self.at_once {
+                    self.set(r, 0)
+                } else {
+                    Act::None.or_redraw(self.takes(r, 0) && p.hold(r))
+                };
+                self.press = Some(p);
+                act.or_redraw(hidden)
             }
             Input::Drag { x, y, button } if self.press.as_ref().is_some_and(|p| p.button == button) => {
                 self.drag_to(x, y)
             }
+            Input::Up { x, y, .. } if !self.at_once => self.release(x, y),
             Input::Up { x, y, .. } => match self.press.take() {
-                Some(p) if p.click && self.region_at(x, y) == Some(p.region) => self.click(p.region),
+                Some(p) if p.stayed && p.button == Button::Left && self.region_at(x, y) == Some(p.region) => {
+                    self.click(p.region)
+                }
                 _ => Act::None,
             },
             Input::Key(k) => self.key(k),
@@ -1195,10 +1344,13 @@ impl Rules for MapGame {
     }
 
     fn apply(&mut self, mv: MapMove) -> MapMove {
+        for r in self.faded.drain(..) {
+            self.had[r as usize] = KEPT;
+        }
         match mv {
-            MapMove::Set(r, k) => MapMove::Set(r, self.recolour(r, k)),
+            MapMove::Set(r, k) => MapMove::Set(r, self.change(r, k)),
             MapMove::Paint(list) => {
-                let mut old: Vec<(u32, u8)> = list.into_iter().map(|(r, k)| (r, self.recolour(r, k))).collect();
+                let mut old: Vec<(u32, u8)> = list.into_iter().map(|(r, k)| (r, self.change(r, k))).collect();
                 old.reverse();
                 MapMove::Paint(old)
             }
@@ -1247,18 +1399,33 @@ impl Rules for MapGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c, 0.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.faded.is_empty() { 0 } else { FADE_MS }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, 1.0 - t);
+    }
+}
+
+impl MapGame {
+    /// The board with `left` of the last change of colour still to go.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         // Fills: one rectangle per horizontal run of equal colour.
         for y in (y0..y1).step_by(s) {
             let row = &self.cells[self.grid.left(0, y)..self.grid.left(w, y)];
-            let left = |x: usize| self.fill(row[x * self.grid.m], t);
+            let shade = |x: usize| self.fill(row[x * self.grid.m], t, left);
             let mut x = x0;
             while x < x1 {
-                let colour = left(x);
+                let colour = shade(x);
                 let start = x;
                 x += s;
-                while x < x1 && left(x) == colour {
+                while x < x1 && shade(x) == colour {
                     x += s;
                 }
                 c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
@@ -1273,8 +1440,8 @@ impl Rules for MapGame {
                     if self.cells[i] == self.cells[i + 1] {
                         continue;
                     }
-                    let colour = self.fill(self.cells[i + 1], t);
-                    if colour != self.fill(self.cells[i], t) {
+                    let colour = self.fill(self.cells[i + 1], t, left);
+                    if colour != self.fill(self.cells[i], t, left) {
                         let ([p, q, r], _) = self.grid.triangle(i + 1);
                         c.tri(p, q, r, colour);
                     }
@@ -1282,6 +1449,7 @@ impl Rules for MapGame {
             }
         }
         if s == 1 && v.scale >= 4.0 {
+            self.stripes(v, t, c);
             // Borders, merged into runs. kind 1: plain, 2: two equal colours meet.
             let kind = |a: u32, b: u32| -> u8 {
                 if a == b {
@@ -1561,6 +1729,8 @@ mod tests {
         for (params, were) in WERE {
             let desc = crate::generate("map", params, "golden").unwrap();
             let mut play = Play::new("map", params, "golden", &desc).unwrap();
+            // The values are of then; the strokes replay as they did.
+            play.as_before_release_drags();
             let (w, h) = play.game().size();
             let mut rng = Rng::new(1);
             for k in 0..300 {
@@ -1760,7 +1930,7 @@ mod tests {
     fn half_squares_are_drawn_in_their_regions_colours() {
         let (_, mut game) = half_squares("w=20,h=15,n=60,c=5,m=2", "draw");
         for _ in 0..2 {
-            let want: Vec<u32> = game.cells.iter().map(|&r| game.fill(r, &Theme::LIGHT)).collect();
+            let want: Vec<u32> = game.cells.iter().map(|&r| game.fill(r, &Theme::LIGHT, 0.0)).collect();
             assert!(seen(&game) == want);
             game.apply(game.solve_move());
         }
@@ -1775,21 +1945,22 @@ mod tests {
             let mut point = || (rng.below(2000) as f32 / 100.0 + 0.003, rng.below(1500) as f32 / 100.0 + 0.001);
             let ((ax, ay), (bx, by)) = (point(), point());
             let region = game.region_at(ax, ay).unwrap();
-            let press = Press { button: Button::Left, region, colour: 9, last: (ax, ay), click: true };
-            game.press = Some(press);
-            let painted: Vec<u32> = match game.drag_to(bx, by) {
-                Act::Move(MapMove::Paint(painted)) => painted.into_iter().map(|(r, _)| r).collect(),
-                _ => Vec::new(),
-            };
+            let (button, last) = (Button::Left, (ax, ay));
+            let (held, seen) = (Vec::new(), HashSet::new());
+            game.press = Some(Press { button, region, colour: 9, last, stayed: true, held, seen });
+            game.drag_to(bx, by);
+            let painted = game.press.take().unwrap().held;
             // A close look along the way may miss a corner just touched, so
             // what it finds must be among the painted, in order, and what is
             // painted besides must be next to the way.
             let mut left = painted.iter();
             let mut last = u32::MAX;
+            let mut found = Vec::new();
             for k in 0..=2000 {
                 let f = k as f32 / 2000.0;
                 let r = game.region_at(ax + (bx - ax) * f, ay + (by - ay) * f).unwrap();
-                if r != last && !game.clue[r as usize] {
+                if r != last && !game.clue[r as usize] && !found.contains(&r) {
+                    found.push(r);
                     assert!(left.any(|&p| p == r), "({ax}, {ay}) to ({bx}, {by}) misses region {r}");
                     last = r;
                 }
@@ -1904,6 +2075,13 @@ mod tests {
                     game.draw(&view, &Theme::LIGHT, &mut c);
                 }
                 println!("m={m}, {scale} px a cell: {:.2?} a frame, {} numbers", start.elapsed() / 20, c.cmds.len());
+                game.change(game.cells[0], 0);
+                let start = std::time::Instant::now();
+                for _ in 0..20 {
+                    c.clear();
+                    game.draw_anim(&view, &Theme::LIGHT, &mut c, 0.5);
+                }
+                println!("    fading: {:.2?} a frame", start.elapsed() / 20);
             }
         }
     }
@@ -2038,6 +2216,60 @@ mod tests {
         // Leaving and coming back is a drag, not a click.
         stroke(game.as_mut(), &[1, 2, 1], Button::Left);
         assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_held_drag_changes_nothing_and_one_back_to_its_start_sets_nothing() {
+        let mut game = Map.load(&strip()).unwrap();
+        click(game.as_mut(), 4);
+        game.set_tool(1);
+        click(game.as_mut(), 1);
+        let before = (colours(game.as_ref()), game.epoch(), game.status());
+        game.input(&pointer(1.5, 0, Button::Left));
+        for x in [2.5, 3.5, 4.5] {
+            assert!(game.input(&pointer(x, 1, Button::Left)) || x == 4.5);
+            assert_eq!((game.epoch(), game.status()), (before.1, before.2.clone()));
+        }
+        game.input(&pointer(3.5, 2, Button::Left));
+        assert_eq!(colours(game.as_ref()), [1, 2, 2, 2, 2]);
+        assert!(game.undo());
+        assert_eq!(colours(game.as_ref()), before.0);
+        for button in [Button::Left, Button::Right] {
+            let moves = game.epoch();
+            stroke(game.as_mut(), &[1, 4, 1], button);
+            assert_eq!((colours(game.as_ref()), game.epoch()), (before.0, moves));
+        }
+        // A right drag that ends elsewhere clears what it passed, at once.
+        let moves = game.epoch();
+        stroke(game.as_mut(), &[1, 4], Button::Right);
+        assert_eq!((colours(game.as_ref()), game.epoch()), ([1, 0, 0, 0, 0], moves + 1));
+    }
+
+    #[test]
+    fn a_change_of_colour_fades_and_a_restart_does_not() {
+        let mut game = Map.load(&strip()).unwrap();
+        let frame = |game: &dyn Game, t: Option<f32>| {
+            let mut c = Canvas::default();
+            let view = View { x0: 0.0, y0: 0.0, x1: 5.0, y1: 2.0, scale: 20.0 };
+            match t {
+                Some(t) => game.draw_anim(&view, &Theme::LIGHT, &mut c, t),
+                None => game.draw(&view, &Theme::LIGHT, &mut c),
+            }
+            c.cmds
+        };
+        assert_eq!(game.anim_ms(), 0);
+        let empty = frame(game.as_ref(), None);
+        click(game.as_mut(), 1);
+        for _ in 0..3 {
+            assert_eq!(game.anim_ms(), FADE_MS);
+            assert!(frame(game.as_ref(), Some(1.0)) == frame(game.as_ref(), None));
+            assert!(frame(game.as_ref(), Some(0.5)) != frame(game.as_ref(), None));
+            assert!(game.undo());
+            assert!(frame(game.as_ref(), Some(0.0)) != empty);
+            assert!(game.redo());
+        }
+        assert!(game.restart());
+        assert_eq!(game.anim_ms(), 0);
     }
 
     #[test]

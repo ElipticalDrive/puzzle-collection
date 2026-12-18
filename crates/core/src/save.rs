@@ -79,6 +79,15 @@ const TOOK_OLD_KEYS: [&str; 26] = [
     "thermometers",
 ];
 
+/// The puzzles whose drags once changed the game while held and now do so at
+/// release. A journal of the new kind says so with the key [`NEW_DRAGS`],
+/// written before the first press; up to there a journal is replayed as the old
+/// puzzle played it, which the game is told with [`OLD_DRAGS`] (not written).
+/// No page sends either: they are no characters.
+const RELEASE_DRAGS: [&str; 1] = ["map"];
+pub(crate) const NEW_DRAGS: u32 = 0x11_0000;
+pub(crate) const OLD_DRAGS: u32 = 0x11_0001;
+
 const DOWN: u8 = 8;
 const DRAG: u8 = 12;
 const UP: u8 = 16;
@@ -135,6 +144,8 @@ pub struct Play {
     /// The scale the board is drawn at, and the last one in the journal.
     scale: f32,
     noted_scale: f32,
+    /// The inputs come from a journal, not from the player.
+    replaying: bool,
 }
 
 impl Play {
@@ -159,6 +170,7 @@ impl Play {
             held: None,
             scale: 0.0,
             noted_scale: 0.0,
+            replaying: false,
         })
     }
 
@@ -181,8 +193,20 @@ impl Play {
         self.journal.var(zigzag(dy));
     }
 
+    /// From here on play as before drags waited for the release, and leave no
+    /// mark of the new kind.
+    #[cfg(test)]
+    pub(crate) fn as_before_release_drags(&mut self) {
+        self.replaying = true;
+        self.game.input(&Input::Key(OLD_DRAGS));
+    }
+
     /// Returns true if the display changed.
     pub fn input(&mut self, input: &Input) -> bool {
+        if matches!(input, Input::Down { .. }) && !self.replaying && RELEASE_DRAGS.contains(&self.id.as_str()) {
+            // The game takes it once; only then is it written.
+            self.input(&Input::Key(NEW_DRAGS));
+        }
         let exact = match *input {
             Input::Key(code) => {
                 // A key the puzzle has no use for is not written down, so that
@@ -310,6 +334,16 @@ impl Play {
 
     /// Do again what `journal` says was done.
     fn replay(&mut self, journal: &[u8]) -> Result<(), String> {
+        if RELEASE_DRAGS.contains(&self.id.as_str()) {
+            self.game.input(&Input::Key(OLD_DRAGS));
+        }
+        self.replaying = true;
+        let done = self.run(journal);
+        self.replaying = false;
+        done
+    }
+
+    fn run(&mut self, journal: &[u8]) -> Result<(), String> {
         let mut r = Reader::new(journal);
         while !r.is_empty() {
             let op = r.u8()?;
@@ -439,6 +473,42 @@ impl<'a> Saved<'a> {
 mod tests {
     use super::*;
     use crate::{generate, key};
+
+    #[test]
+    fn a_journal_of_drags_that_painted_at_once_replays_and_goes_on() {
+        let params = "w=20,h=15,n=30,c=4";
+        let desc = generate("map", params, "old").unwrap();
+        let mut old = Play::new("map", params, "old", &desc).unwrap();
+        // As the old puzzle played: no mark, and each step of a drag a move.
+        old.as_before_release_drags();
+        let button = Button::Left;
+        // Colour a region, then drag from it over the board and back to it.
+        let (mut x, mut y) = (0.5, 0.5);
+        while old.game.epoch() == 0 {
+            (x, y) = if x < 19.0 { (x + 1.0, y) } else { (0.5, y + 1.0) };
+            old.input(&Input::Down { x, y, button });
+            old.input(&Input::Up { x, y, button });
+        }
+        old.input(&Input::Down { x, y, button });
+        for (tx, ty) in [(19.5, 0.5), (19.5, 14.5), (0.5, 14.5), (x, y)] {
+            old.input(&Input::Drag { x: tx, y: ty, button });
+        }
+        old.input(&Input::Up { x, y, button });
+        assert!(old.game.epoch() > 3, "the drag painted nothing");
+        let saved = old.save();
+        let mut back = Saved::parse(&saved).unwrap().resume(&desc).unwrap();
+        assert_eq!((back.game.epoch(), back.game.status()), (old.game.epoch(), old.game.status()));
+        // Played on, the new drags apply, and the whole replays.
+        back.command(Command::Undo);
+        let moves = back.game.epoch();
+        back.input(&Input::Down { x, y, button });
+        back.input(&Input::Drag { x: 19.5, y: 14.5, button });
+        assert_eq!(back.game.epoch(), moves, "a held drag changed the game");
+        back.input(&Input::Up { x: 19.5, y: 14.5, button });
+        assert_eq!(back.game.epoch(), moves + 1);
+        let again = Saved::parse(&back.save()).unwrap().resume(&desc).unwrap();
+        assert_eq!(again.save(), back.save());
+    }
 
     #[test]
     fn keys_ignored_when_they_were_pressed_stay_ignored() {
