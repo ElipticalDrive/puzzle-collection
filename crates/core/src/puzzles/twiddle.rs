@@ -719,6 +719,12 @@ impl Rules for TwiddleGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        let [x, y, ..] = self.cursor.rect()?;
+        let k = self.k as f32;
+        Some([x, y, x + k, y + k])
+    }
+
     fn input(&mut self, input: &Input) -> Act<Move> {
         match *input {
             Input::Down { x, y, button } => {

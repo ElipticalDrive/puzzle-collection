@@ -987,6 +987,29 @@ impl MapGame {
         }
     }
 
+    /// The box around the region under the cursor. It costs as much as the
+    /// region is large.
+    fn region_rect(&self) -> Option<[f32; 4]> {
+        let at = self.cursor.cell()?;
+        let region = self.cells[at];
+        let mut seen = std::collections::HashSet::from([at]);
+        let mut todo = vec![at];
+        let (mut x0, mut y0, mut x1, mut y1) = (self.w, self.h, 0, 0);
+        while let Some(i) = todo.pop() {
+            let (x, y) = self.grid.square(i);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            for arrow in key::LEFT..=key::DOWN {
+                if let Some(j) = self.grid.beside(i, arrow)
+                    && self.cells[j] == region
+                    && seen.insert(j)
+                {
+                    todo.push(j);
+                }
+            }
+        }
+        Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
+    }
+
     /// The border of the region under the cursor, inside it, in two colours so
     /// that one differs from its fill. Only the cells in view are looked at.
     fn outline(&self, v: &View, t: &Theme, c: &mut Canvas) {
@@ -1118,6 +1141,10 @@ impl Rules for MapGame {
 
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
+    }
+
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.region_rect()
     }
 
     fn input(&mut self, input: &Input) -> Act<MapMove> {

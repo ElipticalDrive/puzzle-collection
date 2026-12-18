@@ -699,6 +699,10 @@ impl Rules for RowShiftGame {
         (self.w as f32 + 2.0, self.h as f32 + 2.0)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn input(&mut self, input: &Input) -> Act<RowShiftMove> {
         let (w, h) = (self.w, self.h);
         match *input {

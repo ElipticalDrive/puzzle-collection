@@ -121,6 +121,12 @@ export class Engine {
     return at ? Array.from(new Float32Array(this.#x.memory.buffer, at, 4)) : null;
   }
 
+  /** [x0, y0, x1, y1] of what the keyboard cursor is on, or null while there is none to follow. */
+  cursor() {
+    const at = this.#x.efpc_cursor();
+    return at ? Array.from(new Float32Array(this.#x.memory.buffer, at, 4)) : null;
+  }
+
   /** kind: 0 down, 1 drag, 2 up. button: 0 left, 1 right, 2 middle. True if the display changed. */
   pointer(kind, button, x, y) {
     return this.#x.efpc_input(kind, button, x, y) !== 0;

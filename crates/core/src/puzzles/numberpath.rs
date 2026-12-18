@@ -781,6 +781,12 @@ impl Rules for PathGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        let i = self.sel?;
+        let (x, y) = ((i % self.w) as f32, (i / self.w) as f32);
+        Some([x, y, x + 1.0, y + 1.0])
+    }
+
     /// A single tool, so that choosing it (the client and the harness do on a
     /// restart) drops the selection, which is not part of any move.
     fn tools(&self) -> Vec<Tool> {

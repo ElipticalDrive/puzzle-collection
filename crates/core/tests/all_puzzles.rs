@@ -581,6 +581,92 @@ fn saved_games_resume_as_they_were_left() {
 /// The puzzles with the shared keyboard cursor (`efpc_core::Cursor`).
 /// One id per line, sorted: workers add lines and the file merges by union.
 #[rustfmt::skip]
+/// Puzzles beside [`WITH_CURSOR`] whose arrows move something of their own
+/// that the view follows.
+const OWN_CURSOR: &[&str] = &["grouptable", "kakuro", "numberpath", "suguru", "untangle"];
+
+/// The rectangle the client is told to keep in sight holds what the keyboard
+/// drew, and only those puzzles that show a cursor give one.
+#[test]
+fn the_cursor_rectangle_holds_the_cursor() {
+    let theme = Theme::LIGHT;
+    for &p in puzzles::all() {
+        let id = p.id();
+        let desc = generate(id, "", "cursor").unwrap();
+        let mut play = Play::new(id, "", "cursor", &desc).unwrap();
+        assert_eq!(play.game().cursor_rect(), None, "{id}: before any key");
+        let drawn = |play: &mut Play| {
+            let (w, h) = play.game().size();
+            let mut canvas = Canvas::default();
+            play.game().draw(&View { x0: -1.0, y0: -1.0, x1: w + 1.0, y1: h + 1.0, scale: 40.0 }, &theme, &mut canvas);
+            marks(&canvas.cmds, &theme)
+        };
+        let bare = drawn(&mut play);
+        if id == "suguru" {
+            // Its arrows move a selection that only the pointer makes: with
+            // the eraser, on a blank cell.
+            play.input(&Input::Key('0' as u32));
+            let (w, h) = play.game().size();
+            for i in 0..(w * h) as u32 {
+                let (x, y) = ((i % w as u32) as f32 + 0.5, (i / w as u32) as f32 + 0.5);
+                if play.game().cursor_rect().is_none() {
+                    play.input(&Input::Down { button: Button::Left, x, y });
+                    play.input(&Input::Up { button: Button::Left, x, y });
+                }
+            }
+        }
+        for code in [key::RIGHT, key::RIGHT, key::DOWN, key::DOWN, key::DOWN] {
+            play.input(&Input::Key(code));
+            let rect = play.game().cursor_rect();
+            if !WITH_CURSOR.contains(&id) && !OWN_CURSOR.contains(&id) {
+                assert_eq!(rect, None, "{id}");
+                continue;
+            }
+            let [x0, y0, x1, y1] = rect.unwrap_or_else(|| panic!("{id}: no rectangle"));
+            let new: Vec<_> = drawn(&mut play).into_iter().filter(|m| !bare.contains(m)).collect();
+            assert!(!new.is_empty(), "{id}: nothing drawn for the cursor");
+            for m in new {
+                let inside = m[0] >= x0 - 0.15 && m[1] >= y0 - 0.15 && m[2] <= x1 + 0.15 && m[3] <= y1 + 0.15;
+                assert!(inside, "{id}: drawn at {m:?}, the rectangle is {:?}", [x0, y0, x1, y1]);
+            }
+        }
+    }
+}
+
+/// The boxes of the rectangles and lines in the colours a cursor is shown in.
+fn marks(cmds: &[f32], theme: &Theme) -> Vec<[f32; 4]> {
+    let ours = |c: f32| c as u32 == theme.accent || c as u32 == theme.accent_bg;
+    let (mut i, mut found) = (0, Vec::new());
+    while i < cmds.len() {
+        let c = &cmds[i..];
+        let length = match c[0] as u32 {
+            1 => {
+                if ours(c[5]) {
+                    found.push([c[1], c[2], c[1] + c[3], c[2] + c[4]]);
+                }
+                6
+            }
+            2 => {
+                if ours(c[6]) {
+                    found.push([c[1].min(c[3]), c[2].min(c[4]), c[1].max(c[3]), c[2].max(c[4])]);
+                }
+                7
+            }
+            3 => 5,
+            4 => 7,
+            5 => {
+                if ours(c[5]) {
+                    found.push([c[1] - c[3], c[2] - c[3], c[1] + c[3], c[2] + c[3]]);
+                }
+                6
+            }
+            _ => 8,
+        };
+        i += length;
+    }
+    found
+}
+
 const WITH_CURSOR: &[&str] = &[
     "akari",
     "arrowpath",

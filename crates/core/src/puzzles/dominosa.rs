@@ -725,6 +725,10 @@ impl Rules for DomGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn label(&self, mv: &Mv) -> Option<String> {
         let pair = |e: u32| {
             let (a, b) = ends(self.w, self.nn(), e as usize);

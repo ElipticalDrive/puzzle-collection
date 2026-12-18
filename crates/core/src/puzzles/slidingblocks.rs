@@ -1360,6 +1360,14 @@ impl Rules for Blocks {
         (self.tray.w as f32 + 2.0 * WALL, self.tray.h as f32 + 2.0 * WALL)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        let Some(b) = self.holding() else { return self.cursor.rect() };
+        let (w, p) = (self.tray.w, self.tray.pos[b] as usize);
+        let (x, y) = (WALL + (p % w) as f32, WALL + (p / w) as f32);
+        let (bw, bh) = self.tray.shape[b];
+        Some([x, y, x + bw as f32, y + bh as f32])
+    }
+
     fn input(&mut self, input: &Input) -> Act<BlockMove> {
         match *input {
             Input::Down { x, y, button } => {

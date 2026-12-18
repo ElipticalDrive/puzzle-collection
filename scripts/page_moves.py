@@ -954,6 +954,97 @@ async def turned(board):
     return "a fitted board is fitted again after a turn, a zoomed one keeps its centre and scale"
 
 
+# The box of the pixels of one colour, in CSS pixels, their number, then the canvas' size.
+INKED = """((rgb) => {
+  const c = document.getElementById('board'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  const k = c.clientWidth / c.width;
+  let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1, n = 0;
+  for (let y = 0, i = 0; y < c.height; y++) for (let x = 0; x < c.width; x++, i += 4) {
+    if (Math.abs(d[i] - rgb[0]) + Math.abs(d[i + 1] - rgb[1]) + Math.abs(d[i + 2] - rgb[2]) > 12) continue;
+    n++; x0 = Math.min(x0, x); x1 = Math.max(x1, x + 1); y0 = Math.min(y0, y); y1 = Math.max(y1, y + 1);
+  }
+  return n ? [x0 * k, y0 * k, x1 * k, y1 * k, n, c.clientWidth, c.clientHeight] : null;
+})"""
+# The most frequent colour that is on the canvas now and was not in the picture `before`.
+NEW_INK = """(async (before) => {
+  const c = document.getElementById('board'), image = new Image();
+  image.src = before;
+  await image.decode();
+  const other = new OffscreenCanvas(c.width, c.height).getContext('2d');
+  other.drawImage(image, 0, 0);
+  const a = other.getImageData(0, 0, c.width, c.height).data;
+  const b = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  const seen = new Set(), count = new Map();
+  for (let i = 0; i < a.length; i += 4) seen.add((a[i] << 16) | (a[i + 1] << 8) | a[i + 2]);
+  for (let i = 0; i < b.length; i += 4) {
+    const v = (b[i] << 16) | (b[i + 1] << 8) | b[i + 2];
+    if (!seen.has(v)) count.set(v, (count.get(v) || 0) + 1);
+  }
+  const top = [...count].sort((p, q) => q[1] - p[1])[0];
+  return top ? [top[0] >> 16, (top[0] >> 8) & 255, top[0] & 255] : null;
+})"""
+ARROWS = {"ArrowLeft": 37, "ArrowUp": 38, "ArrowRight": 39, "ArrowDown": 40}
+
+
+async def follows(board):
+    """The view follows the keyboard cursor over a zoomed board, and a fitted one stays still."""
+    page = board.page
+
+    async def shown(puzzle, params):
+        """Open, show the cursor, and give the colour it is drawn in."""
+        await board.open(puzzle, params, "follows")
+        await page.js(f"{CANVAS}.focus()")
+        bare = await board.picture()
+        await board.key("ArrowRight", 39)
+        await board.picture()
+        ink = await page.js(f"{NEW_INK}({json.dumps(bare)})")
+        check(ink is not None, f"{puzzle}: no cursor appeared")
+        return ink
+
+    async def frame(ink, what):
+        await board.picture()
+        found = await page.js(f"{INKED}({json.dumps(ink)})")
+        check(found is not None, f"{what}: the cursor is out of sight")
+        x0, y0, x1, y1, _, w, h = found
+        check(x0 > 1 and y0 > 1 and x1 < w - 1 and y1 < h - 1, f"{what}: the cursor is cut, {found}")
+        return found
+
+    ink = await shown("slither", "w=15,h=15")
+    fitted = await page.js(DRAWN)
+    for name in ["ArrowRight"] * 15 + ["ArrowDown"] * 15 + ["ArrowLeft"] * 15:
+        await board.key(name, ARROWS[name])
+        await board.picture()
+        check(await page.js(DRAWN) == fitted, f"a fitted board moved on {name}")
+
+    ink = await shown("slither", "w=16,h=16")
+    await board.wheel(0, 0, -900)
+    await board.picture()
+    for name, times in [("ArrowRight", 16), ("ArrowDown", 16), ("ArrowLeft", 16), ("ArrowUp", 16),
+                        ("ArrowRight", 16), ("ArrowDown", 16)]:
+        for n in range(times):
+            await board.key(name, ARROWS[name])
+            x0, y0, x1, y1, *_ = await frame(ink, f"Slitherlink, {name} {n + 1}")
+            # The whole of it: as high as wide, at this zoom far more than a few pixels.
+            check(x1 - x0 > 60 and abs((x1 - x0) - (y1 - y0)) < 3, f"{name} {n + 1}: part of a frame, {x1 - x0}x{y1 - y0}")
+    await board.shot("follows_corner")
+    # A drag of the view is left alone until the cursor moves again; a click moves nothing.
+    await board.pan(300, 200)
+    held = await board.picture()
+    await board.key("ArrowRight", 39)  # at the edge: it does not move
+    check(await board.picture() == held, "a key that moved nothing moved the view")
+    await board.key("ArrowLeft", 37)
+    await frame(ink, "after a pan by hand")
+
+    ink = await shown("map", "w=30,h=30,n=120,c=4")
+    await board.wheel(0, 0, -900)
+    await board.picture()
+    for name in ["ArrowRight"] * 14 + ["ArrowDown"] * 14:
+        await board.key(name, ARROWS[name])
+        await frame(ink, f"Map Coloring, {name}")
+    await board.shot("follows_map")
+    return "the view follows the cursor on zoomed Slitherlink and Map Coloring boards; a fitted one stays still"
+
+
 async def tree_lanes(board):
     """A row of the undo tree is whole however many branch lanes are left of it. 50000 moves
     allow 16 lanes, and a tree that has them takes thousands of moves to play: the rows here are
@@ -1079,7 +1170,7 @@ async def two_tabs(board):
 
 
 PARTS = [("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("narrow screens", narrow_screens),
-         ("turned screen", turned), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
+         ("turned screen", turned), ("view follows", follows), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),
          ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),

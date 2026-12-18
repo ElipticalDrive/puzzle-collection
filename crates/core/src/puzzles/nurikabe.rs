@@ -1094,6 +1094,10 @@ impl Rules for NuriGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn input(&mut self, input: &Input) -> Act<NuriMove> {
         match *input {
             Input::Down { x, y, button } => {

@@ -729,6 +729,10 @@ impl Rules for HitoriGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn label(&self, mv: &HitoriMove) -> Option<String> {
         let HitoriMove::Set(i, v) = *mv else { return None };
         let what = match v {

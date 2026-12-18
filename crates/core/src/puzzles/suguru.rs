@@ -743,6 +743,12 @@ impl Rules for SuguruGame {
         (self.layout.w as f32, self.layout.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        let i = self.sel? as usize;
+        let (x, y) = ((i % self.layout.w) as f32, (i / self.layout.w) as f32);
+        Some([x, y, x + 1.0, y + 1.0])
+    }
+
     fn input(&mut self, input: &Input) -> Act<Mv> {
         let (w, h) = (self.layout.w, self.layout.h);
         match *input {

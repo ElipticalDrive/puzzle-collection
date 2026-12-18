@@ -934,6 +934,10 @@ impl Rules for BinairoGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn label(&self, mv: &BinairoMove) -> Option<String> {
         let BinairoMove::Set(i, v) = *mv else { return None };
         let (r, c) = (i as usize / self.w + 1, i as usize % self.w + 1);

@@ -1021,6 +1021,10 @@ impl Rules for ArrowGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn label(&self, mv: &Vec<Op>) -> Option<String> {
         let at = |i: u32| format!("r{}c{}", i as usize / self.w + 1, i as usize % self.w + 1);
         let link = mv.iter().find_map(|op| match *op {

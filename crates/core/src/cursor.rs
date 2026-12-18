@@ -53,6 +53,14 @@ impl Cursor {
         self.shown.then_some(self.at)
     }
 
+    /// The cell it is on as x0, y0, x1, y1 on the board, while it is shown:
+    /// what [`crate::Rules::cursor_rect`] answers.
+    pub fn rect(&self) -> Option<[f32; 4]> {
+        let i = self.cell()?;
+        let (x, y) = (self.corner.0 + (i % self.w) as f32, self.corner.1 + (i / self.w) as f32);
+        Some([x, y, x + 1.0, y + 1.0])
+    }
+
     /// A key was pressed. Arrows move the cursor, Enter is the left click on
     /// its cell and X the right click. While it is hidden, each of these only
     /// shows it.
@@ -99,8 +107,7 @@ impl Cursor {
     /// Draw it; call this last. Where cells are too small to see it is drawn
     /// larger than its cell (see [`frame`]).
     pub fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        let Some(i) = self.cell() else { return };
-        let (x, y) = (self.corner.0 + (i % self.w) as f32, self.corner.1 + (i / self.w) as f32);
+        let Some([x, y, ..]) = self.rect() else { return };
         frame(v, t, c, (x, y), 1.0);
     }
 }

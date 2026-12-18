@@ -961,6 +961,10 @@ impl Rules for BridgesGame {
         (self.lay.w as f32, self.lay.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn label(&self, mv: &BMove) -> Option<String> {
         let BMove::Set(l, v) = *mv else { return None };
         let link = self.lay.links.get(l as usize)?;

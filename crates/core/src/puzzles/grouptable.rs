@@ -700,6 +700,12 @@ impl Rules for GroupGame {
         (self.n as f32 + 1.0, self.n as f32 + 1.0)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        let i = self.sel?;
+        let (x, y) = ((i % self.n) as f32 + 1.0, (i / self.n) as f32 + 1.0);
+        Some([x, y, x + 1.0, y + 1.0])
+    }
+
     fn label(&self, mv: &GroupMove) -> Option<String> {
         let GroupMove::Set(i, v) = *mv else { return None };
         let (r, c) = (i / self.n + 1, i % self.n + 1);

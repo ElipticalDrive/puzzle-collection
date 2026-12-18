@@ -451,6 +451,10 @@ impl Rules for NonoGame {
         (self.mx + self.w as f32, self.my + self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn label(&self, mv: &NonoMove) -> Option<String> {
         let NonoMove::Set(i, state) = *mv else { return None };
         let what = match state {

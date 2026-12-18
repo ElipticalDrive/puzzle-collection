@@ -758,6 +758,10 @@ impl Rules for SlitherGame {
         (self.g.w as f32, self.g.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn input(&mut self, input: &Input) -> Act<SlitherMove> {
         match *input {
             Input::Down { x, y, button } if button != Button::Middle => {

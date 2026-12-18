@@ -478,6 +478,10 @@ impl Rules for Board {
         (self.w as f32 + 2.0, self.h as f32 + 2.0)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn label(&self, mv: &Move) -> Option<String> {
         let Move::Set(i, v) = *mv else { return None };
         let what = match v {

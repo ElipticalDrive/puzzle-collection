@@ -1244,6 +1244,10 @@ impl Rules for TracksGame {
         (self.w as f32 + 2.0 * M, self.h as f32 + 2.0 * M)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn input(&mut self, input: &Input) -> Act<TracksMove> {
         match *input {
             Input::Down { x, y, button } => {

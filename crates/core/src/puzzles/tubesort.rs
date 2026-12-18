@@ -812,6 +812,11 @@ impl Rules for TubeGame {
         self.layout.size()
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        let (x, y) = self.layout.origin(self.cursor.cell()?);
+        Some([x - 0.69, y - 0.05, x + 0.69, y + self.tubes.cap as f32 + 1.4])
+    }
+
     fn input(&mut self, input: &Input) -> Act<TubeMove> {
         match *input {
             Input::Down { x, y, button } => {

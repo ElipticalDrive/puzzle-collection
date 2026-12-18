@@ -27,6 +27,8 @@ struct State {
     out: Vec<u8>,
     /// What `efpc_extent` last answered.
     extent: [f32; 4],
+    /// What `efpc_cursor` last answered.
+    cursor: [f32; 4],
 }
 
 // The game is only ever touched under the mutex, by whichever thread holds
@@ -40,6 +42,7 @@ static STATE: Shared = Shared(Mutex::new(State {
     painter: None,
     out: Vec::new(),
     extent: [0.0; 4],
+    cursor: [0.0; 4],
 }));
 
 impl State {
@@ -240,6 +243,20 @@ pub extern "C" fn efpc_extent() -> *const f32 {
         Some(e) => {
             s.extent = e;
             s.extent.as_ptr()
+        }
+        None => std::ptr::null(),
+    }
+}
+
+/// Four floats x0, y0, x1, y1 around what the keyboard cursor is on (valid
+/// until the next call of this); null while there is none to follow.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_cursor() -> *const f32 {
+    let mut s = state();
+    match s.game().and_then(|g| g.cursor_rect()) {
+        Some(r) => {
+            s.cursor = r;
+            s.cursor.as_ptr()
         }
         None => std::ptr::null(),
     }
@@ -671,7 +688,14 @@ mod tests {
         let save = out();
         assert_eq!(info(&save), (0, format!("map\nw=12,h=9,n=14,c=4,m=1\n0\n{}\na seed\nof two lines", before.4)));
 
-        *state() = State { play: None, canvas: Canvas::default(), painter: None, out: Vec::new(), extent: [0.0; 4] };
+        *state() = State {
+            play: None,
+            canvas: Canvas::default(),
+            painter: None,
+            out: Vec::new(),
+            extent: [0.0; 4],
+            cursor: [0.0; 4],
+        };
         assert_eq!((efpc_flags(), efpc_journal_len()), (0, 0));
         assert_eq!(resume(&save, &desc), 0);
         assert_eq!(seen(), before);

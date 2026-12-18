@@ -264,6 +264,10 @@ impl Rules for LightsGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn label(&self, mv: &LightsMove) -> Option<String> {
         let LightsMove::Press(i, _) = *mv else { return None };
         Some(format!("r{}c{} pressed", i as usize / self.w + 1, i as usize % self.w + 1))

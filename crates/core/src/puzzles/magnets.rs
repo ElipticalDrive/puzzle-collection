@@ -851,6 +851,10 @@ impl Rules for MagGame {
         (self.t.w as f32 + 2.0 * O, self.t.h as f32 + 2.0 * O)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn input(&mut self, input: &Input) -> Act<MagMove> {
         match *input {
             Input::Down { x, y, button } => {

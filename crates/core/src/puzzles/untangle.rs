@@ -850,6 +850,9 @@ struct Layout {
     crossed: usize,
 }
 
+/// Radius of the keyboard's ring where the view is close enough.
+const RING: f32 = 0.38;
+
 struct Tangle {
     /// The world's side in fixed-point steps.
     wf: i64,
@@ -1752,6 +1755,15 @@ impl Rules for Tangle {
         (w, w)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        if !self.ring {
+            return None;
+        }
+        let at = self.carried().map_or(self.now.pos[self.chosen as usize], |h| h.2);
+        let (x, y) = ((at.0 as f64 / FP as f64) as f32, (at.1 as f64 / FP as f64) as f32);
+        Some([x - RING, y - RING, x + RING, y + RING])
+    }
+
     /// In an open space: the square and every point outside it, with a unit
     /// around each.
     fn extent(&self) -> Option<[f32; 4]> {
@@ -2022,7 +2034,7 @@ impl Rules for Tangle {
             let at = self.carried().map_or(self.now.pos[self.chosen as usize], |h| h.2);
             if in_view(at) {
                 let (x, y) = unit(at);
-                let r = (12.0 / s).max(0.38);
+                let r = (12.0 / s).max(RING);
                 let corner = |k: usize| {
                     let (sin, cos) = sin_cos(k as f64 / 24.0 * std::f64::consts::TAU);
                     (x + r * cos as f32, y + r * sin as f32)

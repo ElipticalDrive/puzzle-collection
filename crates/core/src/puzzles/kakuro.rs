@@ -832,6 +832,12 @@ impl Rules for KakuroGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        let i = self.sel?;
+        let (x, y) = ((i % self.w) as f32, (i / self.w) as f32);
+        Some([x, y, x + 1.0, y + 1.0])
+    }
+
     fn label(&self, mv: &KakuroMove) -> Option<String> {
         let KakuroMove::Set(i, v) = *mv else { return None };
         let (r, c) = (i as usize / self.w + 1, i as usize % self.w + 1);

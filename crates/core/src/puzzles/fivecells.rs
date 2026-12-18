@@ -1032,6 +1032,10 @@ impl Rules for FiveGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn label(&self, mv: &FiveMove) -> Option<String> {
         let FiveMove::Set(e, s) = *mv else { return None };
         let (a, b) = ends(self.w, e as usize);

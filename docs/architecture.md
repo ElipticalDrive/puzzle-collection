@@ -162,6 +162,8 @@ A plain C ABI, about forty functions, no binding generator. Text and bytes
 cross through buffers the caller allocates; results sit in an output buffer.
 `web/engine.js` is the only JavaScript that touches it. The crate also
 builds natively, where its tests drive a whole game through the same ABI.
+After a key, `efpc_cursor` gives the rectangle of what the keyboard cursor is
+on (`Rules::cursor_rect`); the client pans just enough to keep it in sight.
 
 ## The client (web/)
 

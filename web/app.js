@@ -253,6 +253,77 @@ function panStep(dx, dy) {
   requestRender();
 }
 
+/** The view on its way to the keyboard cursor: { from, to, at, scale, game, start }, or null. */
+let following = null;
+const FOLLOW_MS = 120;
+
+/** The part of the canvas nothing of the page lies over, as [left, top, right, bottom] in its CSS pixels. */
+function uncovered() {
+  const rect = canvas.getBoundingClientRect();
+  let free = [0, 0, canvas.clientWidth, canvas.clientHeight];
+  for (const id of ['how-text', 'tree-menu', 'colour-menu']) {
+    if (!$(id).getClientRects().length) continue;
+    const over = $(id).getBoundingClientRect();
+    const [l, t, r, b] = free;
+    const [ol, ot, or, ob] = [over.left - rect.left, over.top - rect.top, over.right - rect.left, over.bottom - rect.top];
+    if (ol >= r || or <= l || ot >= b || ob <= t) continue;
+    // The largest of what is left beside it.
+    const area = ([x0, y0, x1, y1]) => Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
+    const best = [[l, t, ol, b], [or, t, r, b], [l, t, r, ot], [l, ob, r, b]].reduce((p, q) => (area(q) > area(p) ? q : p));
+    if (area(best) > 0) free = best;
+  }
+  return free;
+}
+
+/**
+ * Move the view, not its scale, by as little as brings [x0, y0, x1, y1] into sight with half a cell
+ * around it. Beyond the board no more is asked for than a fitted view shows, so that one never moves.
+ */
+function followCursor([x0, y0, x1, y1]) {
+  const s = view.scale;
+  const [left, top, right, bottom] = uncovered();
+  const [bx0, by0, bx1, by1] = shownRect();
+  const margin = Math.min(48, s / 2) / s;
+  const edge = Math.min(24, canvas.clientWidth * 0.04) / s;
+  const slack = 0.5 / s;
+  const along = (from, a, b, lo, hi, start, end) => {
+    const p = Math.max(a - margin, Math.min(a, lo - edge));
+    const q = Math.min(b + margin, Math.max(b, hi + edge));
+    if (q - p > (end - start) / s + slack) return (a + b) / 2 - (start + end) / 2 / s;
+    if (p < from + start / s - slack) return p - start / s;
+    if (q > from + end / s + slack) return q - end / s;
+    return from;
+  };
+  // Where the view is bound for, if it is still on its way.
+  const [ox, oy] = following && following.game === current && following.scale === s ? following.to : [view.ox, view.oy];
+  const to = [along(ox, x0, x1, bx0, bx1, left, right), along(oy, y0, y1, by0, by1, top, bottom)];
+  if (Math.abs(to[0] - ox) <= slack && Math.abs(to[1] - oy) <= slack) return;
+  view.fitted = false;
+  if (!animationsOn(current.puzzle)) {
+    following = null;
+    [view.ox, view.oy] = to;
+    requestRender();
+    return;
+  }
+  const run = { from: [view.ox, view.oy], to, at: [view.ox, view.oy], scale: s, game: current, start: performance.now() };
+  following = run;
+  const step = () => {
+    // Whatever else has moved the view since has the say.
+    if (following !== run) return;
+    if (current !== run.game || view.scale !== run.scale || view.ox !== run.at[0] || view.oy !== run.at[1]) {
+      following = null;
+      return;
+    }
+    const left = 1 - Math.min(1, (performance.now() - run.start) / FOLLOW_MS);
+    run.at = run.to.map((end, i) => end - (end - run.from[i]) * left ** 2);
+    [view.ox, view.oy] = run.at;
+    requestRender();
+    if (left > 0) requestAnimationFrame(step);
+    else following = null;
+  };
+  requestAnimationFrame(step);
+}
+
 /** The camera in terms that hold for another window: its centre and scale, or null for "fitted". */
 function cameraNow() {
   if (view.fitted) return null;
@@ -1083,6 +1154,7 @@ function pinchState() {
 }
 
 canvas.addEventListener('pointerdown', (e) => {
+  following = null;
   if (!current) return;
   canvas.focus({ preventScroll: true });
   canvas.setPointerCapture(e.pointerId);
@@ -1394,10 +1466,13 @@ window.addEventListener('keydown', (e) => {
     const code = KEYS[e.key] ?? (Array.from(e.key).length === 1 ? e.key.codePointAt(0) : null);
     if (code !== null) {
       const kind = keyKind(code);
+      const before = String(engine.cursor());
       if (engine.key(code)) {
         claimed.add(kind);
         e.preventDefault();
         refresh();
+        const at = engine.cursor();
+        if (at && String(at) !== before) followCursor(at);
         return;
       }
       if (claimed.has(kind) && !engine.flags().solved) {

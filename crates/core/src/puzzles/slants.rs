@@ -442,6 +442,10 @@ impl Rules for SlantsGame {
         (self.w as f32 + 2.0 * MARGIN, self.h as f32 + 2.0 * MARGIN)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn input(&mut self, input: &Input) -> Act<SlantsMove> {
         match *input {
             Input::Down { x, y, button } => {

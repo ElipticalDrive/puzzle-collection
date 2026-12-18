@@ -1184,6 +1184,10 @@ impl Rules for GalaxiesGame {
         (self.b.w as f32, self.b.h as f32)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn label(&self, mv: &GalaxiesMove) -> Option<String> {
         let GalaxiesMove::Toggle(e) = *mv else { return None };
         let i = e as usize;

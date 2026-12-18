@@ -136,7 +136,12 @@ move: `apply`, undo and `solve_move` leave it alone. Space stays the page's.
    `self.cursor.draw(view, theme, canvas)`.
 5. In `help`: "Keys: the arrows move a frame, Enter clicks its cell, X
    right-clicks it." Leave out X if the right click does the same as the left.
-6. Tests: the id in `WITH_CURSOR` in `crates/core/tests/all_puzzles.rs`, and
+6. In `impl Rules`: `fn cursor_rect(&self) -> Option<[f32; 4]> { self.cursor.rect() }`,
+   so that the view follows the cursor on a zoomed board. A puzzle whose frame
+   is its own (a block, a tube, a region, a selected cell the arrows move)
+   gives that frame's rectangle instead, `None` while it is not shown, and
+   names itself in `OWN_CURSOR` beside the list below.
+7. Tests: the id in `WITH_CURSOR` in `crates/core/tests/all_puzzles.rs`, and
    `keys_alone_win` in your file with `cursor::press_at` (see `akari.rs`).
 
 ## Animating a move

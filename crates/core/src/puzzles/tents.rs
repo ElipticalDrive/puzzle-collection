@@ -636,6 +636,10 @@ impl Rules for TentsGame {
         (self.w as f32 + M, self.h as f32 + M)
     }
 
+    fn cursor_rect(&self) -> Option<[f32; 4]> {
+        self.cursor.rect()
+    }
+
     fn input(&mut self, input: &Input) -> Act<TentsMove> {
         match *input {
             Input::Down { x, y, button } => {
