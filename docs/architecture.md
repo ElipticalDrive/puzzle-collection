@@ -59,9 +59,29 @@ A puzzle may also draw its last move part of the way done
 notices a move by the session's `epoch`, runs frames for `anim_ms`
 milliseconds if animations are on for that puzzle, and is idle again.
 
+### Progress
+
+`Play` (`save.rs`) holds a game and a journal of what its player did: every
+input, tool and command, in order. The engine is deterministic, so doing the
+same again in a fresh game gives the same board, undo and redo history and
+tool; no puzzle has code for saving. A save is the journal behind a header
+that names the puzzle (id, parameters, seed) and carries a version, a
+checksum, a mark of the description, whether it is solved and how many moves
+were applied, so a save that is damaged, of another puzzle or no longer plays
+as it did is an error. The layout is documented at the top of the file.
+
+Pointer positions are rounded to 1/64 unit before the game sees them, so that
+playing and replaying are the same; a drag step takes two bytes, a tap about
+five. 100 000 pointer events are 110 to 290 KB and replay in about 10 ms.
+
+This rests on one rule: an input may depend on nothing outside the game, not
+the time, nor what was drawn. The one exception, the scale the board is drawn
+at (for grab distances), is told through `Rules::set_scale` and is in the
+journal too. The harness replays random play of every puzzle.
+
 ## The bridge (crates/wasm)
 
-A plain C ABI, about twenty functions, no binding generator. Text and bytes
+A plain C ABI, about thirty functions, no binding generator. Text and bytes
 cross through buffers the caller allocates; results sit in an output buffer.
 `web/engine.js` is the only JavaScript that touches it. The crate also
 builds natively, where its tests drive a whole game through the same ABI.
@@ -72,6 +92,16 @@ Plain ES modules with no build step and no dependencies. It knows nothing
 about any particular puzzle: the menus, parameter forms and toolbars are
 built from the catalogue the engine reports, so a new puzzle appears without
 touching JavaScript.
+
+It keeps one saved game per kind of puzzle in the browser (`saves.js`:
+IndexedDB, or localStorage where that is missing): the engine's save, the
+description if it is under 256 KB (else it is generated again), the camera and
+the time. A game is saved within a second of a move and when the page is hidden
+or left. It takes the place of the saved one of its kind with its first move,
+so following a link or looking at a new puzzle loses nothing. An address that
+names the saved puzzle, or only its kind, resumes it; no address, the game
+last on screen. Storage that fails is silent. A server could keep the same
+bytes: they need nothing beside them.
 
 ## The server (crates/server)
 

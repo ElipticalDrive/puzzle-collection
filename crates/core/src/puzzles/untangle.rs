@@ -31,8 +31,6 @@
 //! Drawing is bounded by the pixels on screen: edges are stored in random
 //! order, so the first ones in view are a fair sample of them.
 
-use std::cell::Cell;
-
 use crate::{
     Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
 };
@@ -556,8 +554,8 @@ struct Tangle {
     pg: Grid,
     /// The point being dragged, its preview position and the grab offset.
     drag: Option<(u32, Pt, Pt)>,
-    /// The scale last drawn at, for the grab radius.
-    scale: Cell<f32>,
+    /// The scale it is drawn at, for the grab radius.
+    scale: f32,
 }
 
 /// `p` on the grid moved points land on.
@@ -592,7 +590,7 @@ impl Tangle {
         let wf = world(n) * FP;
         let pg = Grid::of_points(wf, Tangle::bucket(n), &pos);
         let now = Layout { pos, cross, total, crossed };
-        Tangle { wf, ends, off, inc, sol: stretch(sol), now, pg, drag: None, scale: Cell::new(32.0) }
+        Tangle { wf, ends, off, inc, sol: stretch(sol), now, pg, drag: None, scale: 32.0 }
     }
 
     /// Side of the point buckets: about as many buckets as points.
@@ -703,7 +701,7 @@ impl Tangle {
 
     /// The nearest point within the grab radius of (x, y).
     fn nearest(&self, x: f32, y: f32) -> Option<u32> {
-        let r = (0.6f64.max(14.0 / self.scale.get().max(1e-5) as f64) * FP as f64) as i64;
+        let r = (0.6f64.max(14.0 / self.scale.max(1e-5) as f64) * FP as f64) as i64;
         let (px, py) = ((x as f64 * FP as f64) as i64, (y as f64 * FP as f64) as i64);
         let mut best: Option<(i128, u32)> = None;
         self.pg.rect(px - r, py - r, px + r, py + r, |c| {
@@ -793,8 +791,11 @@ impl Rules for Tangle {
         }
     }
 
+    fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+    }
+
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        self.scale.set(v.scale);
         let s = v.scale.max(1e-6);
         let f = FP as f64;
         let w = (self.wf / FP) as f32;

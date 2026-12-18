@@ -11,7 +11,9 @@ generated, unless --query presses something.
 --query adds to the address's query: `shot=full` (the page becomes the Screenshot button's
 picture of the whole board), `open=new`, `open=custom` or `open=help` (that panel is open),
 `press=ArrowLeft,5,click:1.5:0.5` (keys and left clicks, in world units, sent to the game),
-and with it `t=0.5` (the last move's animation stands still halfway).
+and with it `t=0.5` (the last move's animation stands still halfway) or `reload` (the page then
+leaves and opens again without an address: the picture shows what was saved). Saved games do
+not pass from one run to the next: each serves at another port, which is another site.
 Needs Chromium: the flatpak org.chromium.Chromium, or `chromium` / `google-chrome` on PATH."""
 import argparse
 import pathlib

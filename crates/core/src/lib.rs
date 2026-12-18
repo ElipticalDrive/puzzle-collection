@@ -19,12 +19,14 @@ pub mod game;
 pub mod params;
 pub mod puzzles;
 pub mod rng;
+pub mod save;
 
 pub use codec::{Reader, Writer};
 pub use draw::{Canvas, PALETTE, Theme, View};
 pub use game::{Act, Button, Game, Input, Puzzle, Rules, Session, Tool, key};
 pub use params::{Kind, ParamSpec, Params};
 pub use rng::Rng;
+pub use save::{Command, Play, Saved};
 
 /// Look a puzzle kind up by its id.
 pub fn find(id: &str) -> Option<&'static dyn Puzzle> {

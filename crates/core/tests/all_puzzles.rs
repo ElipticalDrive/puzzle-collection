@@ -1,7 +1,9 @@
 //! The harness every puzzle must pass, whatever its rules. A new puzzle is
 //! covered the moment it is registered in `puzzles::all`.
 
-use efpc_core::{Button, Canvas, Input, Params, Rng, Theme, View, catalog_json, find, generate, load, puzzles};
+use efpc_core::{
+    Button, Canvas, Command, Input, Params, Play, Rng, Saved, Theme, View, catalog_json, find, generate, load, puzzles,
+};
 
 fn snapshot(game: &dyn efpc_core::Game) -> (Vec<u32>, Vec<u8>) {
     snapshot_by(game, |view, theme, canvas| game.draw(view, theme, canvas))
@@ -212,5 +214,183 @@ fn bad_descriptions_are_errors_not_panics() {
                 snapshot(&*game);
             }
         }
+    }
+}
+
+/// Everything the player can see of a game, at rest.
+fn face(play: &Play) -> impl PartialEq + std::fmt::Debug + use<> {
+    let g = play.game();
+    (snapshot(g), g.status(), g.solved(), g.can_undo(), g.can_redo(), g.tool(), g.epoch())
+}
+
+/// Random play: clicks, strokes and bursts of small drags on and around the
+/// board, keys, tools, commands, and views at changing scales.
+fn play_at_random(play: &mut Play, rng: &mut Rng, steps: usize) {
+    let (w, h) = play.game().size();
+    let tools = play.game().tools().len();
+    let point = |rng: &mut Rng| {
+        let mut at = |size: f32| rng.below(100_000) as f32 / 100_000.0 * (size + 2.0) - 1.0;
+        (at(w), at(h))
+    };
+    for _ in 0..steps {
+        match rng.below(24) {
+            0 => {
+                let keys = [1, 2, 3, 4, 8, 13, 32, 48, 49, 50, 53, 57, 97, 0x1F9E9];
+                play.input(&Input::Key(keys[rng.below(keys.len())]));
+            }
+            1 | 2 if tools > 0 => play.set_tool(rng.below(tools + 1)),
+            3 | 4 => {
+                play.command(Command::Undo);
+            }
+            5 => {
+                play.command(Command::Redo);
+            }
+            6 if rng.below(8) == 0 => {
+                play.command([Command::Restart, Command::Solve][rng.below(2)]);
+            }
+            7 => {
+                // Looking at the board must not matter, except as `set_scale` says.
+                let scale = [0.5, 3.7, 20.0, 64.0, 150.0][rng.below(5)];
+                play.set_scale(scale);
+                let mut canvas = Canvas::default();
+                play.game().draw(&View { x0: 0.0, y0: 0.0, x1: 5.0, y1: 5.0, scale }, &Theme::DARK, &mut canvas);
+            }
+            k => {
+                let button = [Button::Left, Button::Left, Button::Right, Button::Middle][rng.below(4)];
+                let (mut x, mut y) = point(rng);
+                play.input(&Input::Down { x, y, button });
+                for _ in 0..[0, 0, 3, 12][rng.below(4)] {
+                    (x, y) = if k % 2 == 0 {
+                        point(rng)
+                    } else {
+                        (x + rng.below(100) as f32 / 99.0 - 0.5, y + rng.below(100) as f32 / 99.0 - 0.5)
+                    };
+                    play.input(&Input::Drag { x, y, button });
+                }
+                play.input(&Input::Up { x, y, button });
+            }
+        }
+    }
+}
+
+/// The premise of saved games: what the player did, done again, gives the
+/// same game, its history included.
+#[test]
+fn saved_games_resume_as_they_were_left() {
+    for (id, params) in cases() {
+        let desc = generate(id, &params, "save").unwrap();
+        for round in 0..4 {
+            let ctx = format!("{id} [{params}] round {round}");
+            let mut play = Play::new(id, &params, "save", &desc).unwrap();
+            let mut rng = Rng::new(round);
+            play_at_random(&mut play, &mut rng, [1, 30, 200, 400][round as usize]);
+            let save = play.save();
+            let saved = Saved::parse(&save).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!((saved.id, saved.seed, saved.solved), (id, "save", play.game().solved()), "{ctx}");
+            let mut back = saved.resume(&desc).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(face(&back), face(&play), "{ctx}: resumed");
+            assert_eq!(back.save(), save, "{ctx}: saved again");
+
+            // They go on alike, and their histories are the same.
+            let mut again = Rng::new(100 + round);
+            play_at_random(&mut play, &mut Rng::new(50 + round), 20);
+            play_at_random(&mut back, &mut Rng::new(50 + round), 20);
+            assert_eq!(face(&back), face(&play), "{ctx}: played on");
+            for command in [Command::Undo, Command::Redo] {
+                let mut n = 0;
+                while play.command(command) {
+                    assert!(back.command(command), "{ctx}: {command:?} {n}");
+                    if again.below(40) == 0 {
+                        assert_eq!(face(&back), face(&play), "{ctx}: {command:?} {n}");
+                    }
+                    n += 1;
+                }
+                assert!(!back.command(command), "{ctx}: more to {command:?}");
+                assert_eq!(face(&back), face(&play), "{ctx}: after every {command:?}");
+            }
+        }
+    }
+}
+
+/// A save made in the middle of a stroke comes back with the button let go.
+#[test]
+fn a_save_made_with_a_button_held_is_released() {
+    for p in puzzles::all() {
+        let desc = generate(p.id(), "", "held").unwrap();
+        let mut play = Play::new(p.id(), "", "held", &desc).unwrap();
+        let (w, h) = play.game().size();
+        let button = Button::Left;
+        play.input(&Input::Down { x: w * 0.4, y: h * 0.45, button });
+        play.input(&Input::Drag { x: w * 0.6, y: h * 0.45, button });
+        let back = Saved::parse(&play.save()).unwrap().resume(&desc).unwrap();
+        play.input(&Input::Up { x: w * 0.6, y: h * 0.45, button });
+        assert_eq!(face(&back), face(&play), "{}", p.id());
+    }
+}
+
+/// Journals that are whole by their checksum but nonsense: errors or games, never a panic.
+#[test]
+fn nonsense_journals_do_not_panic() {
+    let sum = |save: &mut [u8]| {
+        let h = save[5..].iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+        save[1..5].copy_from_slice(&h.to_le_bytes());
+    };
+    for p in puzzles::all() {
+        let desc = generate(p.id(), "", "bad").unwrap();
+        let mut play = Play::new(p.id(), "", "bad", &desc).unwrap();
+        let empty = play.save().len();
+        let mut rng = Rng::new(8);
+        play_at_random(&mut play, &mut rng, 40);
+        let save = play.save();
+        for _ in 0..100 {
+            let mut bad = save.clone();
+            let at = empty + rng.below(bad.len() - empty);
+            bad[at] = rng.below(256) as u8;
+            sum(&mut bad);
+            let _ = Saved::parse(&bad).and_then(|s| s.resume(&desc).map(|_| ()));
+        }
+        // Another puzzle's id in an otherwise good save.
+        let other = if p.id() == "map" { "pegs" } else { "map" };
+        let mut foreign = vec![save[0], 0, 0, 0, 0, other.len() as u8];
+        foreign.extend_from_slice(other.as_bytes());
+        foreign.extend_from_slice(&save[6 + p.id().len()..]);
+        sum(&mut foreign);
+        assert!(Saved::parse(&foreign).and_then(|s| s.resume(&desc).map(|_| ())).is_err(), "{}", p.id());
+    }
+}
+
+/// What a long game costs. Run with `--release -- --ignored --nocapture long_journals`.
+#[test]
+#[ignore = "a measurement"]
+fn long_journals() {
+    const EVENTS: usize = 100_000;
+    let mut rows = Vec::new();
+    for p in puzzles::all() {
+        let desc = generate(p.id(), "", "long").unwrap();
+        // Taps only, then strokes of 40 moves of up to 0.3 units, about 10 pixels.
+        for (kind, drags) in [("taps", 0), ("strokes", 40)] {
+            let mut play = Play::new(p.id(), "", "long", &desc).unwrap();
+            let (w, h) = play.game().size();
+            let mut rng = Rng::new(4);
+            let button = Button::Left;
+            for _ in 0..EVENTS / (drags + 2) {
+                let (mut x, mut y) = (rng.below(1000) as f32 / 1000.0 * w, rng.below(1000) as f32 / 1000.0 * h);
+                play.input(&Input::Down { x, y, button });
+                let (dx, dy) = (rng.below(60) as f32 / 100.0 - 0.3, rng.below(60) as f32 / 100.0 - 0.3);
+                for _ in 0..drags {
+                    (x, y) = ((x + dx).clamp(0.0, w), (y + dy).clamp(0.0, h));
+                    play.input(&Input::Drag { x, y, button });
+                }
+                play.input(&Input::Up { x, y, button });
+            }
+            let save = play.save();
+            let start = std::time::Instant::now();
+            Saved::parse(&save).unwrap().resume(&desc).unwrap();
+            rows.push((start.elapsed().as_secs_f64() * 1e3, save.len(), p.id(), kind));
+        }
+    }
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (ms, bytes, id, kind) in rows {
+        println!("{id:>14} {kind:>7} {ms:9.1} ms {bytes:8} bytes");
     }
 }

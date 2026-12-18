@@ -7,15 +7,19 @@
 //! Functions that can fail return 0 on success and 1 on failure, with the
 //! error message in the output buffer.
 //!
+//! The game is held as an `efpc_core::Play`, which keeps a journal of what the
+//! player does; [`efpc_save`] gives it as one byte string and [`efpc_resume`]
+//! takes it back.
+//!
 //! The browser runs two instances: one in a worker that only generates, and
 //! one on the main thread that only plays. The crate also builds natively so
 //! the same entry points are covered by ordinary tests.
 
-use efpc_core::{Button, Canvas, Game, Input, Theme, View};
+use efpc_core::{Button, Canvas, Command, Game, Input, Play, Saved, Theme, View};
 use std::sync::Mutex;
 
 struct State {
-    game: Option<Box<dyn Game>>,
+    play: Option<Play>,
     canvas: Canvas,
     out: Vec<u8>,
 }
@@ -26,7 +30,13 @@ struct Shared(Mutex<State>);
 unsafe impl Sync for Shared {}
 
 static STATE: Shared =
-    Shared(Mutex::new(State { game: None, canvas: Canvas { cmds: Vec::new(), text: Vec::new() }, out: Vec::new() }));
+    Shared(Mutex::new(State { play: None, canvas: Canvas { cmds: Vec::new(), text: Vec::new() }, out: Vec::new() }));
+
+impl State {
+    fn game(&self) -> Option<&dyn Game> {
+        self.play.as_ref().map(Play::game)
+    }
+}
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -113,31 +123,82 @@ pub unsafe extern "C" fn efpc_generate(
     finish(&mut state(), r)
 }
 
-/// Load a description as the current game.
+fn seat(result: Result<Play, String>) -> u32 {
+    let mut s = state();
+    let result = result.map(|play| {
+        s.play = Some(play);
+        Vec::new()
+    });
+    finish(&mut s, result)
+}
+
+/// Load a description as the current game: the one generated from this id,
+/// these parameters and this seed, which a save will name.
 ///
 /// # Safety
 /// The pointer/length pairs must be valid (see [`efpc_alloc`]).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn efpc_load(id: *const u8, id_len: usize, desc: *const u8, desc_len: usize) -> u32 {
-    let r = (|| unsafe { efpc_core::load(text(id, id_len)?, bytes(desc, desc_len)) })();
+pub unsafe extern "C" fn efpc_load(
+    id: *const u8,
+    id_len: usize,
+    params: *const u8,
+    params_len: usize,
+    seed: *const u8,
+    seed_len: usize,
+    desc: *const u8,
+    desc_len: usize,
+) -> u32 {
+    seat((|| unsafe {
+        Play::new(text(id, id_len)?, text(params, params_len)?, text(seed, seed_len)?, bytes(desc, desc_len))
+    })())
+}
+
+/// The current game's progress into the output buffer: one self-contained
+/// byte string (see `efpc_core::save`), empty if there is no game.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_save() {
     let mut s = state();
-    match r {
-        Ok(game) => {
-            s.game = Some(game);
-            finish(&mut s, Ok(Vec::new()))
-        }
-        Err(e) => finish(&mut s, Err(e)),
-    }
+    s.out = s.play.as_ref().map_or(Vec::new(), Play::save);
+}
+
+/// What a save is of, into the output buffer, as lines: id, parameters,
+/// 1 if solved else 0, moves applied; the rest is the seed.
+///
+/// # Safety
+/// The pointer/length pair must be valid (see [`efpc_alloc`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn efpc_save_info(save: *const u8, save_len: usize) -> u32 {
+    let info = Saved::parse(unsafe { bytes(save, save_len) })
+        .map(|s| format!("{}\n{}\n{}\n{}\n{}", s.id, s.params, s.solved as u32, s.moves, s.seed).into_bytes());
+    finish(&mut state(), info)
+}
+
+/// Make a saved game the current one, as it was left. `desc` is the
+/// description of the puzzle [`efpc_save_info`] names. On failure the current
+/// game stays.
+///
+/// # Safety
+/// The pointer/length pairs must be valid (see [`efpc_alloc`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn efpc_resume(save: *const u8, save_len: usize, desc: *const u8, desc_len: usize) -> u32 {
+    seat((|| unsafe { Saved::parse(bytes(save, save_len))?.resume(bytes(desc, desc_len)) })())
+}
+
+/// Grows with everything the player does: if it differs, there is something
+/// new to save.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_journal_len() -> usize {
+    state().play.as_ref().map_or(0, Play::journal_len)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_width() -> f32 {
-    state().game.as_ref().map_or(0.0, |g| g.size().0)
+    state().game().map_or(0.0, |g| g.size().0)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_height() -> f32 {
-    state().game.as_ref().map_or(0.0, |g| g.size().1)
+    state().game().map_or(0.0, |g| g.size().1)
 }
 
 /// Pointer and key input. `kind`: 0 down, 1 drag, 2 up, 3 key (the key code
@@ -157,46 +218,45 @@ pub extern "C" fn efpc_input(kind: u32, button: u32, x: f32, y: f32) -> u32 {
         3 => Input::Key(button),
         _ => return 0,
     };
-    state().game.as_mut().is_some_and(|g| g.input(&input)) as u32
+    state().play.as_mut().is_some_and(|p| p.input(&input)) as u32
 }
 
 /// `cmd`: 0 undo, 1 redo, 2 restart, 3 solve. Returns 1 if anything changed.
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_command(cmd: u32) -> u32 {
-    let mut s = state();
-    let Some(g) = s.game.as_mut() else { return 0 };
-    (match cmd {
-        0 => g.undo(),
-        1 => g.redo(),
-        2 => g.restart(),
-        3 => g.solve(),
-        _ => false,
-    }) as u32
+    let command = match cmd {
+        0 => Command::Undo,
+        1 => Command::Redo,
+        2 => Command::Restart,
+        3 => Command::Solve,
+        _ => return 0,
+    };
+    state().play.as_mut().is_some_and(|p| p.command(command)) as u32
 }
 
 /// Bit 0: solved. Bit 1: can undo. Bit 2: can redo.
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_flags() -> u32 {
-    state().game.as_ref().map_or(0, |g| g.solved() as u32 | (g.can_undo() as u32) << 1 | (g.can_redo() as u32) << 2)
+    state().game().map_or(0, |g| g.solved() as u32 | (g.can_undo() as u32) << 1 | (g.can_redo() as u32) << 2)
 }
 
 /// How long the last change takes to show, in milliseconds; 0 for at once.
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_anim_ms() -> u32 {
-    state().game.as_ref().map_or(0, |g| g.anim_ms())
+    state().game().map_or(0, |g| g.anim_ms())
 }
 
 /// Counts the moves applied to this game (wrapping), undo and redo included.
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_epoch() -> u32 {
-    state().game.as_ref().map_or(0, |g| g.epoch())
+    state().game().map_or(0, |g| g.epoch())
 }
 
 /// The status line, into the output buffer.
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_status() {
     let mut s = state();
-    s.out = s.game.as_ref().map_or(String::new(), |g| g.status()).into_bytes();
+    s.out = s.game().map_or(String::new(), |g| g.status()).into_bytes();
 }
 
 /// The toolbar as lines of `colour<TAB>label` (colour as decimal 0xRRGGBB,
@@ -205,7 +265,7 @@ pub extern "C" fn efpc_status() {
 pub extern "C" fn efpc_tools() {
     let mut s = state();
     let mut out = String::new();
-    if let Some(g) = s.game.as_ref() {
+    if let Some(g) = s.game() {
         for t in g.tools() {
             out.push_str(&format!("{}\t{}\n", t.color.map_or(-1, |c| c as i64), t.label));
         }
@@ -215,13 +275,13 @@ pub extern "C" fn efpc_tools() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_tool() -> u32 {
-    state().game.as_ref().map_or(0, |g| g.tool() as u32)
+    state().game().map_or(0, |g| g.tool() as u32)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_set_tool(tool: u32) {
-    if let Some(g) = state().game.as_mut() {
-        g.set_tool(tool as usize);
+    if let Some(p) = state().play.as_mut() {
+        p.set_tool(tool as usize);
     }
 }
 
@@ -235,7 +295,9 @@ pub extern "C" fn efpc_draw(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32, dark
     let mut s = state();
     let s = &mut *s;
     s.canvas.clear();
-    if let Some(g) = s.game.as_ref() {
+    if let Some(p) = s.play.as_mut() {
+        p.set_scale(scale);
+        let g = p.game();
         let theme = if dark != 0 { &Theme::DARK } else { &Theme::LIGHT };
         let view = View { x0, y0, x1, y1, scale };
         if t < 1.0 {
@@ -297,7 +359,7 @@ mod tests {
             assert_eq!(efpc_generate(id, id_len, params, params_len, seed, seed_len), 0);
             let desc = out();
             let (d, d_len) = give(&desc);
-            assert_eq!(efpc_load(id, id_len, d, d_len), 0);
+            assert_eq!(efpc_load(id, id_len, params, params_len, seed, seed_len, d, d_len), 0);
             efpc_free(d as *mut u8, d_len);
 
             let (bad, bad_len) = give(b"nonsense");
@@ -330,7 +392,7 @@ mod tests {
             assert_eq!(efpc_generate(id, id_len, params, 0, seed, seed_len), 0);
             let desc = out();
             let (d, d_len) = give(&desc);
-            assert_eq!(efpc_load(id, id_len, d, d_len), 0);
+            assert_eq!(efpc_load(id, id_len, params, 0, seed, seed_len, d, d_len), 0);
         }
         let draw = |t: f32| {
             let n = efpc_draw(0.0, 0.0, 4.0, 4.0, 40.0, 0, t);
@@ -344,5 +406,88 @@ mod tests {
         assert!(efpc_anim_ms() > 0);
         let (half, after) = (draw(0.5), draw(1.0));
         assert!(half != before && half != after && before != after);
+
+        saved_and_resumed();
+    }
+
+    fn info(save: &[u8]) -> (u32, String) {
+        let (s, len) = give(save);
+        let failed = unsafe { efpc_save_info(s, len) };
+        (failed, String::from_utf8(out()).unwrap())
+    }
+
+    fn resume(save: &[u8], desc: &[u8]) -> u32 {
+        let ((s, s_len), (d, d_len)) = (give(save), give(desc));
+        unsafe { efpc_resume(s, s_len, d, d_len) }
+    }
+
+    /// What the page can see of the current game.
+    fn seen() -> (Vec<u32>, Vec<u8>, u32, u32, u32, Vec<u8>) {
+        let n = efpc_draw(0.0, 0.0, efpc_width(), efpc_height(), 40.0, 0, 1.0);
+        let cmds = unsafe { std::slice::from_raw_parts(efpc_draw_ptr(), n) }.iter().map(|v| v.to_bits()).collect();
+        let text = unsafe { bytes(efpc_text_ptr(), efpc_text_len()) }.to_vec();
+        efpc_status();
+        (cmds, text, efpc_flags(), efpc_tool(), efpc_epoch(), out())
+    }
+
+    /// Play, save, forget everything (a new instance), resume; then bad saves.
+    fn saved_and_resumed() {
+        let (id, id_len) = give(b"map");
+        let (params, params_len) = give(b"w=12,h=9,n=14,c=4");
+        let (seed, seed_len) = give("a seed\nof two lines".as_bytes());
+        let desc = unsafe {
+            assert_eq!(efpc_generate(id, id_len, params, params_len, seed, seed_len), 0);
+            let desc = out();
+            let (d, d_len) = give(&desc);
+            assert_eq!(efpc_load(id, id_len, params, params_len, seed, seed_len, d, d_len), 0);
+            desc
+        };
+        assert_eq!(efpc_journal_len(), 0);
+        for i in 0..24 {
+            efpc_set_tool(i % 4);
+            let at = |k: u32| ((k * 5 % 12) as f32 + 0.3, (k * 7 % 9) as f32 + 0.6);
+            let ((x, y), (to_x, to_y)) = (at(i), at(i + 1));
+            efpc_input(0, 0, x, y);
+            efpc_input(1, 0, to_x, to_y);
+            efpc_input(2, 0, to_x, to_y);
+        }
+        assert_eq!(efpc_command(0), 1);
+        assert_eq!(efpc_flags(), 0b110);
+        let before = seen();
+        efpc_save();
+        let save = out();
+        assert_eq!(info(&save), (0, format!("map\nw=12,h=9,n=14,c=4\n0\n{}\na seed\nof two lines", before.4)));
+
+        *state() = State { play: None, canvas: Canvas::default(), out: Vec::new() };
+        assert_eq!((efpc_flags(), efpc_journal_len()), (0, 0));
+        assert_eq!(resume(&save, &desc), 0);
+        assert_eq!(seen(), before);
+        efpc_save();
+        assert_eq!(out(), save, "a resumed game saves as it was saved");
+        assert_eq!((efpc_command(2), efpc_flags()), (1, 0b100));
+        assert_eq!(resume(&save, &desc), 0);
+
+        // Every bad save is an error, and leaves the game on screen alone.
+        for len in 0..save.len() {
+            assert_eq!(info(&save[..len]).0, 1, "cut to {len} bytes");
+            assert_eq!(resume(&save[..len], &desc), 1, "cut to {len} bytes");
+        }
+        let mut rng = efpc_core::Rng::new(3);
+        for _ in 0..500 {
+            let noise: Vec<u8> = (0..rng.below(200)).map(|_| rng.below(256) as u8).collect();
+            assert_eq!(resume(&noise, &desc), 1);
+            let mut bad = save.clone();
+            bad[rng.below(save.len())] ^= 1 << rng.below(8);
+            assert_eq!(resume(&bad, &desc), 1);
+        }
+        let mut other = save.clone();
+        other[0] += 1;
+        assert!(info(&other).1.contains("another version"));
+        // Whole saves, but of another puzzle than the description's.
+        unsafe { assert_eq!(efpc_generate(id, id_len, params, params_len, seed, 1), 0) };
+        let foreign = out();
+        assert_eq!(resume(&save, &foreign), 1);
+        assert_eq!(String::from_utf8(out()).unwrap(), "this saved game is of another puzzle");
+        assert_eq!(seen(), before);
     }
 }

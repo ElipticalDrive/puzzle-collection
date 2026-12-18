@@ -95,6 +95,11 @@ pub trait Rules: 'static {
         0
     }
     fn set_tool(&mut self, _tool: usize) {}
+
+    /// The scale the board is drawn at, in pixels per unit, told before a
+    /// press if it changed. An input must depend on nothing else outside the
+    /// game: saved games are replayed (see [`crate::save`]).
+    fn set_scale(&mut self, _scale: f32) {}
 }
 
 /// A playable game, with the puzzle's move type erased.
@@ -120,6 +125,8 @@ pub trait Game {
     fn tools(&self) -> Vec<Tool>;
     fn tool(&self) -> usize;
     fn set_tool(&mut self, tool: usize);
+    /// See [`Rules::set_scale`].
+    fn set_scale(&mut self, scale: f32);
 }
 
 /// A kind of puzzle.
@@ -306,6 +313,10 @@ impl<R: Rules> Game for Session<R> {
 
     fn set_tool(&mut self, tool: usize) {
         self.rules.set_tool(tool)
+    }
+
+    fn set_scale(&mut self, scale: f32) {
+        self.rules.set_scale(scale)
     }
 }
 

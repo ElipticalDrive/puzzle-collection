@@ -70,9 +70,31 @@ export class Engine {
     return this.#out().slice();
   }
 
-  load(id, desc) {
-    this.#call(this.#x.efpc_load, id, desc);
+  /** Show the puzzle generated from these three; a save will name them. */
+  load(id, params, seed, desc) {
+    this.#call(this.#x.efpc_load, id, params, seed, desc);
   }
+
+  /** The game's progress: one self-contained string of bytes (a copy). */
+  save() {
+    this.#x.efpc_save();
+    return this.#out().slice();
+  }
+
+  /** What a save is of. Throws if it is not a whole save of this version. */
+  saveInfo(save) {
+    this.#call(this.#x.efpc_save_info, save);
+    const [id, params, solved, moves, ...seed] = this.#outText().split('\n');
+    return { id, params, seed: seed.join('\n'), solved: solved === '1', moves: Number(moves) };
+  }
+
+  /** Show a saved game as it was left; `desc` is the description of the puzzle it names. */
+  resume(save, desc) {
+    this.#call(this.#x.efpc_resume, save, desc);
+  }
+
+  /** Changes with everything the player does. */
+  journalLen() { return this.#x.efpc_journal_len(); }
 
   size() {
     return [this.#x.efpc_width(), this.#x.efpc_height()];

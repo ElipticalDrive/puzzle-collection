@@ -3,6 +3,7 @@
 
 import { loadEngine } from './engine.js';
 import { paint, css } from './paint.js';
+import { KEEP_DESC, getSave, putSave, putView, unfinished } from './saves.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('board');
@@ -16,7 +17,8 @@ let current = null;
 let wanted = null;
 
 // Camera: CSS pixels per world unit, and the world point at the canvas origin.
-const view = { scale: 32, ox: 0, oy: 0, fitScale: 32 };
+// `fitted`: the player has not moved it since the board was fitted to the window.
+const view = { scale: 32, ox: 0, oy: 0, fitScale: 32, fitted: true };
 const MAX_SCALE = 200;
 
 const store = {
@@ -100,6 +102,7 @@ function render() {
   const s = view.scale * dpr;
   const { cmds, text } = engine.draw(view.ox, view.oy, view.ox + canvas.width / s, view.oy + canvas.height / s, s, dark, motionNow());
   paint(ctx, cmds, text, s, -view.ox * s, -view.oy * s);
+  saveSoon();
 }
 
 function fit() {
@@ -115,6 +118,7 @@ function fit() {
   view.scale = Math.min(scale, 72);
   view.ox = w / 2 - cw / (2 * view.scale);
   view.oy = h / 2 - ch / (2 * view.scale);
+  view.fitted = true;
   requestRender();
 }
 
@@ -127,6 +131,7 @@ function zoomAt(clientX, clientY, factor) {
   view.scale = Math.min(MAX_SCALE, Math.max(view.fitScale * 0.5, view.scale * factor));
   view.ox = wx - px / view.scale;
   view.oy = wy - py / view.scale;
+  view.fitted = false;
   requestRender();
 }
 
@@ -143,7 +148,28 @@ function panStep(dx, dy) {
   const step = (from, by, span, size) => Math.min(size, Math.max(0, from + span / 2 + by * span / 5)) - span / 2;
   if (dx) view.ox = step(view.ox, dx, vw, w);
   if (dy) view.oy = step(view.oy, dy, vh, h);
+  view.fitted = false;
   requestRender();
+}
+
+/** The camera in terms that hold for another window: its centre and scale, or null for "fitted". */
+function cameraNow() {
+  if (view.fitted) return null;
+  return {
+    x: view.ox + canvas.clientWidth / (2 * view.scale),
+    y: view.oy + canvas.clientHeight / (2 * view.scale),
+    scale: view.scale,
+  };
+}
+
+/** Fit the board, then look where `camera` did, if it says. */
+function look(camera) {
+  fit();
+  if (!camera) return;
+  view.scale = Math.min(MAX_SCALE, Math.max(view.fitScale * 0.5, camera.scale));
+  view.ox = camera.x - canvas.clientWidth / (2 * view.scale);
+  view.oy = camera.y - canvas.clientHeight / (2 * view.scale);
+  view.fitted = false;
 }
 
 function wholeBoardVisible() {
@@ -375,9 +401,12 @@ function hashFor(game) {
   return `#${game.puzzle.id}/${game.params}/${encodeURIComponent(game.seed)}`;
 }
 
-function parseHash() {
-  const [id, params, seed] = location.hash.replace(/^#/, '').split('/');
-  return { id: id || null, params: params ? decodeURIComponent(params) : null, seed: seed ? decodeURIComponent(seed) : null };
+function parseHash(hash = location.hash) {
+  const [id, params, seed] = hash.replace(/^#/, '').split('/');
+  const plain = (part) => {
+    try { return part ? decodeURIComponent(part) : null; } catch { return part; }
+  };
+  return { id: id || null, params: plain(params), seed: plain(seed) };
 }
 
 /** The address names the game on screen, also after a failed or cancelled attempt at another. */
@@ -387,16 +416,23 @@ function syncAddress() {
 
 /** Give up the generation in flight and keep the game on screen. */
 function abandon() {
+  starts += 1;
   cancelGeneration();
   $('busy').hidden = true;
   syncAddress();
 }
 
+/** Counts the games asked for: one still looking for its save gives way to a later one. */
+let starts = 0;
+
 /**
- * Generate and show a game. Missing params fall back to the last used, missing seed to a random one.
+ * Show a game: the saved one of its kind if that is what is asked for (no seed, or the same puzzle),
+ * unless `fresh`; else a new one. Missing params fall back to the last used, missing seed to a random one.
  * Returns null when the game is on screen, otherwise the error.
  */
-async function start(id, params, seed) {
+async function start(id, params, seed, fresh = false) {
+  const turn = ++starts;
+  cancelGeneration();
   const puzzle = catalog.find((p) => p.id === id) || catalog[0];
   let canonical;
   try {
@@ -406,19 +442,58 @@ async function start(id, params, seed) {
   }
   const game = { puzzle, params: canonical, seed: seed || randomSeed() };
 
+  if (!fresh) {
+    saveNow();
+    const record = await getSave(puzzle.id);
+    if (turn !== starts) return new Cancelled();
+    const info = record && infoOf(record);
+    if (info && (params === null ? !seed : info.params === canonical && info.seed === seed)) {
+      const saved = { puzzle, params: info.params, seed: info.seed };
+      const failure = await show(saved, record);
+      if (!failure || failure instanceof Cancelled) return failure;
+      // The save is of no use: the same puzzle from its beginning if it was named, else a new one.
+    }
+  }
+  const failure = await show(game, null);
+  if (failure && !(failure instanceof Cancelled)) {
+    $('busy').hidden = true;
+    syncAddress();
+    showStatus(`Could not create this puzzle: ${failure.message}`, 'error');
+  }
+  return failure;
+}
+
+/** What a record's save is of, or null if the save is bad. */
+function infoOf(record) {
+  try {
+    const info = engine.saveInfo(record.save);
+    return info.id === record.id ? info : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Put a game on screen, resumed from `record` if there is one. Returns the error if that fails. */
+async function show(game, record) {
+  const { puzzle } = game;
+  const turn = starts;
   wanted = game;
 
   const busyTimer = setTimeout(() => { $('busy').hidden = false; }, 150);
   let desc;
   try {
-    desc = await generate(puzzle.id, game.params, game.seed);
-    engine.load(puzzle.id, desc);
+    desc = record?.desc ?? await generate(puzzle.id, game.params, game.seed);
+    // The game on screen could be played until now.
+    saveNow();
+    if (record) engine.resume(record.save, desc);
+    else engine.load(puzzle.id, game.params, game.seed, desc);
   } catch (err) {
-    if (err instanceof Cancelled) return err;
-    clearTimeout(busyTimer);
-    $('busy').hidden = true;
-    syncAddress();
-    showStatus(`Could not create this puzzle: ${err.message}`, 'error');
+    if (record && err instanceof WebAssembly.RuntimeError) {
+      // The save broke the engine: take a new one. The game that was on screen is saved.
+      current = null;
+      engine = await loadEngine();
+      if (turn !== starts) return new Cancelled();
+    }
     return err;
   } finally {
     clearTimeout(busyTimer);
@@ -426,15 +501,78 @@ async function start(id, params, seed) {
   $('busy').hidden = true;
 
   current = game;
+  current.desc = desc.length <= KEEP_DESC ? desc : undefined;
+  // What is saved of this game: how long its journal was then, when that was, and the camera.
+  current.saved = { journal: engine.journalLen(), at: record?.at ?? null, view: JSON.stringify(record?.view ?? null) };
   motion = null;
   seenEpoch = engine.epoch();
   store.set(`efpc.params.${puzzle.id}`, game.params);
-  store.set('efpc.last', puzzle.id);
+  store.set('efpc.last', hashFor(game));
   syncAddress();
   showPuzzle();
-  fit();
+  look(record?.view);
   refresh();
   return null;
+}
+
+// --------------------------------------------------------------- progress
+
+/** How long after a move it is saved. Moves made meanwhile go with it, so no more than this is lost. */
+const SAVE_DELAY = 1000;
+let saveTimer = 0;
+
+/**
+ * Save the game on screen if there is something new to save. A game takes the place of the saved one
+ * of its kind with its first move: looking at a new puzzle or following a link loses nothing.
+ * Resolves when the browser has it.
+ */
+function saveNow() {
+  clearTimeout(saveTimer);
+  saveTimer = 0;
+  if (!current) return Promise.resolve();
+  const { puzzle, saved, desc } = current;
+  const journal = engine.journalLen();
+  const camera = cameraNow();
+  const seen = JSON.stringify(camera);
+  if (journal !== saved.journal && (saved.at !== null || engine.epoch() !== 0)) {
+    // Asked of the engine at once: the next game may be about to take its place.
+    const at = Date.now();
+    const solved = engine.flags().solved;
+    const record = { id: puzzle.id, save: engine.save(), at, view: camera };
+    if (desc) record.desc = desc;
+    if (!solved) record.open = 1;
+    current.saved = { journal, at, view: seen };
+    return putSave(record).then((kept) => { if (kept) markUnfinished(puzzle.id, !solved); });
+  }
+  if (saved.at !== null && seen !== saved.view) {
+    saved.view = seen;
+    return putView(puzzle.id, saved.at, camera);
+  }
+  return Promise.resolve();
+}
+
+/** After anything changed on screen: a move, or the camera of a game that is saved. */
+function saveSoon() {
+  if (saveTimer || !current) return;
+  const { saved } = current;
+  if (engine.journalLen() !== saved.journal || (saved.at !== null && JSON.stringify(cameraNow()) !== saved.view)) {
+    saveTimer = setTimeout(saveNow, SAVE_DELAY);
+  }
+}
+
+// Either may be the last the page hears before it is gone.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
+window.addEventListener('pagehide', saveNow);
+
+/** The dot in the menu. */
+function markUnfinished(id, on) {
+  const link = $(`puzzle-${id}`);
+  if (!link) return;
+  link.toggleAttribute('data-unfinished', on);
+  const { name, blurb } = catalog.find((p) => p.id === id);
+  link.title = on ? `${blurb} (A game is in progress.)` : blurb;
+  if (on) link.setAttribute('aria-label', `${name}, game in progress`);
+  else link.removeAttribute('aria-label');
 }
 
 /** The canonical parameters of each preset, by index. */
@@ -669,6 +807,7 @@ canvas.addEventListener('pointermove', (e) => {
     view.scale = Math.min(MAX_SCALE, Math.max(view.fitScale * 0.5, pinch.scale * now.d / pinch.d));
     view.ox = pinch.wx - (now.mx - rect.left) / view.scale;
     view.oy = pinch.wy - (now.my - rect.top) / view.scale;
+    view.fitted = false;
     requestRender();
     return;
   }
@@ -677,6 +816,7 @@ canvas.addEventListener('pointermove', (e) => {
     view.oy -= (e.clientY - pan.y) / view.scale;
     pan.x = e.clientX;
     pan.y = e.clientY;
+    view.fitted = false;
     requestRender();
     return;
   }
@@ -923,7 +1063,7 @@ function generateFromMenu(params, seed) {
   const { puzzle } = basis();
   closeMenu();
   focusBoard();
-  return start(puzzle.id, params, seed);
+  return start(puzzle.id, params, seed, true);
 }
 
 function sameSettings() {
@@ -1179,7 +1319,7 @@ $('puzzles').addEventListener('click', (e) => {
   // The puzzle already on screen stays as it is.
   if (current && link.dataset.id === current.puzzle.id) {
     e.preventDefault();
-    if (pending) abandon();
+    abandon();
   }
   closeList();
   focusBoard();
@@ -1273,11 +1413,21 @@ async function boot() {
   new ResizeObserver(resize).observe(canvas);
   resize();
 
-  const { id, params, seed } = parseHash();
-  await start(id || store.get('efpc.last'), params, seed);
+  const marks = unfinished().then((ids) => ids.forEach((id) => markUnfinished(id, true)));
+  // Without an address: the game last on screen.
+  const { id, params, seed } = location.hash.length > 1 ? parseHash() : parseHash(store.get('efpc.last') ?? '');
+  await start(id, params, seed);
 
   // For looking at the page without a hand on it (scripts/shot.py --query).
   if (query.has('press') && current) pressAll(query.get('press').split(','), query.get('t'));
+  if (query.has('reload')) {
+    // Leave and come back as a visitor without an address: what is seen then was saved.
+    await saveNow();
+    for (const key of ['press', 't', 'reload']) query.delete(key);
+    location.replace(`${location.pathname}?${query}`);
+    return;
+  }
+  await marks;
   if (query.get('shot') === 'full' && current) {
     const { canvas: picture } = renderWholeBoard();
     document.body.className = 'shot';

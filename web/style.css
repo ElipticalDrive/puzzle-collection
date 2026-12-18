@@ -129,6 +129,17 @@ button.primary:hover:not(:disabled) { background: var(--accent); filter: brightn
   text-decoration: none;
 }
 
+/* A game in progress. */
+#puzzles a[data-unfinished] { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+#puzzles a[data-unfinished]::after {
+  content: "";
+  flex: none;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--accent);
+}
+#puzzles a[data-unfinished][aria-current="page"]::after { background: currentColor; }
 #puzzles a:hover { background: var(--hover); }
 #puzzles a.active { outline: 2px solid var(--accent); outline-offset: -2px; }
 #puzzles a[aria-current="page"].active { outline-color: var(--ink); }
