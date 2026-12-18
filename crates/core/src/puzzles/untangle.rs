@@ -44,10 +44,11 @@
 //! gives the length of line in every small square of the view, and the square
 //! is shaded as dark as drawing all of them there would make it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer, key,
+    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, SOLVE_ENTRIES, Session, Theme,
+    View, Writer, key,
 };
 
 pub struct Untangle;
@@ -69,6 +70,10 @@ const MIN_N: usize = 4;
 const MAX_N: usize = 200_000;
 /// Degree limit while adding edges.
 const MAX_DEG: usize = 4;
+/// Solve goes step by step while undoing one of its entries tests points
+/// against no more lines than this in all: about as many as a move of one
+/// point does on the largest board.
+const MAX_RECOUNT: usize = 2 * MAX_N;
 /// Nearest neighbours offered as edges per point.
 const NEAR: usize = 6;
 /// Bucket side on the solution's lattice (about one point per bucket).
@@ -115,7 +120,9 @@ impl Puzzle for Untangle {
          puzzle was made from. A great many lines in view are shown as shading, as dark as drawing every one of them \
          would make it, with only some drawn singly; zoom in on a point to see all of its lines. Keys: the arrows \
          move a ring to the nearest point that way; Enter picks that point up, the arrows then move it a step and \
-         W, A, S, D four steps; Enter puts it down (not onto another point) and X puts it back."
+         W, A, S, D four steps; Enter puts it down (not onto another point) and X puts it back. Solve moves the \
+         points one by one to where they were when the puzzle was made, until no lines cross; with more than \
+         about 14000 out of place it is one move."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -285,10 +292,15 @@ fn edges_cross(pos: &[Pt], e: (u32, u32), f: (u32, u32)) -> bool {
             let (a, b) = if e.0 == f.0 || e.0 == f.1 { (e.0, e.1) } else { (e.1, e.0) };
             let c = if f.0 == a { f.1 } else { f.0 };
             let (pa, pb, pc) = (p(a), p(b), p(c));
-            let dot = |u: i64, v: i64| u as i128 * v as i128;
-            orient(pa, pb, pc) == 0 && dot(pb.0 - pa.0, pc.0 - pa.0) + dot(pb.1 - pa.1, pc.1 - pa.1) > 0
+            along(pa, pb, pc)
         }
     }
+}
+
+/// Whether the segments from `o` to `a` and to `b` run along each other.
+fn along(o: Pt, a: Pt, b: Pt) -> bool {
+    let dot = |u: i64, v: i64| u as i128 * v as i128;
+    orient(o, a, b) == 0 && dot(a.0 - o.0, b.0 - o.0) + dot(a.1 - o.1, b.1 - o.1) > 0
 }
 
 /// Deterministic sine and cosine from basic arithmetic only (the platform's
@@ -654,7 +666,12 @@ struct Tangle {
     off: Vec<u32>,
     inc: Vec<u32>,
     sol: Vec<Pt>,
+    /// The points in order around the circle they start on.
+    order: Vec<u32>,
     now: Layout,
+    /// Between [`Rules::batch`]es: where each point moved was before, in the
+    /// order of the moves. The crossings and `pg` are still those of then.
+    late: Option<Vec<(u32, Pt)>>,
     /// Points by place.
     pg: Points,
     /// The point being dragged, its preview position and the grab offset.
@@ -707,7 +724,9 @@ impl Tangle {
             off,
             inc,
             sol: stretch(sol),
+            order: order.to_vec(),
             now,
+            late: None,
             pg,
             drag: None,
             chosen: 0,
@@ -774,7 +793,7 @@ impl Tangle {
                     if o == c || o == d {
                         // Sharing `o`: only when one runs along the other.
                         let q = if o == c { pd } else { pc };
-                        orient(po, p, q) == 0 && (within(po, p, q) || within(po, q, p))
+                        along(po, p, q)
                     } else {
                         sides_meet(side_p, side, p, po, pc, pd)
                     }
@@ -812,6 +831,83 @@ impl Tangle {
             }
         }
         self.pg.shift(i, from, to);
+    }
+
+    /// Bring the crossings and buckets up to date with the points moved in a
+    /// batch: from the layout before it, the solution or the start, whichever
+    /// has the fewest points elsewhere, those are moved one by one.
+    fn settle(&mut self) {
+        let Some(late) = self.late.as_mut().map(std::mem::take).filter(|late| !late.is_empty()) else { return };
+        let mut old = self.now.pos.clone();
+        for &(i, from) in late.iter().rev() {
+            old[i as usize] = from;
+        }
+        let to = std::mem::take(&mut self.now.pos);
+        let off = |base: &[Pt]| {
+            crate::work::tick(base.len());
+            base.iter().zip(&to).filter(|(a, b)| a != b).count()
+        };
+        let from_old = off(&old);
+        let mut base = (old, None);
+        // A few moves are cheaper than looking for another way.
+        if from_old > 4 {
+            let from_sol = off(&self.sol);
+            if from_sol < from_old {
+                base = (self.sol.clone(), Some(vec![0; self.ends.len()]));
+            }
+            let start = circle(&self.order);
+            if off(&start) < from_old.min(from_sol) {
+                base = (start, Some(interleaved(&self.ends, &self.order)));
+            }
+        }
+        self.now.pos = base.0;
+        if let Some(cross) = base.1 {
+            self.now.total = cross.iter().map(|&k| k as u64).sum::<u64>() / 2;
+            self.now.crossed = cross.iter().filter(|&&k| k > 0).count();
+            self.now.cross = cross;
+            self.pg = Points::new(self.pg.b, &self.now.pos);
+        }
+        for (i, &p) in to.iter().enumerate() {
+            if self.now.pos[i] != p {
+                self.shift(i as u32, p);
+            }
+        }
+    }
+
+    /// The ends of two lines that cross, if any do.
+    fn witness(&self) -> Option<[u32; 4]> {
+        let e = self.ends[self.now.cross.iter().position(|&k| k > 0)?];
+        let f = self.ends.iter().find(|&&f| f != e && edges_cross(&self.now.pos, e, f))?;
+        Some([e.0, e.1, f.0, f.1])
+    }
+
+    /// The points not at their place in the solution, in an order in which a
+    /// place is free when its point comes, as far as there is one; those of
+    /// `last` at the end.
+    fn astray(&self, last: &[u32]) -> Vec<u32> {
+        let wrong = |i: u32| self.now.pos[i as usize] != self.sol[i as usize];
+        let all = || (0..self.sol.len() as u32).filter(|&i| wrong(i));
+        // Places of the solution are on the grid, points of the circle hardly ever.
+        let at = |i: u32| self.now.pos[i as usize];
+        let in_way: HashMap<Pt, u32> = all().filter(|&i| at(i) == snapped(at(i))).map(|i| (at(i), i)).collect();
+        let mut seen = vec![false; self.sol.len()];
+        for &i in last {
+            seen[i as usize] = true;
+        }
+        let (mut out, mut chain) = (Vec::new(), Vec::new());
+        for i in all() {
+            let mut next = Some(i);
+            while let Some(j) = next.filter(|&j| !std::mem::replace(&mut seen[j as usize], true)) {
+                chain.push(j);
+                next = in_way.get(&self.sol[j as usize]).copied();
+            }
+            out.extend(chain.drain(..).rev());
+        }
+        let mut last: Vec<u32> = last.iter().copied().filter(|&i| wrong(i)).collect();
+        last.sort_unstable();
+        last.dedup();
+        out.extend(last);
+        out
     }
 
     /// Where the dragged point goes with the pointer at (x, y).
@@ -1123,12 +1219,17 @@ impl Rules for Tangle {
         match mv {
             TMove::Point(i, to) => {
                 let from = self.now.pos[i as usize];
-                if from != to {
+                if let Some(late) = &mut self.late {
+                    late.push((i, from));
+                    self.now.pos[i as usize] = to;
+                } else if from != to {
                     self.shift(i, to);
                 }
                 TMove::Point(i, from)
             }
             TMove::All(mut new) => {
+                // The layout given back goes with its crossings.
+                self.settle();
                 std::mem::swap(&mut self.now, &mut new);
                 self.pg = Points::new(self.pg.b, &self.now.pos);
                 TMove::All(new)
@@ -1144,6 +1245,44 @@ impl Rules for Tangle {
         // `decode` has checked that the solution has no crossings.
         let cross = vec![0; self.ends.len()];
         TMove::All(Box::new(Layout { pos: self.sol.clone(), cross, total: 0, crossed: 0 }))
+    }
+
+    /// Each point that is not at its place in the solution, up to the first
+    /// layout without crossings. Two lines that cross now are left for last:
+    /// until one of their ends moves, nothing has to be looked at. `None`
+    /// where undoing one entry would take too long to count, see [`MAX_RECOUNT`].
+    fn solve_steps(&self) -> Option<Vec<TMove>> {
+        let last = self.witness()?;
+        let mut steps = self.astray(&last);
+        if steps.len().div_ceil(SOLVE_ENTRIES) * self.ends.len() > MAX_RECOUNT {
+            return None;
+        }
+        let sure = steps.len() - steps.iter().rev().take_while(|i| last.contains(i)).count();
+        let mut pos = self.sol.clone();
+        for &i in &steps[sure..] {
+            pos[i as usize] = self.now.pos[i as usize];
+        }
+        for k in sure..steps.len() {
+            let i = steps[k] as usize;
+            pos[i] = self.sol[i];
+            // All other lines are those of the solution.
+            let moving = steps[k + 1..].iter().flat_map(|&i| self.edges_at(i));
+            let crossed = |&e: &u32| {
+                let e = self.ends[e as usize];
+                crate::work::tick(self.ends.len());
+                self.ends.iter().any(|&f| f != e && edges_cross(&pos, e, f))
+            };
+            if !moving.into_iter().any(crossed) {
+                steps.truncate(k + 1);
+                break;
+            }
+        }
+        Some(steps.into_iter().map(|i| TMove::Point(i, self.sol[i as usize])).collect())
+    }
+
+    fn batch(&mut self, on: bool) {
+        self.settle();
+        self.late = on.then(Vec::new);
     }
 
     fn status(&self) -> String {
@@ -1767,6 +1906,8 @@ mod tests {
         };
         arrows(&g, "start");
         moves(&mut g, "start");
+        // Too many to undo in runs; with few out of place it goes by steps.
+        assert!(g.solve_steps().is_none());
         let mv = g.solve_move();
         g.apply(mv);
         views(&g, "solved");
@@ -1822,5 +1963,137 @@ mod tests {
             .collect();
         println!("darkness at 1000, 5000, 20000 points: {shades:.3?}");
         assert!(shades[0] + 0.05 < shades[1] && shades[1] + 0.02 < shades[2], "{shades:?}");
+    }
+
+    /// Solve adds `steps` entries, which undone give the state it was pressed
+    /// in, and a save made after it comes back as the same game.
+    fn solve_takes(play: &mut crate::Play, desc: &[u8], steps: usize) {
+        let look = |p: &crate::Play| {
+            let mut c = Canvas::default();
+            let (w, h) = p.game().size();
+            p.game().draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 32.0 }, &Theme::LIGHT, &mut c);
+            (format!("{:?}", c.cmds), p.game().status())
+        };
+        let before = look(play);
+        assert!(!play.game().solved() && play.command(crate::Command::Solve) && play.game().solved());
+        let solved = look(play);
+        let mut back = crate::Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+        for p in [play, &mut back] {
+            assert!(p.game().solved() && look(p) == solved);
+            for _ in 0..steps {
+                assert!(look(p) != before && p.command(crate::Command::Undo));
+            }
+            assert!(look(p) == before, "not {steps} steps");
+        }
+        // A save made before there were steps: the solve in it is one move.
+        assert!(back.command(crate::Command::SolveAtOnce) && back.game().solved());
+        let mut old = crate::Saved::parse(&back.save()).unwrap().resume(desc).unwrap();
+        assert!(look(&old) == look(&back) && old.game().epoch() == back.game().epoch());
+        assert!(old.command(crate::Command::Undo) && look(&old) == before);
+    }
+
+    /// Drag the point at `from` to `to`.
+    fn carry(play: &mut crate::Play, from: Pt, to: Pt) {
+        let u = |v: i64| (v as f64 / FP as f64) as f32;
+        let button = Button::Left;
+        // The pointer is kept rounded down to the grid, a point is taken to
+        // the nearest place on it: let go as far off as it was taken.
+        let off = |v: i64| snapped((v, 0)).0 - v.div_euclid(SNAP) * SNAP;
+        let to = (to.0 - off(from.0), to.1 - off(from.1));
+        assert!(play.input(&Input::Down { x: u(from.0), y: u(from.1), button }));
+        play.input(&Input::Up { x: u(to.0), y: u(to.1), button });
+    }
+
+    #[test]
+    fn solving_is_a_step_for_each_point_out_of_place() {
+        let desc = crate::generate("untangle", "n=50", "steps").unwrap();
+        let mut play = crate::Play::new("untangle", "n=50", "steps", &desc).unwrap();
+        let (_, sol, order, _) = decode(&desc).unwrap();
+        let (sol, start) = (stretch(&sol), circle(&order));
+        for i in 0..20 {
+            carry(&mut play, start[i], sol[i]);
+        }
+        // Three of those wrong again, and one of the others elsewhere.
+        for i in [2, 5, 11] {
+            carry(&mut play, sol[i], (sol[i].0 - 100 * FP, sol[i].1));
+        }
+        carry(&mut play, start[30], (200 * FP, 200 * FP));
+        solve_takes(&mut play, &desc, 30 + 3);
+    }
+
+    /// Each state on the way, forward and back, has the crossings it has when
+    /// counted anew, and only the last has none.
+    #[test]
+    fn every_step_of_the_way_counts_right() {
+        let count = |g: &Tangle| {
+            let mut k = vec![0; g.ends.len()];
+            for i in 0..k.len() {
+                for j in 0..i {
+                    let hit = edges_cross(&g.now.pos, g.ends[i], g.ends[j]) as u32;
+                    k[i] += hit;
+                    k[j] += hit;
+                }
+            }
+            k
+        };
+        let right = |g: &Tangle| {
+            let k = count(g);
+            assert_eq!(g.now.cross, k);
+            assert_eq!(g.now.total, k.iter().map(|&k| k as u64).sum::<u64>() / 2);
+            assert_eq!(g.now.crossed, k.iter().filter(|&&k| k > 0).count());
+            assert_eq!(g.pg.cells, Points::new(g.pg.b, &g.now.pos).cells);
+        };
+        for seed in 0..60 {
+            let n = [4, 6, 10, 40][seed % 4];
+            let (ends, sol, order, _) = make(n, &format!("way{seed}"));
+            let mut g = Tangle::new(ends, &sol, &order, true);
+            let mut rng = Rng::new(seed as u64);
+            // Every third one with points at each other's places.
+            if seed % 3 == 0 {
+                let to = g.sol.clone();
+                for i in 0..n {
+                    g.apply(TMove::Point(i as u32, to[(i + 1) % n]));
+                }
+                right(&g);
+            }
+            if g.solved() {
+                continue;
+            }
+            let (start, off) = (g.now.clone(), (0..n).filter(|&i| g.now.pos[i] != g.sol[i]).count());
+            let steps = g.solve_steps().unwrap();
+            assert!(steps.len() <= off);
+            let mut back = Vec::new();
+            for mv in steps {
+                assert!(!g.solved(), "seed {seed}");
+                back.push(g.apply(mv));
+                right(&g);
+            }
+            assert!(g.solved(), "seed {seed}");
+            // Back in runs of any length, the counting put off.
+            while !back.is_empty() {
+                g.batch(true);
+                for _ in 0..1 + rng.below(back.len()) {
+                    g.apply(back.pop().unwrap());
+                }
+                g.batch(false);
+                right(&g);
+            }
+            assert_eq!((&g.now.pos, &g.now.cross), (&start.pos, &start.cross));
+            // And there in one batch, with the old move of a whole layout in it.
+            let steps = g.solve_steps().unwrap();
+            g.batch(true);
+            let mut back: Vec<TMove> = steps.into_iter().map(|mv| g.apply(mv)).collect();
+            let mv = g.solve_move();
+            back.push(g.apply(mv));
+            g.batch(false);
+            right(&g);
+            g.batch(true);
+            while let Some(mv) = back.pop() {
+                g.apply(mv);
+            }
+            g.batch(false);
+            right(&g);
+            assert_eq!(g.now.pos, start.pos);
+        }
     }
 }

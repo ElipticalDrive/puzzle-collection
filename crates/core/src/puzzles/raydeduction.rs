@@ -18,6 +18,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::game::{cell_steps, mark};
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, Tool,
     View, Writer, key,
@@ -480,6 +481,15 @@ impl Rules for RayGame {
         Mv { kind: Kind::Marks(marks), err: NONE, won: true }
     }
 
+    /// Each mark that is missing or misplaced, then the check. Locks are
+    /// notes: they stay, except on a ball.
+    fn solve_steps(&self) -> Option<Vec<Mv>> {
+        let set = |i, to| Mv { kind: Kind::Mark(i, to), err: NONE, won: false };
+        let mut steps = cell_steps(&self.mark, |i, now| mark(self.hidden[i], now, 1, 0), set)?;
+        steps.push(Mv { kind: Kind::None, err: NONE, won: true });
+        Some(steps)
+    }
+
     fn status(&self) -> String {
         let n = self.balls.len();
         let hidden = if self.range == 0 || self.won {
@@ -886,5 +896,60 @@ mod tests {
         // Solved: more balls than some views have samples.
         assert!(game.solve());
         assert!(draw(&*game).contains(&t.good));
+    }
+
+    /// Solve adds `steps` entries, which undone give the state it was pressed
+    /// in, and a save made after it comes back as the same game.
+    fn solve_takes(play: &mut crate::Play, desc: &[u8], steps: usize) {
+        let look = |p: &crate::Play| {
+            let mut c = Canvas::default();
+            let (w, h) = p.game().size();
+            p.game().draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 32.0 }, &Theme::LIGHT, &mut c);
+            (format!("{:?}", c.cmds), p.game().status())
+        };
+        let before = look(play);
+        assert!(!play.game().solved() && play.command(crate::Command::Solve) && play.game().solved());
+        let solved = look(play);
+        let mut back = crate::Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+        for p in [play, &mut back] {
+            assert!(p.game().solved() && look(p) == solved);
+            for _ in 0..steps {
+                assert!(look(p) != before && p.command(crate::Command::Undo));
+            }
+            assert!(look(p) == before, "not {steps} steps");
+        }
+        // A save made before there were steps: the solve in it is one move.
+        assert!(back.command(crate::Command::SolveAtOnce) && back.game().solved());
+        let mut old = crate::Saved::parse(&back.save()).unwrap().resume(desc).unwrap();
+        assert!(look(&old) == look(&back) && old.game().epoch() == back.game().epoch());
+        assert!(old.command(crate::Command::Undo) && look(&old) == before);
+    }
+
+    #[test]
+    fn solving_is_a_step_for_each_wrong_mark_and_the_check() {
+        let params = "w=8,h=8,balls=5,range=0";
+        let desc = generate("raydeduction", params, "steps").unwrap();
+        let mut play = crate::Play::new("raydeduction", params, "steps", &desc).unwrap();
+        let (w, _, _, _, balls) = parse(&desc).unwrap();
+        let empty: Vec<usize> = (0..w * w).filter(|i| !balls.contains(i)).collect();
+        let mut click = |x: usize, y: usize, button| {
+            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+            assert!(play.input(&Input::Down { x, y, button }));
+            play.input(&Input::Up { x, y, button });
+        };
+        click(0, 3, Button::Left);
+        let mut on = |i: usize, button| click(i % w + 1, i / w + 1, button);
+        // Two right, a ball locked, three misplaced, a lock that is right.
+        on(balls[0], Button::Left);
+        on(balls[1], Button::Left);
+        on(balls[2], Button::Right);
+        for &i in &empty[..3] {
+            on(i, Button::Left);
+        }
+        on(empty[3], Button::Right);
+        // A check that fails, so that its ray is shown in red.
+        play.input(&Input::Key(key::ENTER));
+        assert!(play.game().status().contains("Wrong"), "{}", play.game().status());
+        solve_takes(&mut play, &desc, 3 + 3 + 1);
     }
 }

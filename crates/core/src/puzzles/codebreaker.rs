@@ -358,6 +358,16 @@ impl Rules for Breaker {
         Move::Solve
     }
 
+    /// Each hole that differs from the code, then the guess. With no guess
+    /// left the last one is first taken back, to be put right.
+    fn solve_steps(&self) -> Option<Vec<Move>> {
+        let last = if self.over() { self.rows.last() } else { None };
+        let row = last.map_or(&self.cur, |r| &r.guess);
+        let wrong = self.code.iter().zip(row).enumerate().filter(|(_, (code, peg))| code != peg);
+        let holes = wrong.map(|(i, (&code, _))| Move::Set(i as u8, code));
+        Some(last.map(|_| Move::Unsubmit).into_iter().chain(holes).chain([Move::Submit]).collect())
+    }
+
     fn status(&self) -> String {
         if self.wins > 0 {
             let n = self.rows.len();
@@ -529,7 +539,10 @@ mod tests {
         assert!(g.status().contains("Out of guesses"));
         assert!(!g.input(&Input::Key(key::ENTER)));
         assert!(g.solve() && g.solved());
-        assert!(g.undo() && !g.solved());
+        // The last guess was taken back, its wrong hole filled, and made again.
+        for _ in 0..3 {
+            assert!(g.undo() && !g.solved());
+        }
         assert!(g.status().contains("Out of guesses"));
     }
 
@@ -587,5 +600,64 @@ mod tests {
         assert!(g.input(&Input::Key(key_of(code[0]))));
         assert!(g.input(&Input::Key(key::ENTER)));
         assert!(!g.solved());
+    }
+
+    /// Solve adds `steps` entries, which undone give the state it was pressed
+    /// in, and a save made after it comes back as the same game.
+    fn solve_takes(play: &mut crate::Play, desc: &[u8], steps: usize) {
+        let look = |p: &crate::Play| {
+            let mut c = Canvas::default();
+            let (w, h) = p.game().size();
+            p.game().draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 32.0 }, &Theme::LIGHT, &mut c);
+            (format!("{:?}", c.cmds), p.game().status())
+        };
+        let before = look(play);
+        assert!(!play.game().solved() && play.command(crate::Command::Solve) && play.game().solved());
+        let solved = look(play);
+        let mut back = crate::Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+        for p in [play, &mut back] {
+            assert!(p.game().solved() && look(p) == solved);
+            for _ in 0..steps {
+                assert!(look(p) != before && p.command(crate::Command::Undo));
+            }
+            assert!(look(p) == before, "not {steps} steps");
+        }
+        // A save made before there were steps: the solve in it is one move.
+        assert!(back.command(crate::Command::SolveAtOnce) && back.game().solved());
+        let mut old = crate::Saved::parse(&back.save()).unwrap().resume(desc).unwrap();
+        assert!(look(&old) == look(&back) && old.game().epoch() == back.game().epoch());
+        assert!(old.command(crate::Command::Undo) && look(&old) == before);
+    }
+
+    #[test]
+    fn solving_is_a_step_for_each_wrong_hole_and_the_guess() {
+        let params = "colours=6,pegs=4,guesses=5,dup=on,blank=off";
+        let desc = crate::generate("codebreaker", params, "steps").unwrap();
+        let code = &desc[desc.len() - 4..];
+        let mut play = crate::Play::new("codebreaker", params, "steps", &desc).unwrap();
+        let off = |k: u8| k % 6 + 1;
+        let wrong = [code[0], off(code[1]), code[2], off(code[3])];
+        let mut guess = |row: &[u8], enter: bool| {
+            for &k in row {
+                assert!(play.input(&Input::Key(key_of(k))));
+            }
+            assert!(!enter || play.input(&Input::Key(key::ENTER)));
+        };
+        // A guess made, then one hole right, one wrong and two empty.
+        guess(&wrong, true);
+        guess(&wrong[..2], false);
+        solve_takes(&mut play, &desc, 3 + 1);
+        // Out of guesses: the last one is taken back first.
+        for _ in 0..2 {
+            assert!(play.input(&Input::Key(key::BACKSPACE)));
+        }
+        for _ in 0..4 {
+            for k in wrong {
+                assert!(play.input(&Input::Key(key_of(k))));
+            }
+            assert!(play.input(&Input::Key(key::ENTER)));
+        }
+        assert!(play.game().status().starts_with("Out of guesses"));
+        solve_takes(&mut play, &desc, 1 + 2 + 1);
     }
 }

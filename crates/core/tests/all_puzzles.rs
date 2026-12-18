@@ -134,6 +134,7 @@ const STEPWISE: &[&str] = &[
     "boxpusher",
     "bridges",
     "calcudoku",
+    "codebreaker",
     "cube",
     "dominosa",
     "fillomino",
@@ -166,6 +167,7 @@ const STEPWISE: &[&str] = &[
     "nurikabe",
     "pegs",
     "pipes",
+    "raydeduction",
     "ripple",
     "rowshift",
     "samegame",
@@ -184,6 +186,7 @@ const STEPWISE: &[&str] = &[
     "tracks",
     "tubesort",
     "twiddle",
+    "untangle",
     "yajilin",
 ];
 
@@ -232,6 +235,10 @@ fn solving_is_a_step_for_each_thing_wrong() {
             "cube",
             "boxpusher",
             "slidingblocks",
+            // A click does not move a point, or does nothing once the game is won.
+            "untangle",
+            "codebreaker",
+            "raydeduction",
         ]
         .contains(&id);
         assert!(play.command(Command::Solve), "{id}");
