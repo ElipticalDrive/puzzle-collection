@@ -19,6 +19,11 @@ use crate::{
 pub struct Pegs;
 
 const MAX_SIDE: usize = 1000;
+/// How long a jump takes on screen.
+const HOP_MS: u32 = 160;
+/// How high the jumping peg rises at the middle of its hop, in cells.
+const HOP: f32 = 0.45;
+const PEG_R: f32 = 0.38;
 static BOARDS: [&str; 3] = ["cross", "octagon", "random"];
 
 static SPEC: [ParamSpec; 3] = [
@@ -72,6 +77,10 @@ impl Puzzle for Pegs {
             ("Random 60x40", "w=60,h=40,board=random"),
             ("Random 1000x700", "w=1000,h=700,board=random"),
         ]
+    }
+
+    fn animated(&self) -> bool {
+        true
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
@@ -291,11 +300,14 @@ struct PegGame {
     sel: Option<usize>,
     press: Option<usize>,
     toggle: bool,
+    /// The jump last applied, for its motion: from cell, direction, and
+    /// whether it was made (true) or taken back.
+    hop: Option<(usize, usize, bool)>,
 }
 
 impl PegGame {
     fn new(w: usize, h: usize, st: Vec<u8>, last: usize) -> PegGame {
-        let mut g = PegGame { w, h, st, last, pegs: 0, legal: 0, sel: None, press: None, toggle: false };
+        let mut g = PegGame { w, h, st, last, pegs: 0, legal: 0, sel: None, press: None, toggle: false, hop: None };
         g.recount();
         g
     }
@@ -353,6 +365,82 @@ impl PegGame {
 
     fn cell_of(&self, x: f32, y: f32) -> Option<usize> {
         cell_at(x, y, self.w, self.h).filter(|&i| self.st[i] != NONE)
+    }
+
+    /// The board with the last jump `done` of the way shown (1: at rest).
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        if s > 1 {
+            // Zoomed out: one flat square per sample: peg / hole / none.
+            for y in (y0..y1).step_by(s) {
+                for x in (x0..x1).step_by(s) {
+                    let colour = match self.st[y * w + x] {
+                        PEG => t.accent,
+                        HOLE => t.grid,
+                        _ => continue,
+                    };
+                    c.rect(x as f32, y as f32, s.min(w - x) as f32, s.min(h - y) as f32, colour);
+                }
+            }
+            return;
+        }
+        // The board: one rectangle per horizontal run of cells.
+        for y in y0..y1 {
+            let row = &self.st[y * w..(y + 1) * w];
+            let mut x = x0;
+            while x < x1 {
+                if row[x] == NONE {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < x1 && row[x] != NONE {
+                    x += 1;
+                }
+                c.rect(start as f32, y as f32, (x - start) as f32, 1.0, t.given);
+            }
+        }
+        // In motion, the jump's three cells are drawn as holes and its two
+        // pegs on top of them.
+        let moving = self.hop.filter(|_| done < 1.0).map(|(from, dir, forward)| {
+            let mid = step(w, h, from, dir, 1).expect("jump on the board");
+            let to = step(w, h, from, dir, 2).expect("jump on the board");
+            // How far along the jump is; taking it back runs it backwards.
+            ([from, mid, to], if forward { done } else { 1.0 - done }, forward)
+        });
+        let peg_colour = |i: usize| if self.sel == Some(i) { t.good } else { t.accent };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let held = moving.is_some_and(|(cells, ..)| cells.contains(&i));
+                match if held { HOLE } else { self.st[i] } {
+                    HOLE => {
+                        if v.scale >= 6.0 {
+                            c.ring(cx, cy, 0.3, 0.07, t.ink_soft);
+                        } else {
+                            c.disc(cx, cy, 0.25, t.grid);
+                        }
+                    }
+                    PEG => c.disc(cx, cy, PEG_R, peg_colour(i)),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(([from, mid, to], along, forward)) = moving {
+            let at = |i: usize| ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+            // The jumped peg shrinks away.
+            let (mx, my) = at(mid);
+            if along < 1.0 {
+                c.disc(mx, my, PEG_R * (1.0 - along), peg_colour(mid));
+            }
+            // The jumping peg, a little higher and larger halfway.
+            let ((fx, fy), (tx, ty)) = (at(from), at(to));
+            let rise = (std::f32::consts::PI * along).sin();
+            let (px, py) = (fx + (tx - fx) * along, fy + (ty - fy) * along - HOP * rise);
+            c.disc(px, py, PEG_R * (1.0 + 0.15 * rise), peg_colour(if forward { to } else { from }));
+        }
     }
 }
 
@@ -439,11 +527,13 @@ impl Rules for PegGame {
                 }
                 let after = self.count_of(&before_list);
                 self.legal = self.legal + after - before;
+                self.hop = Some((from, dir, forward));
                 if forward { PegMove::Unjump { from, dir } } else { PegMove::Jump { from, dir } }
             }
             PegMove::Set(mut st) => {
                 std::mem::swap(&mut self.st, &mut st);
                 self.recount();
+                self.hop = None;
                 PegMove::Set(st)
             }
         }
@@ -460,58 +550,15 @@ impl Rules for PegGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        let (w, h) = (self.w, self.h);
-        let (x0, y0, x1, y1, s) = v.cells(w, h);
-        if s > 1 {
-            // Zoomed out: one flat square per sample: peg / hole / none.
-            for y in (y0..y1).step_by(s) {
-                for x in (x0..x1).step_by(s) {
-                    let colour = match self.st[y * w + x] {
-                        PEG => t.accent,
-                        HOLE => t.grid,
-                        _ => continue,
-                    };
-                    c.rect(x as f32, y as f32, s.min(w - x) as f32, s.min(h - y) as f32, colour);
-                }
-            }
-            return;
-        }
-        // The board: one rectangle per horizontal run of cells.
-        for y in y0..y1 {
-            let row = &self.st[y * w..(y + 1) * w];
-            let mut x = x0;
-            while x < x1 {
-                if row[x] == NONE {
-                    x += 1;
-                    continue;
-                }
-                let start = x;
-                while x < x1 && row[x] != NONE {
-                    x += 1;
-                }
-                c.rect(start as f32, y as f32, (x - start) as f32, 1.0, t.given);
-            }
-        }
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let i = y * w + x;
-                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
-                match self.st[i] {
-                    HOLE => {
-                        if v.scale >= 6.0 {
-                            c.ring(cx, cy, 0.3, 0.07, t.ink_soft);
-                        } else {
-                            c.disc(cx, cy, 0.25, t.grid);
-                        }
-                    }
-                    PEG => {
-                        let colour = if self.sel == Some(i) { t.good } else { t.accent };
-                        c.disc(cx, cy, 0.38, colour);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        self.paint(v, t, c, 1.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.hop.is_some() { HOP_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, t);
     }
 
     /// A single tool, so that choosing it (the harness and the client do on a
@@ -579,6 +626,34 @@ mod tests {
             while g.undo() {}
             assert!(!g.solved());
         }
+    }
+
+    #[test]
+    fn a_jump_and_its_undo_are_seen_in_motion() {
+        let desc = crate::generate("pegs", "w=7,h=7,board=cross", "m").unwrap();
+        let d = parse(&desc).unwrap();
+        let mut g = crate::load("pegs", &desc).unwrap();
+        let shot = |g: &dyn Game, t: Option<f32>| {
+            let view = View { x0: 0.0, y0: 0.0, x1: 7.0, y1: 7.0, scale: 40.0 };
+            let mut c = Canvas::default();
+            match t {
+                Some(t) => g.draw_anim(&view, &Theme::LIGHT, &mut c, t),
+                None => g.draw(&view, &Theme::LIGHT, &mut c),
+            }
+            (c.cmds, c.text)
+        };
+        let (from, dir) = d.sol[0];
+        drag(&mut *g, d.w, from as usize, target(d.w, d.h, from as usize, dir as usize));
+        for undone in [false, true] {
+            if undone {
+                assert!(g.undo());
+            }
+            assert_eq!(g.anim_ms(), HOP_MS);
+            assert_ne!(shot(&*g, Some(0.5)), shot(&*g, None));
+            assert_eq!(shot(&*g, Some(1.0)), shot(&*g, None));
+        }
+        assert!(g.solve());
+        assert_eq!(g.anim_ms(), 0);
     }
 
     #[test]
