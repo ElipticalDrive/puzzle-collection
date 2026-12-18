@@ -25,6 +25,8 @@ const SLOT: f32 = 4.0;
 const LIFT: f32 = 1.5;
 /// Height below the base line, for the peg numbers.
 const FOOT: f32 = 1.0;
+/// How long a disc takes from peg to peg.
+const MOVE_MS: u32 = 180;
 
 static SPEC: [ParamSpec; 3] = [
     ParamSpec::int("discs", "Discs", 1, MAX_DISCS as i64, 5),
@@ -38,6 +40,9 @@ impl Puzzle for Hanoi {
     }
     fn name(&self) -> &'static str {
         "Tower of Hanoi"
+    }
+    fn animated(&self) -> bool {
+        true
     }
     fn blurb(&self) -> &'static str {
         "Move all the discs to the last peg without ever putting a larger disc on a smaller one."
@@ -155,6 +160,16 @@ struct HanoiGame {
     held: Option<usize>,
     /// The peg where the current press lifted a disc, for dragging.
     press: Option<usize>,
+    /// The last move, for its animation.
+    last: Option<Moved>,
+}
+
+/// The top disc of `to` came from `from`, `lifted` if it already hung there.
+#[derive(Clone, Copy)]
+struct Moved {
+    from: u8,
+    to: u8,
+    lifted: bool,
 }
 
 impl HanoiGame {
@@ -164,7 +179,7 @@ impl HanoiGame {
         for (i, &a) in at.iter().enumerate() {
             pegs[a as usize].push((n - i) as u8);
         }
-        HanoiGame { discs: n, pegs, least: least_text(count, at), moves: 0, held: None, press: None }
+        HanoiGame { discs: n, pegs, least: least_text(count, at), moves: 0, held: None, press: None, last: None }
     }
 
     fn height(&self) -> f32 {
@@ -199,6 +214,8 @@ impl HanoiGame {
         match self.held {
             None if self.pegs[p].is_empty() => Act::None,
             None => {
+                // Lifting the disc that is still in motion ends the motion.
+                self.last = self.last.filter(|m| m.to as usize != p);
                 self.held = Some(p);
                 Act::Redraw
             }
@@ -207,6 +224,76 @@ impl HanoiGame {
                 Act::Redraw
             }
             Some(h) => self.step(h, p),
+        }
+    }
+
+    /// The board with the disc of the last move `t` of its way done, or at rest.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, motion: Option<f32>) {
+        let (w, h) = self.size();
+        let base = h - FOOT;
+        let dh = ((base - LIFT - 0.3) / self.discs as f32).min(0.9);
+        // A gap between discs, when there are pixels to show one.
+        let gap = if dh * v.scale >= 5.0 { dh * 0.1 } else { 0.0 };
+        // Height of a disc off the pegs, thick enough to be seen.
+        let hung = dh.max(0.35);
+        let centre = |peg: usize| (peg as f32 + 0.5) * SLOT;
+        let disc = |c: &mut Canvas, cx: f32, top: f32, height: f32, size: u8| {
+            let width = SLOT * (0.22 + 0.7 * size as f32 / self.discs as f32);
+            let x = cx - width / 2.0;
+            c.rect(x, top, width, height, PALETTE[(size as usize - 1) % PALETTE.len()]);
+            (x, width)
+        };
+        c.rect(0.0, 0.0, w, h, t.cell);
+        c.line(0.1, base + 0.08, w - 0.1, base + 0.08, 0.16, t.grid_bold);
+        let goal = (self.pegs.len() - 1) as f32 * SLOT;
+        c.rect(goal + 0.1, base, SLOT - 0.2, 0.3, t.good);
+        let motion = motion.filter(|_| v.stride() == 1).zip(self.last);
+        let mut moving = None;
+        for (p, stack) in self.pegs.iter().enumerate() {
+            let cx = centre(p);
+            c.line(cx, LIFT, cx, base, 0.16, t.ink_soft);
+            if v.scale >= 9.0 {
+                c.num(cx, base + 0.65, 0.5, t.ink_soft, p as u64 + 1);
+            }
+            let mut shown = stack.len() - (self.held == Some(p)) as usize;
+            if let Some((part, m)) = motion
+                && m.to as usize == p
+                && shown > 0
+            {
+                shown -= 1;
+                moving = Some((part, m, shown));
+            }
+            for (i, &size) in stack[..shown].iter().enumerate() {
+                disc(c, cx, base - (i + 1) as f32 * dh + gap, dh - gap, size);
+            }
+            if let Some(&size) = stack.get(shown).filter(|_| self.held == Some(p)) {
+                let top = (LIFT - hung) / 2.0;
+                let (x, width) = disc(c, cx, top, hung, size);
+                let (x1, y1) = (x + width, top + hung);
+                for (ax, ay, bx, by) in [(x, top, x1, top), (x, y1, x1, y1), (x, top, x, y1), (x1, top, x1, y1)] {
+                    c.line(ax, ay, bx, by, 0.08, t.ink);
+                }
+            }
+        }
+        // The disc in motion goes over everything: up, across and down.
+        let Some((part, m, under)) = moving else { return };
+        let (from, to) = (m.from as usize, m.to as usize);
+        let up = LIFT / 2.0;
+        // Where it was: hanging, or on top of the stack it left.
+        let start = if m.lifted { up } else { base - (self.pegs[from].len() as f32 + 0.5) * dh + gap / 2.0 };
+        let end = base - (under as f32 + 0.5) * dh + gap / 2.0;
+        let (rise, across, fall) = (start - up, (centre(to) - centre(from)).abs(), end - up);
+        let gone = part * (rise + across + fall);
+        let (cx, cy, height) = if gone < rise {
+            (centre(from), start - gone, dh - gap + (hung - dh + gap) * gone / rise)
+        } else if gone < rise + across {
+            (centre(from) + (centre(to) - centre(from)) * (gone - rise) / across, up, hung)
+        } else {
+            let down = (gone - rise - across) / fall;
+            (centre(to), up + (end - up) * down, hung + (dh - gap - hung) * down)
+        };
+        if let Some(&size) = self.pegs[to].get(under) {
+            disc(c, cx, cy - height / 2.0, height, size);
         }
     }
 }
@@ -247,17 +334,21 @@ impl Rules for HanoiGame {
     }
 
     fn apply(&mut self, mv: HanoiMove) -> HanoiMove {
-        self.held = None;
+        let held = self.held.take();
         self.press = None;
         match mv {
             HanoiMove::Step { from, to, back } => {
+                self.last = Some(Moved { from, to, lifted: held == Some(from as usize) });
                 if let Some(d) = self.pegs[from as usize].pop() {
                     self.pegs[to as usize].push(d);
                 }
                 self.moves = if back { self.moves.saturating_sub(1) } else { self.moves + 1 };
                 HanoiMove::Step { from: to, to: from, back: !back }
             }
-            HanoiMove::All(new) => HanoiMove::All(std::mem::replace(&mut self.pegs, new)),
+            HanoiMove::All(new) => {
+                self.last = None;
+                HanoiMove::All(std::mem::replace(&mut self.pegs, new))
+            }
         }
     }
 
@@ -280,41 +371,15 @@ impl Rules for HanoiGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        let (w, h) = self.size();
-        let base = h - FOOT;
-        let dh = ((base - LIFT - 0.3) / self.discs as f32).min(0.9);
-        // A gap between discs, when there are pixels to show one.
-        let gap = if dh * v.scale >= 5.0 { dh * 0.1 } else { 0.0 };
-        let disc = |c: &mut Canvas, peg: usize, top: f32, height: f32, size: u8| {
-            let width = SLOT * (0.22 + 0.7 * size as f32 / self.discs as f32);
-            let x = (peg as f32 + 0.5) * SLOT - width / 2.0;
-            c.rect(x, top, width, height, PALETTE[(size as usize - 1) % PALETTE.len()]);
-            (x, width)
-        };
-        c.rect(0.0, 0.0, w, h, t.cell);
-        c.line(0.1, base + 0.08, w - 0.1, base + 0.08, 0.16, t.grid_bold);
-        let goal = (self.pegs.len() - 1) as f32 * SLOT;
-        c.rect(goal + 0.1, base, SLOT - 0.2, 0.3, t.good);
-        for (p, stack) in self.pegs.iter().enumerate() {
-            let cx = (p as f32 + 0.5) * SLOT;
-            c.line(cx, LIFT, cx, base, 0.16, t.ink_soft);
-            if v.scale >= 9.0 {
-                c.num(cx, base + 0.65, 0.5, t.ink_soft, p as u64 + 1);
-            }
-            let shown = stack.len() - (self.held == Some(p)) as usize;
-            for (i, &size) in stack[..shown].iter().enumerate() {
-                disc(c, p, base - (i + 1) as f32 * dh + gap, dh - gap, size);
-            }
-            if let Some(&size) = stack.get(shown) {
-                let height = dh.max(0.35);
-                let top = (LIFT - height) / 2.0;
-                let (x, width) = disc(c, p, top, height, size);
-                let (x1, y1) = (x + width, top + height);
-                for (ax, ay, bx, by) in [(x, top, x1, top), (x, y1, x1, y1), (x, top, x, y1), (x1, top, x1, y1)] {
-                    c.line(ax, ay, bx, by, 0.08, t.ink);
-                }
-            }
-        }
+        self.paint(v, t, c, None);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.last.is_some() { MOVE_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, (t < 1.0).then_some(t));
     }
 }
 
@@ -414,6 +479,40 @@ mod tests {
                 assert_eq!(three_peg_least(&at), d as u128);
             }
         }
+    }
+
+    fn frame(g: &dyn Game, t: Option<f32>) -> Vec<u32> {
+        let (w, h) = g.size();
+        let v = View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 40.0 };
+        let mut c = Canvas::default();
+        match t {
+            Some(t) => g.draw_anim(&v, &Theme::LIGHT, &mut c, t),
+            None => g.draw(&v, &Theme::LIGHT, &mut c),
+        }
+        c.cmds.iter().map(|x| x.to_bits()).collect()
+    }
+
+    fn assert_moving(g: &dyn Game) {
+        assert_eq!(g.anim_ms(), MOVE_MS);
+        assert_ne!(frame(g, Some(0.5)), frame(g, None));
+        assert_eq!(frame(g, Some(1.0)), frame(g, None));
+    }
+
+    #[test]
+    fn moves_are_animated() {
+        let mut g = game(3, 3, "tower");
+        assert_eq!(g.anim_ms(), 0);
+        assert!(click(&mut *g, 0) && click(&mut *g, 2));
+        assert_moving(&*g);
+        assert!(g.undo());
+        assert_moving(&*g);
+        assert!(g.redo());
+        assert_moving(&*g);
+        // Lifting the disc that moved ends its motion.
+        assert!(click(&mut *g, 2));
+        assert_eq!(g.anim_ms(), 0);
+        assert!(g.solve());
+        assert_eq!(g.anim_ms(), 0);
     }
 
     #[test]
