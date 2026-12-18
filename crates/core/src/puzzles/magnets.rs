@@ -16,8 +16,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Theme, View, Writer,
 };
 
 pub struct Magnets;
@@ -60,7 +60,7 @@ impl Puzzle for Magnets {
     }
     fn help(&self) -> &'static str {
         "Click a domino to put + on the half you clicked, click again for − there, again to clear it. \
-         Right-click marks a domino blank (or clears it). Equal signs must not share a side; the numbers \
+         Right-click marks a domino blank (or clears it). Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. Equal signs must not share a side; the numbers \
          (+ top and left, − bottom and right) give the count of each sign per row and column. Up to about 700 \
          cells (400 on hard) the solution is unique and provable by logic; larger boards accept any valid \
          answer. With hidden counts, fewer numbers are shown. An odd width with an odd height is made one row taller."
@@ -662,6 +662,7 @@ struct MagGame {
     clash: usize,
     /// Shown counts that differ from the current count.
     bad: usize,
+    cursor: Cursor,
 }
 
 enum MagMove {
@@ -687,6 +688,7 @@ impl MagGame {
             undec: 0,
             clash: 0,
             bad: 0,
+            cursor: Cursor::new(d.t.w, d.t.h).corner(O, O),
             t: d.t,
         };
         g.recount();
@@ -775,6 +777,34 @@ impl MagGame {
         (v == PLUS || v == MINUS) && self.t.nbrs(i).iter().any(|&j| j != usize::MAX && self.st[j] == v)
     }
 
+    /// A click on cell `i`: it acts on the domino there.
+    fn click(&self, i: usize, button: Button) -> Act<MagMove> {
+        let a = if self.t.dir[i] & 1 == 0 { i } else { self.t.partner(i) };
+        let s = self.state(a);
+        let new = match button {
+            Button::Left => {
+                let plus_here = if i == a { PLUS } else { MINUS };
+                let minus_here = 3 - plus_here;
+                if s == plus_here {
+                    minus_here
+                } else if s == minus_here {
+                    0
+                } else {
+                    plus_here
+                }
+            }
+            Button::Right => {
+                if s == BLANK {
+                    0
+                } else {
+                    BLANK
+                }
+            }
+            Button::Middle => return Act::None,
+        };
+        Act::Move(MagMove::Set(a as u32, new))
+    }
+
     fn line_colour(&self, kind: usize, idx: usize, th: &Theme) -> u32 {
         let (cur, target) = (self.cur[kind][idx], self.target[kind][idx]);
         let undecided = if kind < 2 { self.un_row[idx] } else { self.un_col[idx] };
@@ -822,32 +852,19 @@ impl Rules for MagGame {
     }
 
     fn input(&mut self, input: &Input) -> Act<MagMove> {
-        let Input::Down { x, y, button } = *input else { return Act::None };
-        let Some(i) = cell_at(x - O, y - O, self.t.w, self.t.h) else { return Act::None };
-        let a = if self.t.dir[i] & 1 == 0 { i } else { self.t.partner(i) };
-        let s = self.state(a);
-        let new = match button {
-            Button::Left => {
-                let plus_here = if i == a { PLUS } else { MINUS };
-                let minus_here = 3 - plus_here;
-                if s == plus_here {
-                    minus_here
-                } else if s == minus_here {
-                    0
-                } else {
-                    plus_here
-                }
+        match *input {
+            Input::Down { x, y, button } => {
+                let cell = cell_at(x - O, y - O, self.t.w, self.t.h);
+                let hidden = self.cursor.pointer(cell);
+                cell.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
             }
-            Button::Right => {
-                if s == BLANK {
-                    0
-                } else {
-                    BLANK
-                }
-            }
-            Button::Middle => return Act::None,
-        };
-        Act::Move(MagMove::Set(a as u32, new))
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
+            _ => Act::None,
+        }
     }
 
     fn apply(&mut self, mv: MagMove) -> MagMove {
@@ -927,6 +944,7 @@ impl Rules for MagGame {
                     c.rect(start as f32 + O, y as f32 + O, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
                 }
             }
+            self.cursor.draw(v, th, c);
             return;
         }
         // Each domino is a tile of its own, set into a darker bed, `g` being
@@ -994,13 +1012,15 @@ impl Rules for MagGame {
                 }
             }
         }
+        self.cursor.draw(v, th, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Button, Input};
+    use crate::cursor::press_at;
+    use crate::{Button, Input, key};
 
     fn mk(w: usize, h: usize, hard: bool, strip: bool, seed: u64) -> Vec<u8> {
         make(w, h, hard, strip, &mut Rng::new(seed))
@@ -1117,6 +1137,26 @@ mod tests {
             }
             assert!(game.undo() && !game.solved());
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("magnets", "", "keys").unwrap();
+        let d = decode(&desc).unwrap();
+        let mut game = crate::load("magnets", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for &a in &d.t.anchor {
+            let a = a as usize;
+            let (cell, press) = match d.sol[a] {
+                PLUS => (a, key::ENTER),
+                MINUS => (d.t.partner(a), key::ENTER),
+                _ => (a, 'x' as u32),
+            };
+            assert!(!game.solved());
+            press_at(&mut *game, d.t.w, &mut at, cell, press);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

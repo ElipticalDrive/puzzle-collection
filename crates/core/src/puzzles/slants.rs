@@ -14,7 +14,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 use std::cell::Cell;
 
@@ -46,7 +47,7 @@ impl Puzzle for Slants {
         "Draw a diagonal in every cell so each number touches that many diagonals and no loop closes."
     }
     fn help(&self) -> &'static str {
-        "Click a cell to cycle empty, \\, /, empty; right-click cycles the other way. A number says how many \
+        "Click a cell to cycle empty, \\, /, empty; right-click cycles the other way. Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. A number says how many \
          diagonals touch its grid point (grey when met, red when exceeded or out of reach). The diagonals must \
          never form a closed loop. Up to about 1200 cells a board has exactly one solution (300 cells for hard, \
          which needs trial and error); on bigger boards every number is shown and any valid answer wins."
@@ -103,6 +104,7 @@ impl Puzzle for Slants {
             off: 0,
             empty: n,
             looped: Cell::new(0),
+            cursor: Cursor::new(w, h).corner(MARGIN, MARGIN),
         };
         game.recount();
         Ok(Session::boxed(game))
@@ -390,6 +392,7 @@ struct SlantsGame {
     empty: usize,
     /// Cached loop check of a full board: 0 unknown, 1 none, 2 loop.
     looped: Cell<u8>,
+    cursor: Cursor,
 }
 
 enum SlantsMove {
@@ -414,6 +417,16 @@ impl SlantsGame {
         self.num[p] >= 0 && self.cnt[p] != self.num[p] as u8
     }
 
+    fn click(&self, i: usize, button: Button) -> Act<SlantsMove> {
+        let old = self.cell[i];
+        let new = match button {
+            Button::Left => (old + 1) % 3,
+            Button::Right => (old + 2) % 3,
+            Button::Middle => return Act::None,
+        };
+        Act::Move(SlantsMove::Set(i as u32, new))
+    }
+
     fn loop_now(&self) -> bool {
         if self.looped.get() == 0 {
             self.looped.set(1 + has_loop(self.w, self.h, &self.cell) as u8);
@@ -430,15 +443,19 @@ impl Rules for SlantsGame {
     }
 
     fn input(&mut self, input: &Input) -> Act<SlantsMove> {
-        let Input::Down { x, y, button } = *input else { return Act::None };
-        let Some(i) = cell_at(x - MARGIN, y - MARGIN, self.w, self.h) else { return Act::None };
-        let old = self.cell[i];
-        let new = match button {
-            Button::Left => (old + 1) % 3,
-            Button::Right => (old + 2) % 3,
-            Button::Middle => return Act::None,
-        };
-        Act::Move(SlantsMove::Set(i as u32, new))
+        match *input {
+            Input::Down { x, y, button } => {
+                let cell = cell_at(x - MARGIN, y - MARGIN, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                cell.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
+            }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
+            _ => Act::None,
+        }
     }
 
     fn apply(&mut self, mv: SlantsMove) -> SlantsMove {
@@ -576,12 +593,15 @@ impl Rules for SlantsGame {
         c.line(m - e, m + fh, m + fw + e, m + fh, 0.07, t.grid_bold);
         c.line(m, m - e, m, m + fh + e, 0.07, t.grid_bold);
         c.line(m + fw, m - e, m + fw, m + fh + e, 0.07, t.grid_bold);
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
     use crate::{Button, Input, generate, load};
 
     fn clue_of(w: usize, h: usize, sol: &[u8], shown: &[bool]) -> Vec<i8> {
@@ -698,6 +718,20 @@ mod tests {
         click(&mut *game, 3, 3, Button::Right);
         assert!(game.solved());
         assert!(world(w, &desc).iter().any(|&n| n >= 0));
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = generate("slants", "", "keys").unwrap();
+        let sol = solution_of(8, 8, &desc);
+        let mut game = load("slants", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for (i, &d) in sol.iter().enumerate() {
+            assert!(!game.solved());
+            press_at(&mut *game, 8, &mut at, i, if d == 1 { key::ENTER } else { 'x' as u32 });
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
