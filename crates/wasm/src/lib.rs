@@ -593,7 +593,7 @@ mod tests {
 
         let (id, id_len) = give(b"akari");
         assert_eq!(unsafe { efpc_icon(id, id_len) }, 0);
-        assert_eq!(out(), b"0 0 5 5 48");
+        assert_eq!(out(), b"0.9 1.9 2.2 2.2 48", "akari's icon is a crop of its board");
         assert_eq!(efpc_flags() & 1, 1, "the icon is of a solved game");
     }
 
