@@ -876,6 +876,19 @@ impl Rules for BoxGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn label(&self, mv: &Move) -> Option<String> {
+        match *mv {
+            Move::Step(dir) => {
+                let d = *self.delta.get(dir as usize)?;
+                let way = ["left", "up", "right", "down"][dir as usize];
+                let pushes = self.cells.get(at(self.keeper, d)).is_some_and(|&c| c & BOX != 0);
+                Some(format!("{} {way}", if pushes { "push" } else { "step" }))
+            }
+            Move::Walk(to, _) => Some(format!("walk to r{}c{}", to as usize / self.w + 1, to as usize % self.w + 1)),
+            Move::Back(..) | Move::All(_) => None,
+        }
+    }
+
     fn input(&mut self, input: &Input) -> Act<Move> {
         let (x, y, walks) = match *input {
             Input::Down { x, y, button: Button::Left } => (x, y, true),

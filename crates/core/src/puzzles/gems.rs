@@ -564,6 +564,12 @@ impl Rules for GemsGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn label(&self, mv: &Mv) -> Option<String> {
+        let Mv::Slide(d) = *mv else { return None };
+        let way = ["up-left", "up", "up-right", "left", "right", "down-left", "down", "down-right"];
+        Some(format!("roll {}", way.get(d as usize)?))
+    }
+
     fn input(&mut self, input: &Input) -> Act<Mv> {
         match *input {
             Input::Down { x, y, button: Button::Left } => match self.dir_of_click(x, y) {

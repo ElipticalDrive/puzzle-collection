@@ -1032,6 +1032,18 @@ impl Rules for FiveGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn label(&self, mv: &FiveMove) -> Option<String> {
+        let FiveMove::Set(e, s) = *mv else { return None };
+        let (a, b) = ends(self.w, e as usize);
+        let what = match s {
+            WALL => "wall",
+            OPEN => "open",
+            _ => "cleared",
+        };
+        let at = |i: usize| format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+        Some(format!("{}-{} {what}", at(a), at(b)))
+    }
+
     fn input(&mut self, input: &Input) -> Act<FiveMove> {
         match *input {
             Input::Down { x, y, button } => {

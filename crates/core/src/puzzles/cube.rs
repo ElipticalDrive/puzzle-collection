@@ -1128,6 +1128,11 @@ impl Rules for CubeGame {
         if self.s.tri { ((self.w + 1) as f32 / 2.0, self.h as f32 * RH) } else { (self.w as f32, self.h as f32) }
     }
 
+    fn label(&self, mv: &CubeMove) -> Option<String> {
+        let CubeMove::Roll { cell, .. } = *mv else { return None };
+        Some(format!("roll to r{}c{}", cell as usize / self.w + 1, cell as usize % self.w + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<CubeMove> {
         match *input {
             Input::Down { x, y, button: Button::Left } => {

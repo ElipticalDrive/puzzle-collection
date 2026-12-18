@@ -1184,6 +1184,15 @@ impl Rules for GalaxiesGame {
         (self.b.w as f32, self.b.h as f32)
     }
 
+    fn label(&self, mv: &GalaxiesMove) -> Option<String> {
+        let GalaxiesMove::Toggle(e) = *mv else { return None };
+        let i = e as usize;
+        let what = if *self.walls.get(i)? == 0 { "wall" } else { "no wall" };
+        let (a, b) = self.b.cells(i);
+        let at = |i: usize| format!("r{}c{}", i / self.b.w + 1, i % self.b.w + 1);
+        Some(format!("{what} {}-{}", at(a), at(b)))
+    }
+
     fn input(&mut self, input: &Input) -> Act<GalaxiesMove> {
         match *input {
             Input::Down { x, y, button } => {

@@ -913,6 +913,23 @@ impl Rules for KillerGame {
         (self.n as f32, self.n as f32)
     }
 
+    fn label(&self, mv: &KillerMove) -> Option<String> {
+        let KillerMove::Cell(i, v, marks) = *mv else { return None };
+        let at = i as usize;
+        let (r, c) = (at / self.n + 1, at % self.n + 1);
+        let (&old, &old_marks) = (self.val.get(at)?, self.marks.get(at)?);
+        let changed = old_marks ^ marks;
+        Some(if v != old && v != 0 {
+            format!("r{r}c{c} = {v}")
+        } else if v != old {
+            format!("r{r}c{c} cleared")
+        } else if changed.count_ones() == 1 {
+            format!("r{r}c{c} note {}", changed.trailing_zeros() + 1)
+        } else {
+            format!("r{r}c{c} notes")
+        })
+    }
+
     fn input(&mut self, input: &Input) -> Act<KillerMove> {
         match *input {
             Input::Down { x, y, button } => {

@@ -700,6 +700,16 @@ impl Rules for GroupGame {
         (self.n as f32 + 1.0, self.n as f32 + 1.0)
     }
 
+    fn label(&self, mv: &GroupMove) -> Option<String> {
+        let GroupMove::Set(i, v) = *mv else { return None };
+        let (r, c) = (i / self.n + 1, i % self.n + 1);
+        Some(if v == NONE {
+            format!("r{r}c{c} cleared")
+        } else {
+            format!("r{r}c{c} = {}", "abcdefghijklmnopqrstuvwxyz".get(v as usize..=v as usize)?)
+        })
+    }
+
     fn input(&mut self, input: &Input) -> Act<GroupMove> {
         match *input {
             Input::Down { x, y, button } if button != Button::Middle => self.click(x, y, button),

@@ -656,6 +656,14 @@ impl Rules for KnightGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn label(&self, mv: &Move) -> Option<String> {
+        match *mv {
+            Move::Advance(s) => Some(format!("knight to r{}c{}", s as usize / self.w + 1, s as usize % self.w + 1)),
+            Move::Retract => Some("step back".into()),
+            Move::All(_) => None,
+        }
+    }
+
     fn input(&mut self, input: &Input) -> Act<Move> {
         let back = || if self.path.len() > 1 { Act::Move(Move::Retract) } else { Act::None };
         match *input {

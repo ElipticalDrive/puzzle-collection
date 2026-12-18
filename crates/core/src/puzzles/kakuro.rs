@@ -832,6 +832,12 @@ impl Rules for KakuroGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn label(&self, mv: &KakuroMove) -> Option<String> {
+        let KakuroMove::Set(i, v) = *mv else { return None };
+        let (r, c) = (i as usize / self.w + 1, i as usize % self.w + 1);
+        Some(if v == 0 { format!("r{r}c{c} cleared") } else { format!("r{r}c{c} = {v}") })
+    }
+
     fn input(&mut self, input: &Input) -> Act<KakuroMove> {
         match *input {
             Input::Down { x, y, button } if button != Button::Middle => {

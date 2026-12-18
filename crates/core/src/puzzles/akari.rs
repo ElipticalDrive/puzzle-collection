@@ -676,6 +676,16 @@ impl Rules for AkariGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn label(&self, mv: &AkariMove) -> Option<String> {
+        let AkariMove::Set(i, v) = *mv else { return None };
+        let what = match v {
+            1 => "lamp",
+            2 => "dot",
+            _ => "cleared",
+        };
+        Some(format!("r{}c{} {what}", i as usize / self.w + 1, i as usize % self.w + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<AkariMove> {
         match *input {
             Input::Down { x, y, button } => {

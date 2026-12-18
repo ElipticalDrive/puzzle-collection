@@ -415,6 +415,11 @@ impl Rules for FloodGame {
         (self.board.w as f32, self.board.h as f32)
     }
 
+    fn label(&self, mv: &FloodMove) -> Option<String> {
+        let FloodMove::Fill(k) = *mv else { return None };
+        Some(format!("fill colour {}", u32::from(k) + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<FloodMove> {
         match *input {
             Input::Down { x, y, button: Button::Left } => match cell_at(x, y, self.board.w, self.board.h) {

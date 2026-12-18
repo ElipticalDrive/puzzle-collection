@@ -905,6 +905,16 @@ impl Rules for ShipsGame {
         (self.w as f32 + 1.0, self.h as f32 + 1.2 + self.legend_rows as f32 * 0.7)
     }
 
+    fn label(&self, mv: &Move) -> Option<String> {
+        let Move::Set(i, v) = *mv else { return None };
+        let what = match v {
+            SHIP => "ship",
+            WATER => "water",
+            _ => "cleared",
+        };
+        Some(format!("r{}c{} {what}", i / self.w + 1, i % self.w + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<Move> {
         match *input {
             Input::Down { x, y, button } => self.click(x, y, button),

@@ -600,6 +600,17 @@ impl Rules for Hg {
         (self.w as f32 + 2.0, self.h as f32 + 2.0)
     }
 
+    fn label(&self, mv: &Mv) -> Option<String> {
+        let Mv::Set(i, k) = *mv else { return None };
+        let what = match k {
+            1 => "ghost",
+            2 => "vampire",
+            3 => "zombie",
+            _ => "cleared",
+        };
+        Some(format!("r{}c{} {what}", i as usize / self.w + 1, i as usize % self.w + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<Mv> {
         match *input {
             Input::Down { x, y, button } => {

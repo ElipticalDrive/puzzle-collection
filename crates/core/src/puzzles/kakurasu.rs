@@ -478,6 +478,16 @@ impl Rules for Board {
         (self.w as f32 + 2.0, self.h as f32 + 2.0)
     }
 
+    fn label(&self, mv: &Move) -> Option<String> {
+        let Move::Set(i, v) = *mv else { return None };
+        let what = match v {
+            SHADED => "shaded",
+            CLEAR => "marked clear",
+            _ => "cleared",
+        };
+        Some(format!("r{}c{} {what}", i as usize / self.w + 1, i as usize % self.w + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<Move> {
         match *input {
             Input::Down { x, y, button } => {

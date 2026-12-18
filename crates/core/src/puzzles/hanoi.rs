@@ -383,6 +383,11 @@ impl Rules for HanoiGame {
         (self.pegs.len() as f32 * SLOT, self.height())
     }
 
+    fn label(&self, mv: &HanoiMove) -> Option<String> {
+        let HanoiMove::Step { from, to, .. } = *mv else { return None };
+        Some(format!("peg {} to {}", u32::from(from) + 1, u32::from(to) + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<HanoiMove> {
         match *input {
             Input::Down { x, y, button: Button::Left } => {

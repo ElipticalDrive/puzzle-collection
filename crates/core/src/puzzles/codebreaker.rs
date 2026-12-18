@@ -259,6 +259,15 @@ impl Rules for Breaker {
         (self.ax0() + self.aw() + 0.1, self.code_y() + 1.1)
     }
 
+    fn label(&self, mv: &Move) -> Option<String> {
+        match *mv {
+            Move::Set(i, 0) => Some(format!("hole {} cleared", i as usize + 1)),
+            Move::Set(i, colour) => Some(format!("hole {} colour {colour}", i as usize + 1)),
+            Move::Submit => Some(format!("guess {}", self.rows.len() + 1)),
+            Move::Unsubmit | Move::Solve | Move::Unsolve { .. } => None,
+        }
+    }
+
     fn input(&mut self, input: &Input) -> Act<Move> {
         match *input {
             Input::Down { x, y, button } => {

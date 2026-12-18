@@ -796,6 +796,12 @@ impl Rules for CalcGame {
         (self.n as f32, self.n as f32)
     }
 
+    fn label(&self, mv: &CalcMove) -> Option<String> {
+        let CalcMove::Set(i, v) = *mv else { return None };
+        let (r, c) = (i as usize / self.n + 1, i as usize % self.n + 1);
+        Some(if v == 0 { format!("r{r}c{c} cleared") } else { format!("r{r}c{c} = {v}") })
+    }
+
     fn input(&mut self, input: &Input) -> Act<CalcMove> {
         match *input {
             Input::Down { x, y, button } => {

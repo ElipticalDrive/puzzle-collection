@@ -1021,6 +1021,20 @@ impl Rules for ArrowGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn label(&self, mv: &Vec<Op>) -> Option<String> {
+        let at = |i: u32| format!("r{}c{}", i as usize / self.w + 1, i as usize % self.w + 1);
+        let link = mv.iter().find_map(|op| match *op {
+            Op::Link(c, d) => Some((c, d)),
+            Op::Unlink(..) => None,
+        });
+        match (link, mv.as_slice()) {
+            (Some((c, d)), _) => Some(format!("{} to {}", at(c), at(d))),
+            (None, &[Op::Unlink(c, d)]) => Some(format!("cut {}-{}", at(c), at(d))),
+            (None, []) => None,
+            (None, ops) => Some(format!("{} links cut", ops.len())),
+        }
+    }
+
     fn input(&mut self, input: &Input) -> Act<Vec<Op>> {
         match *input {
             Input::Down { x, y, button } => {

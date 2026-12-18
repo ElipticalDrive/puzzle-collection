@@ -654,6 +654,16 @@ impl Rules for KGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn label(&self, mv: &KMove) -> Option<String> {
+        let KMove::Set(i, v) = *mv else { return None };
+        let what = match v {
+            BLACK => "black",
+            DOT => "dot",
+            _ => "cleared",
+        };
+        Some(format!("r{}c{} {what}", i as usize / self.w + 1, i as usize % self.w + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<KMove> {
         match *input {
             Input::Down { x, y, button } => {

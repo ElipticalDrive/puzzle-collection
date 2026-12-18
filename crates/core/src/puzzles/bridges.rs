@@ -961,6 +961,21 @@ impl Rules for BridgesGame {
         (self.lay.w as f32, self.lay.h as f32)
     }
 
+    fn label(&self, mv: &BMove) -> Option<String> {
+        let BMove::Set(l, v) = *mv else { return None };
+        let link = self.lay.links.get(l as usize)?;
+        let at = |island: u32| {
+            let i = self.lay.cells[island as usize] as usize;
+            format!("r{}c{}", i / self.lay.w + 1, i % self.lay.w + 1)
+        };
+        let (a, b) = (at(link.a), at(link.b));
+        Some(match v {
+            0 => format!("no bridge {a}-{b}"),
+            1 => format!("bridge {a}-{b}"),
+            _ => format!("bridge {a}-{b} x{v}"),
+        })
+    }
+
     fn input(&mut self, input: &Input) -> Act<BMove> {
         let (w, h) = (self.lay.w, self.lay.h);
         match *input {

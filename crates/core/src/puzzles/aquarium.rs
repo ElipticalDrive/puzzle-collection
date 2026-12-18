@@ -746,6 +746,29 @@ impl Rules for Tank {
         (self.w as f32 + mx, self.h as f32 + my)
     }
 
+    fn label(&self, mv: &Move) -> Option<String> {
+        let Move::Set { tank, level, cap } = *mv else { return None };
+        let t = tank as usize;
+        let (&old, &old_cap) = (self.level.get(t)?, self.cap.get(t)?);
+        // The row `k` rows up from the tank's bottom (1 is the bottom row), named
+        // by the tank's leftmost cell there.
+        let (what, k) = if level > old {
+            ("fill to", level)
+        } else if level < old {
+            if level == 0 { ("drain", 1) } else { ("drain to", level) }
+        } else if cap < old_cap {
+            ("dry from", cap + 1)
+        } else if cap > old_cap {
+            ("unmark", old_cap + 1)
+        } else {
+            return None;
+        };
+        let y = self.tanks.bottom[t].checked_sub(k.checked_sub(1)?)? as usize;
+        let cells = &self.tanks.cells[self.tanks.start[t] as usize..self.tanks.start[t + 1] as usize];
+        let x = cells.iter().map(|&i| i as usize).find(|&i| i / self.w == y)? % self.w;
+        Some(format!("{what} r{}c{}", y + 1, x + 1))
+    }
+
     fn input(&mut self, input: &Input) -> Act<Move> {
         match *input {
             Input::Down { x, y, button } => {

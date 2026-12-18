@@ -725,6 +725,26 @@ impl Rules for DomGame {
         (self.w as f32, self.h as f32)
     }
 
+    fn label(&self, mv: &Mv) -> Option<String> {
+        let pair = |e: u32| {
+            let (a, b) = ends(self.w, self.nn(), e as usize);
+            let at = |i: usize| format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+            format!("{}-{}", at(a), at(b))
+        };
+        match *mv {
+            Mv::Edit { add, del } => match (add[0], del[0]) {
+                (NONE, NONE) => None,
+                (NONE, e) => Some(format!("remove {}", pair(e))),
+                (e, _) => Some(format!("domino {}", pair(e))),
+            },
+            Mv::Mark(e) => {
+                let what = if *self.mark.get(e as usize)? { "uncross" } else { "cross" };
+                Some(format!("{what} {}", pair(e)))
+            }
+            Mv::All(_) => None,
+        }
+    }
+
     fn input(&mut self, input: &Input) -> Act<Mv> {
         match *input {
             Input::Down { x, y, button } => {
