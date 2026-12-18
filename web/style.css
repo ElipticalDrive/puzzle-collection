@@ -341,7 +341,7 @@ kbd { padding: 0 0.3rem; border: 1px solid var(--line); border-radius: 4px; back
 
 /* ?shot=full: the page is only the picture. */
 body.shot { display: block; overflow: auto; }
-body.shot > * { display: none; }
+body.shot > *, body.shot > #sidebar { display: none; }
 body.shot > canvas { display: block; }
 
 /* Narrow screens: the puzzle list becomes a drawer. */
