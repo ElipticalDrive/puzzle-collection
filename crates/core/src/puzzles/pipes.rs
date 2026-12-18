@@ -30,6 +30,8 @@ const MAX_SIDE: usize = 3000;
 const TRACK_LIMIT: usize = 1 << 20;
 /// Below this many pixels per cell the board is drawn as flat samples.
 const DETAIL_SCALE: f32 = 5.0;
+/// How long a quarter turn takes to show, in milliseconds.
+const TURN_MS: u32 = 110;
 
 static SPEC: [ParamSpec; 2] =
     [ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7)];
@@ -64,6 +66,9 @@ impl Puzzle for Pipes {
             ("100x70", "w=100,h=70"),
             ("1000x700", "w=1000,h=700"),
         ]
+    }
+    fn animated(&self) -> bool {
+        true
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
@@ -230,7 +235,7 @@ fn parse(desc: &[u8]) -> Result<PipesGame, String> {
     }
     let mism = count_mismatches(w, h, &cur);
     let powered = if n <= TRACK_LIMIT { vec![false; n] } else { Vec::new() };
-    let mut game = PipesGame { w, h, cur, sol, mism, powered, lit: 0, solved: false, source };
+    let mut game = PipesGame { w, h, cur, sol, mism, powered, lit: 0, solved: false, source, turned: None };
     game.refresh();
     Ok(game)
 }
@@ -249,6 +254,9 @@ struct PipesGame {
     lit: usize,
     solved: bool,
     source: usize,
+    /// The cell last turned and its quarter turns, clockwise positive, for
+    /// the animation.
+    turned: Option<(u32, i8)>,
 }
 
 enum PipesMove {
@@ -277,6 +285,60 @@ impl PipesGame {
 
     fn colour(&self, i: usize, t: &Theme) -> u32 {
         if self.tracked() && self.powered[i] { t.accent } else { t.ink_soft }
+    }
+
+    /// The board with the last piece turned still `left` of its turn short of
+    /// where it now points (0: at rest). Colours are always those after the
+    /// move, so the turn shows what it will connect.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
+        c.grid(v, t, w, h, 0, 0);
+        if s > 1 || v.scale < DETAIL_SCALE {
+            // Flat samples, merged into runs of equal colour.
+            for y in (y0..y1).step_by(s) {
+                let mut x = x0;
+                while x < x1 {
+                    let colour = self.colour(y * w + x, t);
+                    let start = x;
+                    x += s;
+                    while x < x1 && self.colour(y * w + x, t) == colour {
+                        x += s;
+                    }
+                    c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
+                }
+            }
+            return;
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                let m = self.cur[i];
+                let colour = self.colour(i, t);
+                let (fx, fy) = (x as f32, y as f32);
+                let (cx, cy) = (fx + 0.5, fy + 0.5);
+                let mut ends = [(fx + 1.0, cy), (cx, fy + 1.0), (fx, cy), (cx, fy)];
+                if let Some((cell, quarters)) = self.turned
+                    && left > 0.0
+                    && cell as usize == i
+                {
+                    for (d, end) in ends.iter_mut().enumerate() {
+                        let angle = (d as f32 - quarters as f32 * left) * std::f32::consts::FRAC_PI_2;
+                        *end = (cx + 0.5 * angle.cos(), cy + 0.5 * angle.sin());
+                    }
+                }
+                for (d, (ex, ey)) in ends.into_iter().enumerate() {
+                    if m >> d & 1 == 1 {
+                        c.line(cx, cy, ex, ey, 0.2, colour);
+                    }
+                }
+                c.disc(cx, cy, if m.count_ones() == 1 { 0.19 } else { 0.12 }, colour);
+                if i == self.source {
+                    c.rect(cx - 0.17, cy - 0.17, 0.34, 0.34, t.ink);
+                }
+            }
+        }
     }
 }
 
@@ -312,12 +374,18 @@ impl Rules for PipesGame {
                     self.mism = self.mism + after - before;
                     self.refresh();
                 }
+                self.turned = match q & 3 {
+                    0 => None,
+                    3 => Some((i, -1)),
+                    q => Some((i, q as i8)),
+                };
                 PipesMove::Turn(i, 4 - (q & 3))
             }
             PipesMove::All(new) => {
                 let old = std::mem::replace(&mut self.cur, new);
                 self.mism = count_mismatches(self.w, self.h, &self.cur);
                 self.refresh();
+                self.turned = None;
                 PipesMove::All(old)
             }
         }
@@ -340,44 +408,15 @@ impl Rules for PipesGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        let (w, h) = (self.w, self.h);
-        let (x0, y0, x1, y1, s) = v.cells(w, h);
-        c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
-        c.grid(v, t, w, h, 0, 0);
-        if s > 1 || v.scale < DETAIL_SCALE {
-            // Flat samples, merged into runs of equal colour.
-            for y in (y0..y1).step_by(s) {
-                let mut x = x0;
-                while x < x1 {
-                    let colour = self.colour(y * w + x, t);
-                    let start = x;
-                    x += s;
-                    while x < x1 && self.colour(y * w + x, t) == colour {
-                        x += s;
-                    }
-                    c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
-                }
-            }
-            return;
-        }
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let i = y * w + x;
-                let m = self.cur[i];
-                let colour = self.colour(i, t);
-                let (fx, fy) = (x as f32, y as f32);
-                let (cx, cy) = (fx + 0.5, fy + 0.5);
-                for (d, (ex, ey)) in [(fx + 1.0, cy), (cx, fy + 1.0), (fx, cy), (cx, fy)].into_iter().enumerate() {
-                    if m >> d & 1 == 1 {
-                        c.line(cx, cy, ex, ey, 0.2, colour);
-                    }
-                }
-                c.disc(cx, cy, if m.count_ones() == 1 { 0.19 } else { 0.12 }, colour);
-                if i == self.source {
-                    c.rect(cx - 0.17, cy - 0.17, 0.34, 0.34, t.ink);
-                }
-            }
-        }
+        self.paint(v, t, c, 0.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.turned.is_some() { TURN_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, 1.0 - t);
     }
 }
 
@@ -524,6 +563,46 @@ mod tests {
             game.input(&Input::Down { x, y, button: Button::Left });
         }
         assert!(game.solved());
+    }
+
+    #[test]
+    fn a_turn_is_seen_halfway_and_ends_at_rest() {
+        // Path (0,0)-(1,0)-(1,1)-(0,1), all pieces rotated once: cell 0 points down.
+        let mut d = vec![2, 2];
+        d.extend([1u8, 6, 1, 12].map(|m| m | 1 << 4));
+        let mut g = load("pipes", &d).unwrap();
+        let shot = |g: &dyn Game, t: Option<f32>, scale: f32| {
+            let (v, mut c) = (View { x0: 0.0, y0: 0.0, x1: 2.0, y1: 2.0, scale }, Canvas::default());
+            match t {
+                Some(t) => g.draw_anim(&v, &Theme::LIGHT, &mut c, t),
+                None => g.draw(&v, &Theme::LIGHT, &mut c),
+            }
+            c.cmds
+        };
+        // The end of the line out of the first cell's centre.
+        let end = |cmds: Vec<f32>| {
+            let at = cmds.windows(7).position(|l| l[0] == 2.0 && l[1] == 0.5 && l[2] == 0.5 && l[5] == 0.2).unwrap();
+            (cmds[at + 3], cmds[at + 4])
+        };
+        let near = |(x, y): (f32, f32), (u, v): (f32, f32)| (x - u).abs() < 1e-4 && (y - v).abs() < 1e-4;
+        let diagonal = 0.5 + 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(g.anim_ms(), 0);
+        assert!(near(end(shot(&*g, None, 40.0)), (0.5, 1.0)));
+        // Counter-clockwise, down to right, by way of down and right.
+        g.input(&Input::Down { x: 0.5, y: 0.5, button: Button::Left });
+        assert_eq!((g.anim_ms(), g.epoch()), (TURN_MS, 1));
+        assert!(near(end(shot(&*g, Some(0.0), 40.0)), (0.5, 1.0)));
+        assert!(near(end(shot(&*g, Some(0.5), 40.0)), (diagonal, diagonal)));
+        assert_ne!(shot(&*g, Some(0.5), 40.0), shot(&*g, None, 40.0));
+        assert_eq!(shot(&*g, Some(1.0), 40.0), shot(&*g, None, 40.0));
+        assert_eq!(shot(&*g, Some(0.5), 1.0), shot(&*g, None, 1.0));
+        // Undo turns it back the same way.
+        g.undo();
+        assert_eq!(g.anim_ms(), TURN_MS);
+        assert!(near(end(shot(&*g, Some(0.0), 40.0)), (1.0, 0.5)));
+        assert!(near(end(shot(&*g, Some(0.5), 40.0)), (diagonal, diagonal)));
+        g.solve();
+        assert_eq!(g.anim_ms(), 0);
     }
 
     #[test]

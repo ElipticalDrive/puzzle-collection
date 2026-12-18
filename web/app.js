@@ -39,12 +39,57 @@ let frameQueued = false;
 function requestRender() {
   if (!frameQueued) {
     frameQueued = true;
-    requestAnimationFrame(render);
+    requestAnimationFrame(() => {
+      frameQueued = false;
+      render();
+    });
   }
 }
 
+/** The move being shown: { start, ms }, or { hold } to stand still at one t. Null at rest. */
+let motion = null;
+/** The engine's move count when last looked at. */
+let seenEpoch = 0;
+
+/** How far the move being shown is done, 0 to 1; asks for the next frame until it is. */
+function motionNow() {
+  if (!motion) return 1;
+  if (motion.hold !== undefined) return motion.hold;
+  const left = 1 - (performance.now() - motion.start) / motion.ms;
+  if (left <= 0) {
+    motion = null;
+    return 1;
+  }
+  requestRender();
+  return 1 - Math.min(1, left) ** 3;
+}
+
+/** If a move was applied since the last look, show it moving, unless that is switched off. */
+function noticeMove() {
+  const epoch = engine.epoch();
+  if (epoch === seenEpoch) return;
+  seenEpoch = epoch;
+  const ms = animationsOn(current.puzzle) ? engine.animMs() : 0;
+  motion = ms > 0 ? { start: performance.now(), ms } : null;
+}
+
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+/** The player's choices made on this page, for when the browser remembers nothing. */
+const animChoice = new Map();
+
+function animationsOn({ id }) {
+  const choice = animChoice.get(id) ?? store.get(`efpc.anim.${id}`);
+  return choice ? choice === 'on' : !reducedMotion.matches;
+}
+
+function setAnimations({ id }, on) {
+  animChoice.set(id, on ? 'on' : 'off');
+  store.set(`efpc.anim.${id}`, on ? 'on' : 'off');
+  if (!on) motion = null;
+  requestRender();
+}
+
 function render() {
-  frameQueued = false;
   if (!engine) return;
   const dark = isDark();
   const dpr = window.devicePixelRatio || 1;
@@ -53,7 +98,7 @@ function render() {
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   if (!current) return;
   const s = view.scale * dpr;
-  const { cmds, text } = engine.draw(view.ox, view.oy, view.ox + canvas.width / s, view.oy + canvas.height / s, s, dark);
+  const { cmds, text } = engine.draw(view.ox, view.oy, view.ox + canvas.width / s, view.oy + canvas.height / s, s, dark, motionNow());
   paint(ctx, cmds, text, s, -view.ox * s, -view.oy * s);
 }
 
@@ -381,6 +426,8 @@ async function start(id, params, seed) {
   $('busy').hidden = true;
 
   current = game;
+  motion = null;
+  seenEpoch = engine.epoch();
   store.set(`efpc.params.${puzzle.id}`, game.params);
   store.set('efpc.last', puzzle.id);
   syncAddress();
@@ -485,7 +532,26 @@ function showChips() {
   chip.type = 'button';
   fill(chip, { label: 'Seed', value: seed, title: 'Copy a link to this exact puzzle' });
   chip.addEventListener('click', () => copyLink(chip.lastChild, seed));
+
+  if (!puzzle.animated) return;
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.id = 'animations';
+  toggle.className = 'chip';
+  toggle.textContent = 'Animations';
+  toggle.title = `Show pieces moving in ${puzzle.name}`;
+  toggle.setAttribute('role', 'switch');
+  toggle.setAttribute('aria-checked', String(animationsOn(puzzle)));
+  toggle.addEventListener('click', () => {
+    setAnimations(puzzle, !animationsOn(puzzle));
+    toggle.setAttribute('aria-checked', String(animationsOn(puzzle)));
+  });
+  box.append(toggle);
 }
+
+reducedMotion.addEventListener('change', () => {
+  if (current && $('animations')) $('animations').setAttribute('aria-checked', String(animationsOn(current.puzzle)));
+});
 
 function showStatus(text, kind) {
   const status = $('status');
@@ -496,6 +562,7 @@ function showStatus(text, kind) {
 /** Bring every control in line with the engine after anything changed. */
 function refresh() {
   if (!current) return;
+  noticeMove();
   const flags = engine.flags();
   $('undo').disabled = !flags.canUndo;
   $('redo').disabled = !flags.canRedo;
@@ -1162,6 +1229,24 @@ labelShortcuts();
 
 // ------------------------------------------------------------------- boot
 
+/**
+ * `?press=ArrowLeft,5,click:1.5:0.5` plays these: key names or characters, and clicks at world
+ * coordinates. With `t`, the last move then stands still that far done, whatever the switch says.
+ */
+function pressAll(presses, t) {
+  for (const press of presses) {
+    const [, x, y] = press.match(/^click:([^:]+):([^:]+)$/) ?? [];
+    if (x !== undefined) {
+      engine.pointer(0, 0, Number(x), Number(y));
+      engine.pointer(2, 0, Number(x), Number(y));
+    } else if (press) {
+      engine.key(KEYS[press] ?? press.codePointAt(0));
+    }
+    refresh();
+  }
+  if (t !== null) motion = engine.animMs() > 0 ? { hold: Math.min(1, Math.max(0, Number(t) || 0)) } : null;
+}
+
 async function boot() {
   try {
     engine = await loadEngine();
@@ -1192,6 +1277,7 @@ async function boot() {
   await start(id || store.get('efpc.last'), params, seed);
 
   // For looking at the page without a hand on it (scripts/shot.py --query).
+  if (query.has('press') && current) pressAll(query.get('press').split(','), query.get('t'));
   if (query.get('shot') === 'full' && current) {
     const { canvas: picture } = renderWholeBoard();
     document.body.className = 'shot';

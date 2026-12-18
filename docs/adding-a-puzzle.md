@@ -22,7 +22,8 @@ every part below in about 600 lines.
 | `load` | A description to `Session::boxed(your_rules)`. |
 
 `Rules` (one game) on your state struct: `size`, `input`, `apply`, `solved`,
-`solve_move`, `draw`, `status`, and optionally `tools` / `tool` / `set_tool`.
+`solve_move`, `draw`, `status`, and optionally `tools` / `tool` / `set_tool`
+and `anim_ms` / `draw_anim` (see "Animating a move").
 
 ## The rules every puzzle keeps
 
@@ -75,6 +76,33 @@ every part below in about 600 lines.
   for arrows, Backspace and Enter. Space never arrives (the page uses it).
 - Return `Act::None` for input that does nothing, `Act::Redraw` when only
   display state changed, `Act::Move` otherwise.
+
+## Animating a move
+
+Optional, and only for moves that carry something from one place to another
+or turn it. A motion is there to show what moved and where from. It is never
+decoration: a digit that is typed or a cell that is shaded just appears.
+`sliding.rs` and `pipes.rs` are the references.
+
+- Return `true` from `Puzzle::animated`; the page then offers a switch.
+- In `apply`, remember what the move moved: a few numbers (a cell and a
+  direction), never a copy of the board. Undo and redo are `apply` too, so
+  they animate without more work. A bulk move (solve and its inverse) clears
+  it. `Session` shows several moves undone at once at rest.
+- `Rules::anim_ms` returns the duration, 80 to 200 ms, or 0 when the last
+  move has no motion (also before the first move).
+- `Rules::draw_anim` draws the board with that move `t` of the way done. At
+  `t = 1` it emits exactly what `draw` emits; the easiest way is one private
+  `paint` that both call. `t` is already eased: use it linearly.
+- The state, the status line and `solved` change at once, and the next input
+  works on the new state while the old motion is still on screen. Nothing
+  waits for an animation.
+- With a stride above 1 there is no motion. A piece may be in view while its
+  new cell is just outside it.
+
+The harness checks the end of the motion, its cost and its duration. To see
+it: `scripts/shot.py slide "sliding/w=4,h=4/a" --light --query
+"press=ArrowLeft&t=0.5"` (or `press=click:X:Y`, in world units).
 
 ## Checking it
 

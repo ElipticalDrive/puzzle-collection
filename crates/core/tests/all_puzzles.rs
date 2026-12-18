@@ -1,17 +1,33 @@
 //! The harness every puzzle must pass, whatever its rules. A new puzzle is
 //! covered the moment it is registered in `puzzles::all`.
 
-use efpc_core::{Button, Canvas, Input, Params, Rng, Theme, View, catalog_json, generate, load, puzzles};
+use efpc_core::{Button, Canvas, Input, Params, Rng, Theme, View, catalog_json, find, generate, load, puzzles};
 
 fn snapshot(game: &dyn efpc_core::Game) -> (Vec<u32>, Vec<u8>) {
+    snapshot_by(game, |view, theme, canvas| game.draw(view, theme, canvas))
+}
+
+fn snapshot_by(game: &dyn efpc_core::Game, draw: impl Fn(&View, &Theme, &mut Canvas)) -> (Vec<u32>, Vec<u8>) {
     let (w, h) = game.size();
     let mut canvas = Canvas::default();
     // Whole board at a playable scale, then far zoomed out (level of detail).
-    game.draw(&View { x0: -1.0, y0: -1.0, x1: w + 1.0, y1: h + 1.0, scale: 32.0 }, &Theme::LIGHT, &mut canvas);
-    game.draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 0.4 }, &Theme::DARK, &mut canvas);
+    draw(&View { x0: -1.0, y0: -1.0, x1: w + 1.0, y1: h + 1.0, scale: 32.0 }, &Theme::LIGHT, &mut canvas);
+    draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 0.4 }, &Theme::DARK, &mut canvas);
     assert!(!canvas.cmds.is_empty(), "nothing drawn");
     assert!(canvas.cmds.iter().all(|v| v.is_finite()), "non-finite draw command");
     (canvas.cmds.iter().map(|v| v.to_bits()).collect(), canvas.text)
+}
+
+/// The last move's animation ends in exactly what `draw` gives, and on the
+/// way there it costs about as much.
+fn check_motion(game: &dyn efpc_core::Game, ctx: &str) {
+    let frame = |t: f32| snapshot_by(game, |view, theme, canvas| game.draw_anim(view, theme, canvas, t));
+    let rest = snapshot(game);
+    assert_eq!(frame(1.0), rest, "{ctx}: the animation does not end in the board at rest");
+    for t in [0.0, 0.5] {
+        let cmds = frame(t).0.len();
+        assert!(cmds <= 2 * rest.0.len() + 2000, "{ctx}: {cmds} values at {t}, {} at rest", rest.0.len());
+    }
 }
 
 /// Every (puzzle, parameter string) worth testing: defaults and presets
@@ -74,12 +90,15 @@ fn solve_undo_redo_restart() {
 
             assert!(game.solve(), "{ctx}");
             assert!(game.solved(), "{ctx}: solve did not solve");
+            assert_eq!(game.anim_ms(), 0, "{ctx}: solving is a bulk move and has no motion");
+            check_motion(&*game, &ctx);
             let solved = snapshot(&*game);
             assert!(!game.solve(), "{ctx}: solving twice");
 
             assert!(game.undo(), "{ctx}");
             assert!(!game.solved(), "{ctx}");
             assert_eq!(snapshot(&*game), start, "{ctx}: undo of solve");
+            assert_eq!(game.anim_ms(), 0, "{ctx}: undoing a solve has no motion");
             assert!(game.redo(), "{ctx}");
             assert!(game.solved(), "{ctx}");
             assert_eq!(snapshot(&*game), solved, "{ctx}: redo of solve");
@@ -93,11 +112,15 @@ fn solve_undo_redo_restart() {
 /// everything must give back exactly the starting position.
 #[test]
 fn random_play_is_reversible() {
+    // Animated kinds that did animate; checked at the end.
+    let mut moved = std::collections::HashSet::new();
     for (id, params) in cases() {
         let ctx = format!("{id} [{params}]");
         let desc = generate(id, &params, "fuzz").unwrap();
         let mut game = load(id, &desc).unwrap();
         let (w, h) = game.size();
+        let animated = find(id).unwrap().animated();
+        assert_eq!((game.anim_ms(), game.epoch()), (0, 0), "{ctx}: motion before the first move");
         let tools = game.tools().len();
         let start_tool = game.tool();
         let start = snapshot(&*game);
@@ -109,6 +132,7 @@ fn random_play_is_reversible() {
             (x, y)
         };
         for step in 0..600 {
+            let epoch = game.epoch();
             match rng.below(12) {
                 0 => {
                     let keys = [
@@ -146,8 +170,14 @@ fn random_play_is_reversible() {
                     game.input(&Input::Up { x, y, button });
                 }
             }
-            if step % 97 == 0 {
-                snapshot(&*game);
+            let ms = game.anim_ms();
+            assert!(ms == 0 || (animated && (80..=200).contains(&ms)), "{ctx}: animated {animated}, {ms} ms");
+            let fresh = ms > 0 && game.epoch() != epoch;
+            if fresh {
+                moved.insert(id);
+            }
+            if step % 97 == 0 || (fresh && step % 7 == 0) {
+                check_motion(&*game, &ctx);
                 let _ = game.status();
             }
         }
@@ -158,6 +188,9 @@ fn random_play_is_reversible() {
         }
         assert_eq!(snapshot(&*game), start, "{ctx}: undoing everything did not restore the start");
         assert!(!game.solved(), "{ctx}");
+    }
+    for p in puzzles::all() {
+        assert_eq!(p.animated(), moved.contains(p.id()), "{}: animated() against what play showed", p.id());
     }
 }
 

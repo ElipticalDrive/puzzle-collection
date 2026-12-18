@@ -54,6 +54,11 @@ discs, rings, text) that the page reads straight out of WebAssembly memory
 and replays onto a 2D canvas (`web/paint.js`). Colours come from a `Theme`,
 so every puzzle supports light and dark.
 
+A puzzle may also draw its last move part of the way done
+(`Rules::draw_anim`), from the few numbers `apply` kept about it. The page
+notices a move by the session's `epoch`, runs frames for `anim_ms`
+milliseconds if animations are on for that puzzle, and is idle again.
+
 ## The bridge (crates/wasm)
 
 A plain C ABI, about twenty functions, no binding generator. Text and bytes

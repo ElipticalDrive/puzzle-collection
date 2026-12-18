@@ -7,9 +7,11 @@ Builds the engine (cargo xtask web), serves the site on a free local port, opens
 `/#HASH` (e.g. `map/w=30,h=20,n=40,c=4/demo`) and writes target/shots/NAME.png; prints the
 path and anything the page logged to the console as an error. The page generates on its own
 thread here (`?noworker`), because headless Chromium does not wait for a worker. The picture is the puzzle as
-generated; there is no way to click from here (drive moves through the tests instead).
+generated, unless --query presses something.
 --query adds to the address's query: `shot=full` (the page becomes the Screenshot button's
-picture of the whole board), `open=new`, `open=custom` or `open=help` (that panel is open).
+picture of the whole board), `open=new`, `open=custom` or `open=help` (that panel is open),
+`press=ArrowLeft,5,click:1.5:0.5` (keys and left clicks, in world units, sent to the game),
+and with it `t=0.5` (the last move's animation stands still halfway).
 Needs Chromium: the flatpak org.chromium.Chromium, or `chromium` / `google-chrome` on PATH."""
 import argparse
 import pathlib

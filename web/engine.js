@@ -92,6 +92,11 @@ export class Engine {
   restart() { return this.#x.efpc_command(2) !== 0; }
   solve() { return this.#x.efpc_command(3) !== 0; }
 
+  /** How long the last change takes to show, in milliseconds; 0 for at once. */
+  animMs() { return this.#x.efpc_anim_ms(); }
+  /** Changes with every move applied, undo and redo included. */
+  epoch() { return this.#x.efpc_epoch(); }
+
   flags() {
     const f = this.#x.efpc_flags();
     return { solved: (f & 1) !== 0, canUndo: (f & 2) !== 0, canRedo: (f & 4) !== 0 };
@@ -117,11 +122,12 @@ export class Engine {
   background(dark) { return this.#x.efpc_background(dark ? 1 : 0); }
 
   /**
-   * Draw the world rectangle at `scale` device pixels per unit. The returned
+   * Draw the world rectangle at `scale` device pixels per unit, with the last
+   * move `t` of the way done (1: the board at rest). The returned
    * views alias engine memory and are valid only until the next engine call.
    */
-  draw(x0, y0, x1, y1, scale, dark) {
-    const count = this.#x.efpc_draw(x0, y0, x1, y1, scale, dark ? 1 : 0);
+  draw(x0, y0, x1, y1, scale, dark, t = 1) {
+    const count = this.#x.efpc_draw(x0, y0, x1, y1, scale, dark ? 1 : 0, t);
     return {
       cmds: new Float32Array(this.#x.memory.buffer, this.#x.efpc_draw_ptr(), count),
       text: this.#view(this.#x.efpc_text_ptr(), this.#x.efpc_text_len()),

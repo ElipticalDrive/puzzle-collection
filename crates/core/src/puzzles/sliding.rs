@@ -23,6 +23,8 @@ const INSET: f32 = 0.05;
 const MAX_TEXT: f32 = 0.55;
 /// Digit text smaller than this many pixels is not worth drawing.
 const MIN_TEXT_PX: f32 = 6.0;
+/// How long a slide takes to show, in milliseconds.
+const SLIDE_MS: u32 = 120;
 
 static SPEC: [ParamSpec; 2] =
     [ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 4), ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 4)];
@@ -55,6 +57,9 @@ impl Puzzle for Sliding {
             ("100×100", "w=100,h=100"),
             ("1000×1000", "w=1000,h=1000"),
         ]
+    }
+    fn animated(&self) -> bool {
+        true
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
@@ -103,7 +108,7 @@ impl Puzzle for Sliding {
             tiles.push(t as u32);
         }
         let misplaced = tiles.iter().enumerate().filter(|&(i, &t)| t != 0 && t as usize != i + 1).count();
-        Ok(Session::boxed(SlidingGame { w, h, tiles, gap, misplaced, moves: 0 }))
+        Ok(Session::boxed(SlidingGame { w, h, tiles, gap, misplaced, moves: 0, slid: None }))
     }
 }
 
@@ -152,6 +157,8 @@ struct SlidingGame {
     /// Tiles not in their home cell.
     misplaced: usize,
     moves: u64,
+    /// The gap's cells before and after the last move, for its animation.
+    slid: Option<(usize, usize)>,
 }
 
 enum SlidingMove {
@@ -170,6 +177,50 @@ impl SlidingGame {
     fn recount(&mut self) {
         self.gap = self.tiles.iter().position(|&t| t == 0).unwrap_or(0);
         self.misplaced = self.tiles.iter().enumerate().filter(|&(i, &t)| t != 0 && t as usize != i + 1).count();
+    }
+
+    /// The board with the tiles of the last move still `left` of a cell short
+    /// of where they now are (0: at rest).
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
+        let (w, h) = (self.w, self.h);
+        let mut v = *v;
+        let slid = self.slid.filter(|_| left > 0.0 && v.stride() == 1).map(|(from, to)| {
+            // A tile may come from or go to a cell just out of view.
+            v = View { x0: v.x0 - 1.0, y0: v.y0 - 1.0, x1: v.x1 + 1.0, y1: v.y1 + 1.0, scale: v.scale };
+            let ((fx, fy), (tx, ty)) = ((from % w, from / w), (to % w, to / w));
+            let toward = |a: usize, b: usize| (b as f32 - a as f32).clamp(-1.0, 1.0) * left;
+            (fx.min(tx)..=fx.max(tx), fy.min(ty)..=fy.max(ty), toward(fx, tx), toward(fy, ty))
+        });
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        c.rect(0.0, 0.0, w as f32, h as f32, t.cell);
+        let digits = (w * h - 1).to_string().len() as f32;
+        let size = MAX_TEXT.min(1.4 / digits);
+        let text = s == 1 && v.scale * size >= MIN_TEXT_PX;
+        let inset = if s == 1 && v.scale >= 6.0 { INSET } else { 0.0 };
+        for y in (y0..y1).step_by(s) {
+            for x in (x0..x1).step_by(s) {
+                let i = y * w + x;
+                let tile = self.tiles[i];
+                if tile == 0 {
+                    continue;
+                }
+                let colour = if tile as usize == i + 1 { t.good_bg } else { t.given };
+                let (cw, ch) = (s.min(w - x) as f32, s.min(h - y) as f32);
+                let (mut px, mut py) = (x as f32, y as f32);
+                if let Some((xs, ys, dx, dy)) = &slid
+                    && xs.contains(&x)
+                    && ys.contains(&y)
+                {
+                    px += dx;
+                    py += dy;
+                }
+                c.rect(px + inset, py + inset, cw - 2.0 * inset, ch - 2.0 * inset, colour);
+                if text {
+                    c.num(px + 0.5, py + 0.5, size, t.ink, tile as u64);
+                }
+            }
+        }
+        c.frame(t, w, h);
     }
 }
 
@@ -213,6 +264,7 @@ impl Rules for SlidingGame {
                 });
                 self.misplaced = (self.misplaced as isize + delta) as usize;
                 self.gap = to;
+                self.slid = Some((from, to));
                 self.moves = if forward { self.moves + count } else { self.moves - count };
                 SlidingMove::Gap(from, !forward)
             }
@@ -220,6 +272,7 @@ impl Rules for SlidingGame {
                 let old = std::mem::replace(&mut self.tiles, tiles);
                 let old_moves = std::mem::replace(&mut self.moves, moves);
                 self.recount();
+                self.slid = None;
                 SlidingMove::All(old, old_moves)
             }
         }
@@ -247,29 +300,15 @@ impl Rules for SlidingGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        let (w, h) = (self.w, self.h);
-        let (x0, y0, x1, y1, s) = v.cells(w, h);
-        c.rect(0.0, 0.0, w as f32, h as f32, t.cell);
-        let digits = (w * h - 1).to_string().len() as f32;
-        let size = MAX_TEXT.min(1.4 / digits);
-        let text = s == 1 && v.scale * size >= MIN_TEXT_PX;
-        let inset = if s == 1 && v.scale >= 6.0 { INSET } else { 0.0 };
-        for y in (y0..y1).step_by(s) {
-            for x in (x0..x1).step_by(s) {
-                let i = y * w + x;
-                let tile = self.tiles[i];
-                if tile == 0 {
-                    continue;
-                }
-                let colour = if tile as usize == i + 1 { t.good_bg } else { t.given };
-                let (cw, ch) = (s.min(w - x) as f32, s.min(h - y) as f32);
-                c.rect(x as f32 + inset, y as f32 + inset, cw - 2.0 * inset, ch - 2.0 * inset, colour);
-                if text {
-                    c.num(x as f32 + 0.5, y as f32 + 0.5, size, t.ink, tile as u64);
-                }
-            }
-        }
-        c.frame(t, w, h);
+        self.paint(v, t, c, 0.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.slid.is_some() { SLIDE_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, 1.0 - t);
     }
 }
 
@@ -292,7 +331,7 @@ mod tests {
     }
 
     fn game(w: usize, h: usize, tiles: &[u32]) -> SlidingGame {
-        let mut g = SlidingGame { w, h, tiles: tiles.to_vec(), gap: 0, misplaced: 0, moves: 0 };
+        let mut g = SlidingGame { w, h, tiles: tiles.to_vec(), gap: 0, misplaced: 0, moves: 0, slid: None };
         g.recount();
         g
     }
@@ -393,6 +432,48 @@ mod tests {
         assert_eq!(g.moves, 2);
         g.apply(inv);
         assert_eq!((g.moves, g.misplaced, g.gap), (0, 0, 11));
+    }
+
+    #[test]
+    fn a_slide_is_seen_halfway_and_ends_at_rest() {
+        let start = [1, 2, 3, 4, 5, 6, 0, 7, 8];
+        let shot = |g: &dyn Game, t: Option<f32>, scale: f32, x0: f32| {
+            let (v, mut c) = (View { x0, y0: 0.0, x1: 3.0, y1: 3.0, scale }, Canvas::default());
+            match t {
+                Some(t) => g.draw_anim(&v, &Theme::LIGHT, &mut c, t),
+                None => g.draw(&v, &Theme::LIGHT, &mut c),
+            }
+            c.cmds
+        };
+        let left_edge = |cmds: &[f32], x: f32| {
+            cmds.windows(3).any(|r| r[0] == 1.0 && (r[1] - x - INSET).abs() < 1e-4 && (r[2] - 2.0 - INSET).abs() < 1e-4)
+        };
+        let mut g = crate::load("sliding", &describe(3, 3, &start)).unwrap();
+        assert_eq!(g.anim_ms(), 0);
+        click(&mut *g, 2, 2);
+        assert_eq!((g.anim_ms(), g.epoch()), (SLIDE_MS, 1));
+        let half = shot(&*g, Some(0.5), 40.0, 0.0);
+        // Both tiles are half a cell from where they end, cells 0 and 1.
+        assert!(left_edge(&half, 0.5) && left_edge(&half, 1.5) && !left_edge(&half, 0.0));
+        assert_ne!(half, shot(&*g, None, 40.0, 0.0));
+        assert_eq!(shot(&*g, Some(1.0), 40.0, 0.0), shot(&*g, None, 40.0, 0.0));
+        // Seen from the last column, the tile that has left it is still drawn.
+        assert!(left_edge(&shot(&*g, Some(0.5), 40.0, 2.0), 1.5));
+        // Zoomed out there is no motion.
+        assert_eq!(shot(&*g, Some(0.5), 1.0, 0.0), shot(&*g, None, 1.0, 0.0));
+        // Undo slides them back: they start where they were.
+        g.undo();
+        assert_eq!((g.anim_ms(), g.epoch()), (SLIDE_MS, 2));
+        let back = shot(&*g, Some(0.25), 40.0, 0.0);
+        assert!(left_edge(&back, 0.25) && left_edge(&back, 1.25));
+        // Several moves taken back at once, and a solve, are shown at rest.
+        click(&mut *g, 2, 2);
+        click(&mut *g, 0, 2);
+        g.restart();
+        assert_eq!((g.anim_ms(), g.epoch()), (0, 6));
+        assert_eq!(shot(&*g, Some(0.5), 40.0, 0.0), shot(&*g, None, 40.0, 0.0));
+        g.solve();
+        assert_eq!(g.anim_ms(), 0);
     }
 
     #[test]

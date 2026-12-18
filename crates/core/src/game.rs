@@ -76,6 +76,18 @@ pub trait Rules: 'static {
     /// One line for the status bar.
     fn status(&self) -> String;
 
+    /// How long the motion of the last applied move takes, in milliseconds;
+    /// 0 when there is none to show. Kinds that ever return more say so in
+    /// [`Puzzle::animated`].
+    fn anim_ms(&self) -> u32 {
+        0
+    }
+    /// The board with the last applied move `t` of the way done, `t` in
+    /// 0..=1. At 1 it must emit exactly what `draw` emits.
+    fn draw_anim(&self, view: &View, theme: &Theme, canvas: &mut Canvas, _t: f32) {
+        self.draw(view, theme, canvas)
+    }
+
     fn tools(&self) -> Vec<Tool> {
         Vec::new()
     }
@@ -99,6 +111,12 @@ pub trait Game {
     fn solved(&self) -> bool;
     fn draw(&self, view: &View, theme: &Theme, canvas: &mut Canvas);
     fn status(&self) -> String;
+    /// How long the last change takes to show, in milliseconds; 0 for at once.
+    fn anim_ms(&self) -> u32;
+    /// Draw with the last change `t` of the way done (1: as `draw`).
+    fn draw_anim(&self, view: &View, theme: &Theme, canvas: &mut Canvas, t: f32);
+    /// Counts applied moves (wrapping): if it differs, the board changed.
+    fn epoch(&self) -> u32;
     fn tools(&self) -> Vec<Tool>;
     fn tool(&self) -> usize;
     fn set_tool(&mut self, tool: usize);
@@ -116,6 +134,10 @@ pub trait Puzzle: Sync {
     fn params(&self) -> &'static [ParamSpec];
     /// Named parameter strings offered in the client's menu.
     fn presets(&self) -> &'static [(&'static str, &'static str)];
+    /// Whether moves of this kind are animated (see [`Rules::anim_ms`]).
+    fn animated(&self) -> bool {
+        false
+    }
     /// Create an instance. The result is self-contained: it carries
     /// everything `load` needs, including the solution.
     fn generate(&self, params: &Params, rng: &mut Rng) -> Result<Vec<u8>, String>;
@@ -130,19 +152,44 @@ pub struct Session<R: Rules> {
     redo: Vec<(R::Move, bool)>,
     in_stroke: bool,
     stroke_moved: bool,
+    /// Moves applied so far, wrapping.
+    epoch: u32,
+    /// The last change applied several moves at once; it is shown at rest.
+    several: bool,
 }
 
 impl<R: Rules> Session<R> {
     pub fn new(rules: R) -> Self {
-        Session { rules, undo: Vec::new(), redo: Vec::new(), in_stroke: false, stroke_moved: false }
+        Session {
+            rules,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            in_stroke: false,
+            stroke_moved: false,
+            epoch: 0,
+            several: false,
+        }
     }
 
     pub fn boxed(rules: R) -> Box<dyn Game> {
         Box::new(Session::new(rules))
     }
 
+    fn apply(&mut self, mv: R::Move) -> R::Move {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.several = false;
+        self.rules.apply(mv)
+    }
+
+    /// Note whether the change that began at epoch `before` took several moves.
+    fn changed_since(&mut self, before: u32) -> bool {
+        let moves = self.epoch.wrapping_sub(before);
+        self.several = if moves == 0 { self.several } else { moves > 1 };
+        moves > 0
+    }
+
     fn push(&mut self, mv: R::Move) {
-        let inverse = self.rules.apply(mv);
+        let inverse = self.apply(mv);
         self.undo.push((inverse, self.in_stroke && self.stroke_moved));
         self.stroke_moved = true;
         self.redo.clear();
@@ -175,37 +222,33 @@ impl<R: Rules> Game for Session<R> {
     }
 
     fn undo(&mut self) -> bool {
-        let mut any = false;
+        let before = self.epoch;
         while let Some((mv, joined)) = self.undo.pop() {
-            let inverse = self.rules.apply(mv);
+            let inverse = self.apply(mv);
             self.redo.push((inverse, joined));
-            any = true;
             if !joined {
                 break;
             }
         }
-        any
+        self.changed_since(before)
     }
 
     fn redo(&mut self) -> bool {
-        let mut any = false;
+        let before = self.epoch;
         while let Some((mv, joined)) = self.redo.pop() {
-            let inverse = self.rules.apply(mv);
+            let inverse = self.apply(mv);
             self.undo.push((inverse, joined));
-            any = true;
             if !self.redo.last().is_some_and(|(_, joined)| *joined) {
                 break;
             }
         }
-        any
+        self.changed_since(before)
     }
 
     fn restart(&mut self) -> bool {
-        let mut any = false;
-        while self.undo() {
-            any = true;
-        }
-        any
+        let before = self.epoch;
+        while self.undo() {}
+        self.changed_since(before)
     }
 
     fn solve(&mut self) -> bool {
@@ -235,6 +278,22 @@ impl<R: Rules> Game for Session<R> {
 
     fn status(&self) -> String {
         self.rules.status()
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.several { 0 } else { self.rules.anim_ms() }
+    }
+
+    fn draw_anim(&self, view: &View, theme: &Theme, canvas: &mut Canvas, t: f32) {
+        if self.several {
+            self.rules.draw(view, theme, canvas)
+        } else {
+            self.rules.draw_anim(view, theme, canvas, t.clamp(0.0, 1.0))
+        }
+    }
+
+    fn epoch(&self) -> u32 {
+        self.epoch
     }
 
     fn tools(&self) -> Vec<Tool> {

@@ -180,6 +180,18 @@ pub extern "C" fn efpc_flags() -> u32 {
     state().game.as_ref().map_or(0, |g| g.solved() as u32 | (g.can_undo() as u32) << 1 | (g.can_redo() as u32) << 2)
 }
 
+/// How long the last change takes to show, in milliseconds; 0 for at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_anim_ms() -> u32 {
+    state().game.as_ref().map_or(0, |g| g.anim_ms())
+}
+
+/// Counts the moves applied to this game (wrapping), undo and redo included.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_epoch() -> u32 {
+    state().game.as_ref().map_or(0, |g| g.epoch())
+}
+
 /// The status line, into the output buffer.
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_status() {
@@ -216,15 +228,21 @@ pub extern "C" fn efpc_set_tool(tool: u32) {
 /// Draw the given world rectangle at `scale` pixels per unit. Returns the
 /// number of `f32` values in the command buffer (see `efpc_core::draw` for
 /// the format); read it at [`efpc_draw_ptr`], and the text at
-/// [`efpc_text_ptr`] / [`efpc_text_len`].
+/// [`efpc_text_ptr`] / [`efpc_text_len`]. `t` is how far the last move is
+/// done: 0 to 1, where 1 is the board at rest (see [`efpc_anim_ms`]).
 #[unsafe(no_mangle)]
-pub extern "C" fn efpc_draw(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32, dark: u32) -> usize {
+pub extern "C" fn efpc_draw(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32, dark: u32, t: f32) -> usize {
     let mut s = state();
     let s = &mut *s;
     s.canvas.clear();
     if let Some(g) = s.game.as_ref() {
         let theme = if dark != 0 { &Theme::DARK } else { &Theme::LIGHT };
-        g.draw(&View { x0, y0, x1, y1, scale }, theme, &mut s.canvas);
+        let view = View { x0, y0, x1, y1, scale };
+        if t < 1.0 {
+            g.draw_anim(&view, theme, &mut s.canvas, t);
+        } else {
+            g.draw(&view, theme, &mut s.canvas);
+        }
     }
     s.canvas.cmds.len()
 }
@@ -293,7 +311,7 @@ mod tests {
         efpc_set_tool(2);
         assert_eq!(efpc_tool(), 2);
 
-        let n = efpc_draw(0.0, 0.0, 12.0, 9.0, 40.0, 0);
+        let n = efpc_draw(0.0, 0.0, 12.0, 9.0, 40.0, 0, 1.0);
         assert!(n > 0);
         let first = unsafe { *efpc_draw_ptr() };
         assert_eq!(first, 1.0, "the first command is a rectangle");
@@ -304,5 +322,27 @@ mod tests {
         assert_eq!(efpc_flags(), 0b100);
         efpc_status();
         assert!(String::from_utf8(out()).unwrap().contains("regions coloured"));
+        assert_eq!((efpc_anim_ms(), efpc_epoch()), (0, 2));
+
+        // An animated move. (In this test, not its own: there is one game per instance.)
+        let (id, id_len) = give(b"sliding");
+        unsafe {
+            assert_eq!(efpc_generate(id, id_len, params, 0, seed, seed_len), 0);
+            let desc = out();
+            let (d, d_len) = give(&desc);
+            assert_eq!(efpc_load(id, id_len, d, d_len), 0);
+        }
+        let draw = |t: f32| {
+            let n = efpc_draw(0.0, 0.0, 4.0, 4.0, 40.0, 0, t);
+            unsafe { std::slice::from_raw_parts(efpc_draw_ptr(), n) }.to_vec()
+        };
+        let before = draw(1.0);
+        assert_eq!((efpc_anim_ms(), efpc_epoch()), (0, 0));
+        // One of two opposite arrows always has a tile to slide.
+        assert!(efpc_input(3, 1, 0.0, 0.0) == 1 || efpc_input(3, 3, 0.0, 0.0) == 1);
+        assert_eq!(efpc_epoch(), 1);
+        assert!(efpc_anim_ms() > 0);
+        let (half, after) = (draw(0.5), draw(1.0));
+        assert!(half != before && half != after && before != after);
     }
 }

@@ -178,6 +178,23 @@ main {
 .chip b { color: var(--ink); font-weight: 650; font-variant-numeric: tabular-nums; }
 .chip.size { border-color: var(--accent); }
 
+/* A switch, at the end of the line. */
+#animations { margin-left: auto; }
+#animations::after {
+  content: "";
+  display: inline-block;
+  width: 1.7em;
+  height: 0.95em;
+  margin-left: 0.45em;
+  vertical-align: -0.12em;
+  border-radius: 1em;
+  background: radial-gradient(circle at 0.475em 50%, var(--panel) 0.3em, transparent 0.34em) var(--ink-soft);
+}
+#animations[aria-checked="true"] { color: var(--ink); }
+#animations[aria-checked="true"]::after {
+  background: radial-gradient(circle at 1.225em 50%, var(--panel) 0.3em, transparent 0.34em) var(--accent);
+}
+
 #menu { display: none; padding: 0 0.6rem; }
 .group { display: flex; gap: 0.35rem; }
 
