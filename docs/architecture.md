@@ -104,8 +104,20 @@ the time. A game is saved within a second of a move and when the page is hidden
 or left. It takes the place of the saved one of its kind with its first move,
 so following a link or looking at a new puzzle loses nothing. An address that
 names the saved puzzle, or only its kind, resumes it; no address, the game
-last on screen. Storage that fails is silent. A server could keep the same
-bytes: they need nothing beside them.
+last on screen. Storage that fails is silent.
+
+For a player who signed in, `sync.js` sends the same bytes to the server a few
+seconds after they are kept in the browser, and asks the server when a puzzle
+is opened (for 2.5 s at most). The browser's save counts while a request is
+under way or fails. Per kind the browser remembers the time of the server's
+save that its own came from, so it can tell which side has news. If both have,
+the later wins (a game being played always stays on screen) and the other is
+kept beside it in the browser, for "Restore the other version". Starting
+another game of the kind drops it.
+
+`signin.html` is a page of its own, so that Google's script is loaded only for
+who goes there and never runs beside the game, whose page stays cross-origin
+isolated.
 
 Puzzles are chosen from a grid of pictures (the button with the puzzle's
 name, or `/`). Each is a tiny game drawn by the engine: a table
@@ -121,3 +133,18 @@ axum on a single-threaded tokio runtime. Files are streamed from disk;
 `cargo xtask dist` writes a `.gz` beside each file and the server sends that
 when the browser accepts it. Responses carry `Cache-Control: no-cache`, so a
 returning player revalidates each file with one cheap `304`.
+
+With a Google client ID it also keeps saves (`/api/`, listed in `api.rs`):
+
+- `google.rs` checks the ID token of Google's sign-in: RS256 under Google's
+  published keys, audience, issuer, expiry. The keys are fetched over HTTPS when
+  first needed, after a day, and for an unknown key id, at most once a minute.
+- `session.rs` hands out the server's own cookie: account and expiry under an
+  HMAC. No session is stored. The secret is `DIR/secret`.
+- `storage.rs` keeps `DIR/saves/ACCOUNT/ID.save`, written to a temporary file,
+  flushed and renamed. A request touches its own account's directory only; the
+  size of the whole is counted at the start and kept in memory. A write names
+  the save it replaces and is refused if another is there.
+
+Disk work runs on the two file threads, so the thread that serves never waits.
+Every limit is a constant in `storage.rs`, the cap over all an option.

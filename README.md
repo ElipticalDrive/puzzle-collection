@@ -107,16 +107,48 @@ cargo xtask dist         # ./dist: the server binary and the site, gzipped ahead
 Copy `dist/` to the machine and run `./efpc-server --listen 0.0.0.0:8080`
 inside it (or see [deploy/efpc.service](deploy/efpc.service) for systemd).
 The server is one thread plus at most two for file reads, streams files from
-disk, compresses nothing at run time and keeps no state, so it is at home on
-a very small virtual machine. Put it behind a TLS-terminating proxy for
+disk, compresses nothing at run time and keeps no state unless told to (next
+section), so it is at home on a very small virtual machine. Put it behind a TLS-terminating proxy for
 public use. `/healthz` answers `ok`.
+
+### Progress on the server
+
+Progress is kept in the browser. With a Google client ID the server also keeps
+it for players who sign in, so that they can go on with a game on another
+device; without one there is no sign-in. Nothing of the Google account is
+stored but a hash of its number.
+
+```sh
+./efpc-server --google-client-id ID --data /var/lib/efpc   # or EFPC_GOOGLE_CLIENT_ID, EFPC_DATA
+```
+
+The client ID is free and takes a site address with https:
+
+1. At <https://console.cloud.google.com/> make a project (or choose one), then
+   open "Google Auth Platform" and press "Get started".
+2. Give an app name and a support address, choose the audience "External", give
+   a contact address, and create.
+3. Under "Audience" press "Publish app". Only the basic sign-in is used, which
+   needs no review by Google.
+4. Under "Clients" press "Create client", choose "Web application", and add the
+   site's address under "Authorized JavaScript origins" (`https://example.org`:
+   no path, no slash at the end; to try it at home also `http://localhost` and
+   `http://localhost:8080`). Leave "Authorized redirect URIs" empty.
+5. Copy the client ID (`123-abc.apps.googleusercontent.com`). The client
+   secret is not used.
+
+The machine must reach `www.googleapis.com` over https, for Google's public
+keys. An account may keep 4 MB, a save 256 KB, and all accounts together
+`--data-cap` bytes (1 GB unless told otherwise). To back up, copy the data
+directory; deleting the file `secret` in it signs everyone out. To try it
+without Google: `cargo xtask run --test-login`, on this machine only.
 
 ## Layout
 
 ```
 crates/core     the engine: puzzles, generators, rules, drawing (no dependencies)
 crates/wasm     the engine's C ABI for WebAssembly
-crates/server   the static host
+crates/server   the host of the site, and of players' saves if asked
 web/            the client: plain ES modules, no build step, no dependencies
 xtask/          build tasks (cargo xtask web | run | dist)
 scripts/        check.py (the gate: fmt, clippy, tests, wasm build), shot.py (screenshots)

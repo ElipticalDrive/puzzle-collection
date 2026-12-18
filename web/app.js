@@ -4,7 +4,8 @@
 import { loadEngine } from './engine.js';
 import { paint, css } from './paint.js';
 import { Icons } from './icons.js';
-import { KEEP_DESC, getSave, putSave, putView, unfinished } from './saves.js';
+import { KEEP_DESC, putSave, putView, unfinished } from './saves.js';
+import { initSync, latest, saved as sendSave, showVersions } from './sync.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('board');
@@ -485,7 +486,7 @@ async function start(id, params, seed, fresh = false) {
 
   if (!fresh) {
     saveNow();
-    const record = await getSave(puzzle.id);
+    const record = await latest(puzzle.id);
     if (turn !== starts) return new Cancelled();
     const info = record && infoOf(record);
     if (info && (params === null ? !seed : info.params === canonical && info.seed === seed)) {
@@ -551,6 +552,7 @@ async function show(game, record) {
   store.set('efpc.last', hashFor(game));
   syncAddress();
   showPuzzle();
+  showVersions(puzzle.id);
   look(record?.view);
   refresh();
   return null;
@@ -577,13 +579,18 @@ function saveNow() {
   const seen = JSON.stringify(camera);
   if (journal !== saved.journal && (saved.at !== null || engine.epoch() !== 0)) {
     // Asked of the engine at once: the next game may be about to take its place.
-    const at = Date.now();
+    // Later than the save it goes on from, also where that came from a device whose clock is ahead.
+    const at = Math.max(Date.now(), (saved.at ?? 0) + 1);
     const solved = engine.flags().solved;
     const record = { id: puzzle.id, save: engine.save(), at, view: camera };
     if (desc) record.desc = desc;
     if (!solved) record.open = 1;
     current.saved = { journal, at, view: seen };
-    return putSave(record).then((kept) => { if (kept) markUnfinished(puzzle.id, !solved); });
+    return putSave(record).then((kept) => {
+      if (!kept) return;
+      markUnfinished(puzzle.id, !solved);
+      sendSave(record, saved.at === null);
+    });
   }
   if (saved.at !== null && seen !== saved.view) {
     saved.view = seen;
@@ -604,6 +611,22 @@ function saveSoon() {
 // Either may be the last the page hears before it is gone.
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
 window.addEventListener('pagehide', saveNow);
+
+/** What sync.js asks of the page. */
+const forSync = {
+  usable: (record) => infoOf(record) !== null,
+  mark: markUnfinished,
+  playing: (id) => current?.puzzle.id === id || wanted?.puzzle.id === id,
+  shown() {
+    const still = current && current.saved.at !== null && engine.journalLen() === current.saved.journal;
+    return still ? { id: current.puzzle.id, at: current.saved.at } : null;
+  },
+  async leave() {
+    await saveNow();
+    current = null;
+  },
+  reopen: (id) => start(id, null, null),
+};
 
 /** The dot on the tile. */
 function markUnfinished(id, on) {
@@ -1661,6 +1684,7 @@ async function boot() {
   new ResizeObserver(resize).observe(canvas);
   resize();
 
+  initSync(forSync);
   const marks = unfinished().then((ids) => ids.forEach((id) => markUnfinished(id, true)));
   // Without an address: the game last on screen.
   const { id, params, seed } = location.hash.length > 1 ? parseHash() : parseHash(store.get('efpc.last') ?? '');

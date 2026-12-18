@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Sign in · Elijah Furrer's Puzzle Collection</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script>
+    try {
+      const t = localStorage.getItem('efpc.theme');
+      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+    } catch {}
+  </script>
+  <script type="module" src="signin.js"></script>
+</head>
+<body class="signin">
+  <main>
+    <h1>Keep progress across devices</h1>
+    <p>Sign in, and your games are kept on this server as well as in this browser, so that you can go on with them on another device.</p>
+    <p>The server keeps the games under a code made from your Google account. It does not keep your name or your email address, and you can delete everything at any time.</p>
+    <div id="buttons"></div>
+    <p id="message" role="status"></p>
+    <a href="./">Back to the puzzles</a>
+  </main>
+</body>
+</html>

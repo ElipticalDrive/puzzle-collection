@@ -9,6 +9,8 @@
 
 const STORE = 'games';
 const PREFIX = 'efpc.save.';
+/** After an id: the other version of its game, where two devices went on from one (sync.js). */
+export const OTHER = '~other';
 /** A description longer than this is not kept. */
 export const KEEP_DESC = 256 * 1024;
 /** A browser that does not answer in this time (ms) has no storage. */
@@ -45,9 +47,11 @@ const local = {
     for (let i = 0; i < save.length; i += 8192) text += String.fromCharCode(...save.subarray(i, i + 8192));
     localStorage.setItem(PREFIX + record.id, JSON.stringify({ ...record, save: btoa(text) }));
   },
+  ids() {
+    return Object.keys(localStorage).filter((key) => key.startsWith(PREFIX)).map((key) => key.slice(PREFIX.length));
+  },
   unfinished() {
-    return Object.keys(localStorage).filter((key) => key.startsWith(PREFIX)).map((key) => key.slice(PREFIX.length))
-      .filter((id) => local.get(id).open);
+    return local.ids().filter((id) => local.get(id).open);
   },
 };
 
@@ -62,16 +66,16 @@ export async function getSave(id) {
   }
 }
 
-/** Keep a game in place of the one of its kind. Resolves to whether it is kept. */
-export async function putSave(record) {
+/** Keep games in place of those of their ids, all or none. Resolves to whether they are kept. */
+export async function putSave(...records) {
   try {
     const db = await database;
     if (!db) {
-      local.put(record);
+      records.forEach(local.put);
       return true;
     }
     const change = db.transaction(STORE, 'readwrite');
-    change.objectStore(STORE).put(record);
+    for (const record of records) change.objectStore(STORE).put(record);
     // The page may be on its way out: do not wait to be told the put is done.
     change.commit?.();
     return await new Promise((resolve) => {
@@ -80,6 +84,26 @@ export async function putSave(record) {
     });
   } catch {
     return false;
+  }
+}
+
+/** Forget the game of this id. */
+export async function dropSave(id) {
+  try {
+    const db = await database;
+    if (db) await asked(db.transaction(STORE, 'readwrite').objectStore(STORE).delete(id));
+    else localStorage.removeItem(PREFIX + id);
+  } catch { /* then it stays */ }
+}
+
+/** The ids of the kinds that hold a game, solved or not. */
+export async function savedIds() {
+  try {
+    const db = await database;
+    const ids = db ? await asked(db.transaction(STORE).objectStore(STORE).getAllKeys()) : local.ids();
+    return ids.filter((id) => !id.endsWith(OTHER));
+  } catch {
+    return [];
   }
 }
 

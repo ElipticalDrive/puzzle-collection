@@ -1,13 +1,22 @@
 # systemd unit for Elijah Furrer's Puzzle Collection.
 # Copy dist/ to /opt/efpc, then:
 #   sudo cp efpc.service /etc/systemd/system/ && sudo systemctl enable --now efpc
+# To let players keep progress on the server, put this line in /etc/efpc.env
+# (see "Progress on the server" in README.md) and restart the service:
+#   EFPC_GOOGLE_CLIENT_ID=123-abc.apps.googleusercontent.com
 [Unit]
 Description=Elijah Furrer's Puzzle Collection
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 WorkingDirectory=/opt/efpc
 ExecStart=/opt/efpc/efpc-server --listen 0.0.0.0:8080 --web /opt/efpc/web
+EnvironmentFile=-/etc/efpc.env
+# Players' saves and the cookie secret: /var/lib/efpc.
+Environment=EFPC_DATA=%S/efpc
+StateDirectory=efpc
+StateDirectoryMode=0700
 Restart=on-failure
 DynamicUser=yes
 ProtectSystem=strict

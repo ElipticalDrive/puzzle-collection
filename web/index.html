@@ -66,6 +66,15 @@
       </header>
       <nav id="puzzles" tabindex="-1" aria-label="Puzzles"></nav>
       <p id="no-match" hidden>No puzzle goes by that name.</p>
+      <div id="account" hidden>
+        <a id="sign-in" href="signin.html">Sign in to keep progress across devices</a>
+        <details id="signed-in" hidden>
+          <summary>Progress is kept on this server</summary>
+          <button id="sign-out" type="button">Sign out</button>
+          <button id="forget" type="button">Delete my saved progress on the server</button>
+        </details>
+        <p id="account-note" role="status"></p>
+      </div>
     </section>
 
     <div id="tools" role="toolbar" aria-label="Tools" tabindex="-1" hidden></div>
@@ -81,6 +90,7 @@
 
     <div id="foot" tabindex="-1">
       <span id="status" role="status"></span>
+      <span id="versions" hidden><span id="versions-text" role="status"></span> <button id="restore" type="button">Restore the other version</button></span>
       <details id="how">
         <summary id="how-summary">How to play</summary>
         <div id="how-text" tabindex="-1">
