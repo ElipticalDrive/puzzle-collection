@@ -12,6 +12,14 @@
 //! comes in at the opposite one. Its description starts with a 0 before the
 //! sizes; without wrap it is as it was before there was such a thing.
 //!
+//! With `unique` on, the generator's network is the only arrangement that
+//! wins: [`Proof`] deduces the board from its pieces, and where two
+//! arrangements fit the network is re-routed on the spot, which keeps the
+//! proof made so far, so it costs about as much again as growing the network.
+//! Nothing about that is in the description. A wrapped board two cells wide
+//! or high always has several solutions (a lone connection along the short
+//! way can go round either side), so there the choice does nothing.
+//!
 //! Everything is linear in the number of cells. A move keeps the number of
 //! mismatched edges up to date in constant time; only when that count is
 //! zero is a flood fill needed to see whether the network is in one piece.
@@ -39,10 +47,12 @@ const DETAIL_SCALE: f32 = 5.0;
 const TURN_MS: u32 = 110;
 
 static WRAP: [&str; 2] = ["off", "on"];
-static SPEC: [ParamSpec; 3] = [
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7),
     ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7),
     ParamSpec::choice("wrap", "Wrap around", &WRAP, 0).added(),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 impl Puzzle for Pipes {
@@ -59,7 +69,9 @@ impl Puzzle for Pipes {
         "Left-click a piece to turn it counter-clockwise, right-click to turn it clockwise. Every connection must \
          meet a connection, none may point off the board, and all pieces must form one network. With wrap \
          on (dashed frame) a pipe leaving the board comes in at the opposite side instead. Any such \
-         arrangement wins, not only the one the puzzle was made from. Pieces wired to the centre square are \
+         arrangement wins, not only the one the puzzle was made from. With unique solution on there is \
+         exactly one, at any size, so every piece can be found by reasoning; only with wrap on a board 2 cells \
+         wide or high that cannot be and several remain. Pieces wired to the centre square are \
          highlighted; on boards of more than about a million cells that is not tracked and every pipe has the \
          plain colour. Keys: the arrows move a frame, Enter turns its piece \
          counter-clockwise, X clockwise."
@@ -69,14 +81,14 @@ impl Puzzle for Pipes {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5x5", "w=5,h=5,wrap=off"),
-            ("7x7", "w=7,h=7,wrap=off"),
-            ("9x9", "w=9,h=9,wrap=off"),
-            ("7x7 wrap", "w=7,h=7,wrap=on"),
-            ("13x11", "w=13,h=11,wrap=off"),
-            ("30x20", "w=30,h=20,wrap=off"),
-            ("100x70", "w=100,h=70,wrap=off"),
-            ("1000x700", "w=1000,h=700,wrap=off"),
+            ("5x5", "w=5,h=5,wrap=off,unique=on"),
+            ("7x7", "w=7,h=7,wrap=off,unique=on"),
+            ("9x9", "w=9,h=9,wrap=off,unique=on"),
+            ("7x7 wrap", "w=7,h=7,wrap=on,unique=on"),
+            ("13x11", "w=13,h=11,wrap=off,unique=on"),
+            ("30x20", "w=30,h=20,wrap=off,unique=on"),
+            ("100x70", "w=100,h=70,wrap=off,unique=on"),
+            ("1000x700", "w=1000,h=700,wrap=off,unique=on"),
         ]
     }
     fn animated(&self) -> bool {
@@ -87,7 +99,9 @@ impl Puzzle for Pipes {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let n = w * h;
         let wrap = p.get("wrap") == 1;
-        let mut sol = grow(w, h, wrap, rng);
+        // With wrap and a side of 2, two cells join on either side alike: never one solution.
+        let unique = p.get("unique") == 1 && !(wrap && w.min(h) == 2);
+        let mut sol = if unique { grow_unique(w, h, wrap, rng)? } else { grow(w, h, wrap, rng) };
         let mut turns: Vec<u8> = (0..n).map(|_| rng.below(4) as u8).collect();
         let cur: Vec<u8> = sol.iter().zip(&turns).map(|(&m, &q)| rot(m, q)).collect();
         if count_mismatches(w, h, wrap, &cur) == 0 && flood_count(w, h, wrap, &cur, n / 2 / w * w + w / 2) == n {
@@ -240,6 +254,478 @@ fn grow(w: usize, h: usize, wrap: bool, rng: &mut Rng) -> Vec<u8> {
         frontier.push(j as u32);
     }
     masks
+}
+
+/// What is known of a cell's four sides: a connection in the low four bits, none in the high four.
+const fn sides(yes: u8, no: u8) -> u8 {
+    yes | no << 4
+}
+
+/// No way to turn the piece fits what is known.
+const CONFLICT: u8 = 0xFF;
+
+/// `FORCED[piece][known]`: what is known once the turns of the piece that do
+/// not fit are struck out, or [`CONFLICT`].
+static FORCED: [[u8; 256]; 16] = {
+    let mut table = [[CONFLICT; 256]; 16];
+    let mut m = 0;
+    while m < 16 {
+        let mut known = 0;
+        while known < 256 {
+            let (yes, no) = (known as u8 & 15, known as u8 >> 4);
+            let (mut all, mut any, mut q) = (15, 0, 0);
+            while q < 4 {
+                let turned = (m << q | m >> (4 - q)) as u8 & 15;
+                if turned & yes == yes && turned & no == 0 {
+                    all &= turned;
+                    any |= turned;
+                }
+                q += 1;
+            }
+            if any != 0 {
+                table[m][known] = sides(all, !any & 15);
+            }
+            known += 1;
+        }
+        m += 1;
+    }
+    table
+};
+
+/// Cells one trial may look at before it is given up.
+const TRIAL_CELLS: usize = 400;
+
+/// A proof, growing step by step, that the pieces of a board have one solution.
+///
+/// What is known is the state of sides, never a guess. A side becomes known
+/// - from the turns of a piece that fit its known sides,
+/// - as none where a connection would close a loop,
+/// - as none where it would finish a group of cells that is not the whole board,
+/// - as the opposite of a trial that ends in a contradiction.
+///
+/// Where this stops short, the network is re-routed there. A piece a step was
+/// drawn from is `used` and keeps its shape, so every step holds for the new
+/// network as well and the proof goes on from where it was.
+struct Proof<'a> {
+    w: usize,
+    h: usize,
+    wrap: bool,
+    /// The pieces. Turned any way for [`Proof::decide`]; the network for [`Proof::repair`].
+    net: &'a mut [u8],
+    known: Vec<u8>,
+    used: Vec<bool>,
+    /// Groups of cells joined by known connections (union by size): the parent,
+    /// and at the root the cells and the ends still to be connected.
+    parent: Vec<u32>,
+    size: Vec<u32>,
+    ends: Vec<u32>,
+    /// Cells whose sides changed.
+    todo: Vec<u32>,
+    /// Groups are kept up to date; off in the first pass.
+    grouped: bool,
+    /// Bends with one axis known, whose open end is not drawn from until
+    /// nothing else helps: drawing uses the bend, and two used bends side by
+    /// side can leave a ring nothing can re-route.
+    half: Vec<u32>,
+    draw_half: bool,
+    /// In a trial: what to put back, and the cells looked at.
+    trial: bool,
+    sides_before: Vec<(u32, u8)>,
+    joined: Vec<(u32, u32)>,
+}
+
+impl<'a> Proof<'a> {
+    fn new(w: usize, h: usize, wrap: bool, net: &'a mut [u8]) -> Self {
+        let n = w * h;
+        let mut known = vec![0; n];
+        if !wrap {
+            for x in 0..w {
+                known[x] |= sides(0, 8);
+                known[n - 1 - x] |= sides(0, 2);
+            }
+            for y in 0..h {
+                known[y * w] |= sides(0, 4);
+                known[y * w + w - 1] |= sides(0, 1);
+            }
+        }
+        Proof {
+            w,
+            h,
+            wrap,
+            net,
+            known,
+            used: vec![false; n],
+            parent: Vec::new(),
+            size: Vec::new(),
+            ends: Vec::new(),
+            todo: Vec::new(),
+            grouped: false,
+            half: Vec::new(),
+            draw_half: false,
+            trial: false,
+            sides_before: Vec::new(),
+            joined: Vec::new(),
+        }
+    }
+
+    fn next(&self, i: usize, d: usize) -> usize {
+        step(self.w, self.h, self.wrap, i, d).expect("sides on the frame are known")
+    }
+
+    /// The sides of `i` nothing is known of.
+    fn unknown(&self, i: usize) -> u8 {
+        !(self.known[i] | self.known[i] >> 4) & 15
+    }
+
+    fn root(&mut self, i: usize) -> usize {
+        let mut i = i as u32;
+        loop {
+            let up = self.parent[i as usize];
+            if up == i {
+                return i as usize;
+            }
+            let over = self.parent[up as usize];
+            if !self.trial {
+                self.parent[i as usize] = over;
+            }
+            i = over;
+        }
+    }
+
+    /// Join the groups of two cells now connected; false if that is a loop or cuts off a group.
+    fn join(&mut self, i: usize, j: usize) -> bool {
+        let (mut a, mut b) = (self.root(i), self.root(j));
+        if a == b {
+            return false;
+        }
+        if self.size[a] < self.size[b] {
+            (a, b) = (b, a);
+        }
+        if self.trial {
+            self.joined.push((a as u32, b as u32));
+        }
+        self.parent[b] = a as u32;
+        self.size[a] += self.size[b];
+        // Never below 0: both cells had an end left for this connection.
+        self.ends[a] = self.ends[a] + self.ends[b] - 2;
+        self.ends[a] > 0 || self.size[a] as usize == self.net.len()
+    }
+
+    fn learn(&mut self, i: usize, what: u8) {
+        if self.trial {
+            self.sides_before.push((i as u32, self.known[i]));
+        }
+        self.known[i] |= what;
+    }
+
+    /// Settle side `d` of cell `i`, so far unknown; false on a contradiction.
+    fn settle(&mut self, i: usize, d: usize, connected: bool) -> bool {
+        let j = self.next(i, d);
+        let shift = if connected { 0 } else { 4 };
+        self.learn(i, 1 << d << shift);
+        self.learn(j, 1 << (d ^ 2) << shift);
+        self.todo.push(j as u32);
+        !(connected && self.grouped) || self.join(i, j)
+    }
+
+    /// Draw what follows at cell `i`; false on a contradiction.
+    fn look(&mut self, i: usize) -> bool {
+        let known = self.known[i];
+        let now = FORCED[self.net[i] as usize][known as usize];
+        if now == CONFLICT {
+            return false;
+        }
+        let mut new = now & !known;
+        if new != 0 && !self.draw_half && !self.trial && (now | now >> 4) & 15 != 15 {
+            self.half.push(i as u32);
+            new = 0;
+        }
+        if new != 0 {
+            self.used[i] = true;
+            while new != 0 {
+                let bit = new.trailing_zeros() as usize;
+                new &= new - 1;
+                if !self.settle(i, bit & 3, bit < 4) {
+                    return false;
+                }
+            }
+        }
+        if !self.grouped {
+            return true;
+        }
+        let mut open = self.unknown(i);
+        while open != 0 {
+            let d = open.trailing_zeros() as usize;
+            open &= open - 1;
+            let j = self.next(i, d);
+            let (a, b) = (self.root(i), self.root(j));
+            let cut_off = self.ends[a] + self.ends[b] == 2 && ((self.size[a] + self.size[b]) as usize) < self.net.len();
+            if a == b || cut_off {
+                if a != b {
+                    self.used[i] = true;
+                    self.used[j] = true;
+                }
+                self.settle(i, d, false);
+                self.todo.push(i as u32);
+            }
+        }
+        true
+    }
+
+    /// Follow up everything in `todo`; false on a contradiction.
+    fn follow(&mut self) -> bool {
+        while let Some(i) = self.todo.pop() {
+            if !self.look(i as usize) {
+                self.todo.clear();
+                return false;
+            }
+            if self.trial && self.sides_before.len() > TRIAL_CELLS {
+                self.todo.clear();
+                return true;
+            }
+        }
+        true
+    }
+
+    /// What the pieces alone say, then the groups that makes. Returns the open cells.
+    fn begin(&mut self) -> Vec<u32> {
+        let n = self.net.len();
+        for i in 0..n {
+            let fits = self.look(i) && self.follow();
+            debug_assert!(fits, "the board has a solution");
+        }
+        self.parent = (0..n as u32).collect();
+        self.size = vec![1; n];
+        self.ends = self.net.iter().map(|m| m.count_ones()).collect();
+        self.grouped = true;
+        let mut open = Vec::new();
+        for i in 0..n {
+            for d in 0..2 {
+                if self.known[i] >> d & 1 == 1 {
+                    let j = self.next(i, d);
+                    self.join(i, j);
+                }
+            }
+            if self.unknown(i) != 0 {
+                open.push(i as u32);
+            }
+        }
+        open
+    }
+
+    /// Draw from the bends put off so far; whether that gave anything.
+    fn draw_halves(&mut self) -> bool {
+        let mut further = false;
+        for i in std::mem::take(&mut self.half) {
+            let i = i as usize;
+            let known = self.known[i];
+            if FORCED[self.net[i] as usize][known as usize] != known {
+                self.draw_half = true;
+                let fits = self.look(i);
+                self.draw_half = false;
+                let fits = fits && self.follow();
+                debug_assert!(fits, "the board has a solution");
+                further = true;
+            }
+        }
+        further
+    }
+
+    /// Look at the open cells until that says nothing new; drops those settled.
+    fn deduce(&mut self, open: &mut Vec<u32>) {
+        loop {
+            let before = open.len();
+            open.retain(|&i| {
+                let i = i as usize;
+                let fits = self.unknown(i) == 0 || self.look(i) && self.follow();
+                debug_assert!(fits, "the board has a solution");
+                self.unknown(i) != 0
+            });
+            if open.len() == before {
+                return;
+            }
+        }
+    }
+
+    /// Whether side `d` of cell `i` cannot be `connected`, as far as a short trial shows.
+    fn refuted(&mut self, i: usize, d: usize, connected: bool) -> bool {
+        self.trial = true;
+        let fits = self.settle(i, d, connected) && {
+            self.todo.push(i as u32);
+            self.follow()
+        };
+        self.todo.clear();
+        self.trial = false;
+        while let Some((a, b)) = self.joined.pop() {
+            let (a, b) = (a as usize, b as usize);
+            self.parent[b] = b as u32;
+            self.size[a] -= self.size[b];
+            self.ends[a] = self.ends[a] + 2 - self.ends[b];
+        }
+        // The shapes of all cells the trial came to count as used if it shows something.
+        while let Some((c, known)) = self.sides_before.pop() {
+            self.known[c as usize] = known;
+            if !fits {
+                self.used[c as usize] = true;
+            }
+        }
+        !fits
+    }
+
+    /// Re-route one connection at cell `i`, the last end of its group: it goes
+    /// to another neighbour instead, which is a spanning tree again. With
+    /// `gain` only if a side becomes known by that.
+    fn reroute(&mut self, i: usize, gain: bool, rng: &mut Rng) -> bool {
+        let open = self.unknown(i);
+        let a = self.root(i);
+        if open == 0 || self.ends[a] != 1 {
+            return false;
+        }
+        let from = (self.net[i] & open).trailing_zeros() as usize;
+        let p = self.next(i, from);
+        if self.used[p] {
+            return false;
+        }
+        let less = self.net[p] ^ 1 << (from ^ 2);
+        let first = rng.below(4);
+        for d in (first..first + 4).map(|d| d & 3) {
+            if d == from || open >> d & 1 == 0 {
+                continue;
+            }
+            let b = self.next(i, d);
+            let moved = self.net[i] ^ (1 << from | 1 << d);
+            let same = (0..4).any(|q| rot(moved, q) == self.net[i]);
+            if self.used[b] || b == p || self.used[i] && !same || self.root(b) == a {
+                continue;
+            }
+            let more = self.net[b] | 1 << (d ^ 2);
+            let says = |m: u8, c: usize| FORCED[m as usize][self.known[c] as usize] != self.known[c];
+            if gain && !says(moved, i) && !says(less, p) && !says(more, b) {
+                continue;
+            }
+            (self.net[i], self.net[p], self.net[b]) = (moved, less, more);
+            let (from_group, to_group) = (self.root(p), self.root(b));
+            self.ends[from_group] -= 1;
+            self.ends[to_group] += 1;
+            self.todo.extend([i as u32, p as u32, b as u32]);
+            let fits = self.follow();
+            debug_assert!(fits, "the network is a solution");
+            return true;
+        }
+        false
+    }
+
+    /// Settle the open cells by trials where looking is not enough. Returns
+    /// whether it got further. With `truth` the pieces stand as in the
+    /// solution, so only the opposite of it is worth a trial.
+    fn tries(&mut self, open: &[u32], truth: bool) -> bool {
+        let mut further = false;
+        for &i in open {
+            let i = i as usize;
+            for d in 0..4 {
+                if self.unknown(i) >> d & 1 == 0 {
+                    continue;
+                }
+                let stands = self.net[i] >> d & 1 == 1;
+                let wrong = if self.refuted(i, d, !stands) {
+                    !stands
+                } else if !truth && self.refuted(i, d, stands) {
+                    stands
+                } else {
+                    continue;
+                };
+                let fits = self.settle(i, d, !wrong) && {
+                    self.todo.push(i as u32);
+                    self.follow()
+                };
+                debug_assert!(fits, "the board has a solution");
+                further = true;
+            }
+        }
+        further
+    }
+
+    /// Prove what can be proven of the pieces as they are: the cells left open.
+    #[cfg(test)]
+    fn decide(&mut self) -> Vec<u32> {
+        let mut open = self.begin();
+        loop {
+            self.deduce(&mut open);
+            if open.is_empty() || !(self.draw_halves() || self.tries(&open, false)) {
+                return open;
+            }
+        }
+    }
+
+    /// Prove the network is the only solution, re-routing it where it is not:
+    /// the cells where neither helped.
+    fn repair(&mut self, rng: &mut Rng) -> Vec<u32> {
+        let mut open = self.begin();
+        let mut wandered = 0;
+        loop {
+            self.deduce(&mut open);
+            if open.is_empty() {
+                return open;
+            }
+            let mut further = false;
+            for &i in &open {
+                further |= self.reroute(i as usize, true, rng);
+            }
+            if further || self.draw_halves() || self.tries(&open, true) {
+                continue;
+            }
+            // Nothing helps at once: wander.
+            wandered += 1;
+            for &i in &open {
+                further |= self.reroute(i as usize, false, rng);
+            }
+            if !further || wandered > WANDER {
+                return open;
+            }
+        }
+    }
+}
+
+/// Rounds of re-routing without a gain before the proof is started afresh.
+const WANDER: usize = 24;
+/// Proofs started afresh before another network is grown, and networks grown.
+const PROOFS: usize = 60;
+const NETWORKS: usize = 200;
+
+/// A spanning tree whose pieces have no other solution.
+fn grow_unique(w: usize, h: usize, wrap: bool, rng: &mut Rng) -> Result<Vec<u8>, String> {
+    for _ in 0..NETWORKS {
+        let mut net = grow(w, h, wrap, rng);
+        for _ in 0..PROOFS {
+            let open = Proof::new(w, h, wrap, &mut net).repair(rng);
+            if open.is_empty() {
+                return Ok(net);
+            }
+            for &i in &open {
+                shake(w, h, wrap, &mut net, i as usize, rng);
+            }
+        }
+    }
+    Err("no board with one solution found; try another seed or size".to_string())
+}
+
+/// Move a leaf of the network near cell `i` to another neighbour, if one is found.
+fn shake(w: usize, h: usize, wrap: bool, net: &mut [u8], i: usize, rng: &mut Rng) {
+    let mut at = i;
+    for _ in 0..8 {
+        if net[at].count_ones() == 1 {
+            let from = net[at].trailing_zeros() as usize;
+            let d = rng.below(4);
+            if let Some(to) = step(w, h, wrap, at, d).filter(|_| d != from) {
+                let old = step(w, h, wrap, at, from).expect("a connection leads to a cell");
+                net[old] ^= 1 << (from ^ 2);
+                net[to] |= 1 << (d ^ 2);
+                net[at] = 1 << d;
+                return;
+            }
+        }
+        at = step(w, h, wrap, at, rng.below(4)).unwrap_or(at);
+    }
 }
 
 fn parse(desc: &[u8]) -> Result<PipesGame, String> {
@@ -938,5 +1424,153 @@ mod tests {
         };
         assert_eq!(lines("w=3,h=3"), 4);
         assert_eq!(lines("w=3,h=3,wrap=on"), 16);
+    }
+
+    /// Networks the pieces of `sol` can form, by trying every turn of every
+    /// cell in reading order against the cells before it; stops at `most`.
+    fn count_networks(w: usize, h: usize, wrap: bool, sol: &[u8], most: usize) -> usize {
+        fn place(w: usize, h: usize, wrap: bool, sol: &[u8], cur: &mut Vec<u8>, most: usize) -> usize {
+            let i = cur.len();
+            if i == sol.len() {
+                return (count_mismatches(w, h, wrap, cur) == 0 && flood_count(w, h, wrap, cur, 0) == i) as usize;
+            }
+            let mut found = 0;
+            for q in 0..4 {
+                let m = rot(sol[i], q);
+                if (0..q).any(|p| rot(sol[i], p) == m) {
+                    continue;
+                }
+                let (x, y) = (i % w, i / w);
+                let left = if x > 0 { cur[i - 1] & 1 } else { m >> 2 & wrap as u8 };
+                let up = if y > 0 { cur[i - w] >> 1 & 1 } else { m >> 3 & wrap as u8 };
+                if m >> 2 & 1 == left && m >> 3 & 1 == up && found < most {
+                    cur.push(m);
+                    found += place(w, h, wrap, sol, cur, most - found);
+                    cur.pop();
+                }
+            }
+            found
+        }
+        place(w, h, wrap, sol, &mut Vec::new(), most)
+    }
+
+    fn unique(w: usize, h: usize, wrap: bool, seed: &str) -> PipesGame {
+        let wrap = if wrap { "on" } else { "off" };
+        parse(&generate("pipes", &format!("w={w},h={h},wrap={wrap},unique=on"), seed).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        let mut several = 0;
+        for (w, h) in (2..=5).flat_map(|h| (2..=5).map(move |w| (w, h))).chain([(6, 4), (3, 8)]) {
+            for wrap in [false, true] {
+                if wrap && w.min(h) == 2 {
+                    continue;
+                }
+                for seed in 0..40 {
+                    let g = unique(w, h, wrap, &format!("u{seed}"));
+                    assert!(!g.solved, "{w}x{h} {wrap} seed {seed} starts solved");
+                    assert_eq!(count_networks(w, h, wrap, &g.sol, 2), 1, "{w}x{h} {wrap} seed {seed}");
+                    let any = grow(w, h, wrap, &mut Rng::new(seed));
+                    several += (count_networks(w, h, wrap, &any, 2) > 1) as usize;
+                }
+            }
+        }
+        assert!(several > 100, "the count finds second solutions: {several}");
+    }
+
+    /// What the proof says of any pieces is so: given them turned at random,
+    /// every side it calls known is as in the network, and no board with two
+    /// solutions is settled.
+    #[test]
+    fn deduction_is_sound() {
+        let mut settled = 0;
+        for seed in 0..600 {
+            let mut rng = Rng::new(seed);
+            let (w, h, wrap) = (3 + rng.below(3), 3 + rng.below(3), seed % 2 == 0);
+            let sol = grow(w, h, wrap, &mut rng);
+            let mut pieces: Vec<u8> = sol.iter().map(|&m| rot(m, rng.below(4) as u8)).collect();
+            let mut proof = Proof::new(w, h, wrap, &mut pieces);
+            let open = proof.decide();
+            for (i, (&m, &k)) in sol.iter().zip(&proof.known).enumerate() {
+                assert!(k & 15 & !m == 0 && k >> 4 & m == 0, "{w}x{h} {wrap} seed {seed} cell {i}");
+            }
+            if open.is_empty() {
+                settled += 1;
+                assert_eq!(count_networks(w, h, wrap, &sol, 2), 1, "{w}x{h} {wrap} seed {seed}");
+            }
+        }
+        assert!((100..600).contains(&settled), "{settled} settled");
+    }
+
+    #[test]
+    fn deduction_alone_finds_the_stored_solution() {
+        for (w, h, seeds) in
+            [(7, 7, 60), (9, 9, 60), (13, 11, 30), (2, 60, 10), (3, 50, 10), (100, 70, 4), (500, 300, 1)]
+        {
+            for wrap in [false, true] {
+                if wrap && w == 2 {
+                    continue;
+                }
+                for seed in 0..seeds {
+                    let g = unique(w, h, wrap, &format!("d{seed}"));
+                    let mut pieces = g.cur.clone();
+                    let mut proof = Proof::new(w, h, wrap, &mut pieces);
+                    let open = proof.decide();
+                    assert!(open.is_empty(), "{w}x{h} {wrap} seed {seed}: {} cells open", open.len());
+                    let found: Vec<u8> = proof.known.iter().map(|k| k & 15).collect();
+                    assert!(found == g.sol, "{w}x{h} {wrap} seed {seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_unique_board_of_side_two_with_wrap_is_still_a_board() {
+        for (w, h) in [(2, 2), (2, 5), (9, 2)] {
+            let g = unique(w, h, true, "two");
+            assert!(count_networks(w, h, true, &g.sol, 2) == 2 && !g.solved);
+        }
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, seed, before) in [
+            ("", "s1", 0xB069_3864u32),
+            ("w=9,h=9", "s2", 0xB82A_6E6F),
+            ("w=9,h=9,wrap=on", "s3", 0xE390_F266),
+            ("w=100,h=70,wrap=off", "s4", 0xA730_6FAF),
+            ("w=40,h=30,wrap=on", "s5", 0x036E_10B3),
+            ("w=2,h=2,wrap=on", "s6", 0xFF03_846A),
+        ] {
+            let hash = |params: &str| {
+                let d = generate("pipes", params, seed).unwrap();
+                d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+            };
+            assert_eq!(hash(params), before, "{params}");
+            assert_eq!(hash(&format!("{params},unique=off")), before, "{params}");
+        }
+    }
+
+    /// Run with `--release -- --ignored --nocapture unique_times`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn unique_times() {
+        for (_, params) in Pipes.presets().iter().chain(&[("", "w=1000,h=700,wrap=on,unique=on")]) {
+            let time = |params: &str| {
+                let mut all: Vec<f64> = (0..7)
+                    .map(|s| {
+                        let start = std::time::Instant::now();
+                        generate("pipes", params, &format!("t{s}")).unwrap();
+                        start.elapsed().as_secs_f64() * 1e3
+                    })
+                    .collect();
+                all.sort_by(f64::total_cmp);
+                all[3]
+            };
+            let (off, on) = (time(&params.replace("unique=on", "unique=off")), time(params));
+            println!("{params}: {on:.3} ms, {off:.3} ms without, {:.1}x", on / off);
+        }
     }
 }
