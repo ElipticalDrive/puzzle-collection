@@ -252,6 +252,7 @@ export async function showVersions(id) {
     server: 'This game was also played on another device. That version is kept.',
     here: 'This is the later version, from another device. The one played here is kept.',
     before: 'Another game of this puzzle was not finished in this browser. It is kept.',
+    tab: 'This puzzle was also played in another tab. That version is kept.',
   }[other.from];
 }
 
@@ -263,7 +264,7 @@ async function swapVersions() {
     await page.leave();
     const [mine, other] = [await getSave(id), await getSave(id + OTHER)];
     if (mine && other) {
-      const from = { server: 'here', here: 'server', before: 'before' }[other.from];
+      const from = { server: 'here', here: 'server', before: 'before', tab: 'tab' }[other.from];
       const back = restored(other, id, Math.max(Date.now(), mine.at + 1, other.at + 1));
       if (await putSave(back, aside(mine, from))) await saved(back, false);
     }
@@ -355,7 +356,7 @@ async function connect() {
   showAccount();
 }
 
-/** Back on a page left open: go on from where another device, or another tab, got to. */
+/** Back on a page left open: go on from where another device got to. (Another tab: app.js, `takeNewer`.) */
 async function lookAgain() {
   const before = page.shown();
   if (!account || !before) return;
@@ -363,7 +364,7 @@ async function lookAgain() {
   const there = await call('GET', `saves/${id}?not=${before.at}`);
   const here = await getSave(id);
   const now = page.shown();
-  const news = here?.at !== before.at || (there.status === 200 && Number(there.headers.get('x-efpc-at')) !== baseOf(id));
+  const news = here?.at === before.at && there.status === 200 && Number(there.headers.get('x-efpc-at')) !== baseOf(id);
   if (!news || now?.id !== id || now.at !== before.at) return;
   // Off the screen first: a move on the old board would be saved over the new one.
   await page.leave();

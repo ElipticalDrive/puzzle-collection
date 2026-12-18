@@ -173,11 +173,29 @@ touching JavaScript.
 It keeps one saved game per kind of puzzle in the browser (`saves.js`:
 IndexedDB, or localStorage where that is missing): the engine's save, the
 description if it is under 256 KB (else it is generated again), the camera and
-the time. A game is saved within a second of a move and when the page is hidden
-or left. It takes the place of the saved one of its kind with its first move,
+the time. A game is saved within two seconds of a move (after one, when the page
+is next idle) and when the page is hidden or left. It takes the place of the saved one of its kind with its first move,
 so following a link or looking at a new puzzle loses nothing. An address that
 names the saved puzzle, or only its kind, resumes it; no address, the game
 last on screen. Storage that fails is silent.
+
+The journal is written whole at each save and has no cap of its own (the undo
+tree's caps do not shorten it). Measured in headless Chromium on a desktop, as
+`engine.save()` on the main thread plus the database put until it is committed:
+
+| moves | save | size | `save()` + put |
+|---|---|---|---|
+| 1 000 | Lights Off 50×50 | 6 KB | under 1 ms |
+| 100 000 | Lights Off 50×50 | 600 KB | about 1 ms |
+| 4 000 000 (`MOVES`) | Lights Off 50×50 | 24 MB | 23 + 29 ms (worst of five 56 ms) |
+
+Since the last is over 50 ms, the save after a move waits for the page to be idle.
+
+The same kind may be open in two tabs. Each put notes its time in localStorage
+(`efpc.at.ID`), so a tab knows cheaply that another has saved since. Looked at
+again, a tab with nothing unsaved shows the newer save and says so. One that
+has moves of its own when it saves writes them (they are on screen) and keeps
+the other tab's game beside it, for "Restore the other version".
 
 A database write begun as the page goes is often lost, so what the database has
 not confirmed by then is also written to localStorage, which is done at once.

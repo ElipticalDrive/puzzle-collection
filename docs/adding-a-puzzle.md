@@ -79,6 +79,13 @@ Pipes for an example.
    player would use), or the puzzle's `help` says plainly that any valid
    answer wins.
 
+9. **An input's effect depends on nothing outside the game.** What a press,
+   drag, release or key does follows from the game's own state and the input
+   alone, never from the time, from what was last drawn or from anything the
+   page knows: a save replays the inputs into a fresh game and must get the
+   same board. The one exception is the scale the board is drawn at, for grab
+   distances, which arrives through `Rules::set_scale` and is in the journal.
+
 ## Conventions for input
 
 - Left click or tap is the main action, right click (or press and hold on

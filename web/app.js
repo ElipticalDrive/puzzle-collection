@@ -6,7 +6,7 @@ import { paint, css, boardCss, shownColour, greyOf, coloursIn, setGreys, setColo
 import { TileView } from './tiles.js';
 import { Icons } from './icons.js';
 import { HistoryList } from './history.js';
-import { KEEP_DESC, firstOf, keepPending, putSave, putView, unfinished } from './saves.js';
+import { KEEP_DESC, aside, firstOf, getSave, keepPending, newestAt, putOver, putSave, putView, unfinished } from './saves.js';
 import { initSync, latest, saved as sendSave, showVersions } from './sync.js';
 import { initUpdate } from './update.js';
 
@@ -621,7 +621,8 @@ async function show(game, record) {
   current = game;
   current.desc = desc.length <= KEEP_DESC ? desc : undefined;
   // What is saved of this game: how long its journal was then, when that was and the first time, and the camera.
-  current.saved = { journal: engine.journalLen(), at: record?.at ?? null, first: record ? firstOf(record) : null, view: JSON.stringify(record?.view ?? null) };
+  // `mine`: the times of the saves this board comes from or wrote itself.
+  current.saved = { journal: engine.journalLen(), at: record?.at ?? null, first: record ? firstOf(record) : null, view: JSON.stringify(record?.view ?? null), mine: new Set(record ? [record.at] : []) };
   motion = null;
   seenEpoch = engine.epoch();
   store.set(`efpc.params.${puzzle.id}`, game.params);
@@ -636,8 +637,14 @@ async function show(game, record) {
 
 // --------------------------------------------------------------- progress
 
-/** How long after a move it is saved. Moves made meanwhile go with it, so no more than this is lost. */
+/**
+ * How long after a move it is saved, then as soon as the page is idle, within as long again: a long
+ * journal takes some 50 ms to write (docs/architecture.md). Moves made meanwhile go with it.
+ */
 const SAVE_DELAY = 1000;
+const whenIdle = window.requestIdleCallback
+  ? (run) => requestIdleCallback(run, { timeout: SAVE_DELAY })
+  : (run) => run();
 let saveTimer = 0;
 
 /**
@@ -659,14 +666,23 @@ function saveNow() {
     const at = Math.max(Date.now(), (saved.at ?? 0) + 1);
     const solved = engine.flags().solved;
     const first = saved.first ?? at;
-    const record = { id: puzzle.id, save: engine.save(), at, first, view: camera };
+    const record = { id: puzzle.id, save: engine.save(), at, first, over: saved.at ?? 0, view: camera };
     if (desc) record.desc = desc;
     if (!solved) record.open = 1;
-    current.saved = { journal, at, first, view: seen };
-    return putSave(record).then((kept) => {
+    const { mine } = saved;
+    const game = current;
+    mine.add(at);
+    current.saved = { journal, at, first, view: seen, mine };
+    // Has another tab saved this kind since? A game not saved yet takes the place of another one without a
+    // word, as it always did, but not of another tab's moves in the same game.
+    const newest = newestAt(puzzle.id);
+    const forked = (theirs) => !mine.has(theirs.at) && (saved.at !== null || isGame(infoOf(theirs), game));
+    const put = newest === null || mine.has(newest) ? putSave(record).then((kept) => ({ kept })) : putOver(record, forked);
+    return put.then(({ kept, forked }) => {
       if (!kept) return;
       markUnfinished(puzzle.id, !solved);
-      sendSave(record, saved.at === null);
+      sendSave(record, saved.at === null && !forked);
+      if (forked) showVersions(puzzle.id);
     });
   }
   if (saved.at !== null && seen !== saved.view) {
@@ -681,7 +697,7 @@ function saveSoon() {
   if (saveTimer || !current) return;
   const { saved } = current;
   if (engine.journalLen() !== saved.journal || (saved.at !== null && JSON.stringify(cameraNow()) !== saved.view)) {
-    saveTimer = setTimeout(saveNow, SAVE_DELAY);
+    saveTimer = setTimeout(() => whenIdle(saveNow), SAVE_DELAY);
   }
 }
 
@@ -691,8 +707,59 @@ function saveLeaving() {
   keepPending();
 }
 
+const isGame = (info, game) => info?.params === game.params && info.seed === game.seed;
+
+/** A word in the status line, until the board is touched. */
+let tabNote = null;
+let taking = false;
+
+/**
+ * Looked at again: if another tab has saved this kind since, show its game instead of the old one. With
+ * moves here that are not saved yet, saving them keeps both (`putOver`).
+ */
+async function takeNewer() {
+  const game = current;
+  if (taking || !game || wanted !== game || held || document.visibilityState === 'hidden') return;
+  const { puzzle, saved } = game;
+  const newest = newestAt(puzzle.id);
+  if (newest === null || saved.mine.has(newest)) return;
+  const journal = engine.journalLen();
+  if (journal !== saved.journal && (saved.at !== null || engine.epoch() !== 0)) {
+    saveNow();
+    return;
+  }
+  taking = true;
+  try {
+    const record = await getSave(puzzle.id);
+    if (current !== game || wanted !== game || engine.journalLen() !== journal) return;
+    const info = record && !saved.mine.has(record.at) && infoOf(record);
+    if (!info) return;
+    const same = isGame(info, game);
+    // A new puzzle that was asked for stays; another tab's moves in this one are shown.
+    if (saved.at === null && !same) return;
+    // The other tab went on to another game: this one is kept.
+    if (!same && !engine.flags().solved) {
+      const ours = { id: puzzle.id, save: engine.save(), at: saved.at, first: saved.first, view: cameraNow(), open: 1 };
+      if (game.desc) ours.desc = game.desc;
+      if (!await putSave(aside(ours, 'tab'))) return;
+    }
+    const next = { puzzle, params: info.params, seed: info.seed };
+    if (await show(next, same ? { ...record, view: cameraNow() } : record)) return;
+    markUnfinished(puzzle.id, !info.solved);
+    tabNote = { game: next, journal: engine.journalLen(), text: 'Updated: this puzzle was played in another tab' };
+    showGameStatus();
+  } finally {
+    taking = false;
+  }
+}
+
 // Either may be the last the page hears before it is gone.
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveLeaving(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') saveLeaving();
+  else takeNewer();
+});
+// Two windows side by side are both visible all along.
+window.addEventListener('focus', takeNewer);
 window.addEventListener('pagehide', saveLeaving);
 
 /** What sync.js asks of the page. */
@@ -896,7 +963,8 @@ function showGameStatus() {
   if (!current) return;
   const { solved } = engine.flags();
   const note = tooMany ? 'Simplified: zoom in for full detail' : '';
-  const parts = [(solved ? 'Solved! ' : '') + engine.status(), note];
+  if (tabNote && (tabNote.game !== current || tabNote.journal !== engine.journalLen())) tabNote = null;
+  const parts = [(solved ? 'Solved! ' : '') + engine.status(), tabNote?.text, note];
   showStatus(parts.filter(Boolean).join(' · '), solved ? 'solved' : '');
 }
 

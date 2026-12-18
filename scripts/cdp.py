@@ -209,12 +209,13 @@ async def tab(port, on_event=None):
 class Page:
     def __init__(self, ws, on_event=None):
         self.ws, self.n, self.on_event = ws, 0, on_event
+        self.session = None  # set for another target, attached over the same socket
 
     async def send(self, method, session=None, **params):
         """Ask without waiting for the answer; `session` is that of an attached worker."""
         self.n += 1
         message = {"id": self.n, "method": method, "params": params}
-        if session:
+        if session := session or self.session:
             message["sessionId"] = session
         await self.ws.send(json.dumps(message))
         return self.n
