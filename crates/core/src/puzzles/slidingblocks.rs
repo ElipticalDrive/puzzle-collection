@@ -31,7 +31,10 @@ use crate::{
 
 pub struct SlidingBlocks;
 
-const MAX_SIDE: usize = 200;
+const MAX_SIDE: usize = 1000;
+/// Trays with a side beyond this store positions as varints, not bytes. Up
+/// to it descriptions and generated boards are as they always were.
+const NARROW: usize = 200;
 /// Up to this many cells the whole position space is searched.
 const EXACT_LANES: usize = 100;
 const EXACT_FREE: usize = 30;
@@ -48,6 +51,10 @@ const STALE: usize = 200;
 const TRIES: usize = 24;
 /// Most positions looked at in one stage of [`march`].
 const STAGE_CAP: usize = 15_000;
+/// The same two limits for trays beyond [`NARROW`], where a stage is needed
+/// for nearly every cell of the way.
+const WIDE_STAGE_CAP: usize = 4_000;
+const WIDE_TRIES: usize = 2;
 /// Width of the wall round the tray, in cells.
 const WALL: f32 = 0.35;
 /// How long a block takes to slide to its new place.
@@ -112,10 +119,12 @@ impl Puzzle for SlidingBlocks {
         out.var((tray.goal as usize % w) as u64);
         out.var((tray.goal as usize / w) as u64);
         out.var(tray.pos.len() as u64);
+        let wide = w.max(h) > NARROW;
+        let coord = |out: &mut Writer, v: usize| if wide { out.var(v as u64) } else { out.u8(v as u8) };
         // The marked block comes first.
         for (&p, &(bw, bh)) in tray.pos.iter().zip(&tray.shape) {
-            out.u8((p as usize % w) as u8);
-            out.u8((p as usize / w) as u8);
+            coord(&mut out, p as usize % w);
+            coord(&mut out, p as usize / w);
             out.u8(bw << 4 | bh);
         }
         out.var(slides.len() as u64);
@@ -123,7 +132,7 @@ impl Puzzle for SlidingBlocks {
             out.var(b as u64);
             // A distance past six bits follows on its own, after a zero.
             if dist < 64 {
-                out.u8(dir << 6 | dist);
+                out.u8(dir << 6 | dist as u8);
             } else {
                 out.u8(dir << 6);
                 out.var(dist as u64);
@@ -142,8 +151,8 @@ impl Puzzle for SlidingBlocks {
 
 /// Directions as (dx, dy): right, down, left, up.
 const DIRS: [(isize, isize); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
-const FREE: u16 = 0;
-const FIXED: u16 = u16::MAX;
+const FREE: u32 = 0;
+const FIXED: u32 = u32::MAX;
 
 /// Blocks in a tray; block 0 is the marked one. Positions are the cell index
 /// of the top left corner. In `grid`s a cell holds [`FREE`], [`FIXED`] or a
@@ -154,33 +163,38 @@ struct Tray {
     h: usize,
     lanes: bool,
     /// Where the marked block has to stand.
-    goal: u16,
+    goal: u32,
     shape: Vec<(u8, u8)>,
-    pos: Vec<u16>,
+    pos: Vec<u32>,
 }
 
 impl Tray {
-    fn cells(&self, b: usize, at: u16) -> impl Iterator<Item = usize> + use<> {
+    fn cells(&self, b: usize, at: u32) -> impl Iterator<Item = usize> + use<> {
         let ((bw, bh), w, at) = (self.shape[b], self.w, at as usize);
         (0..bh as usize).flat_map(move |j| (0..bw as usize).map(move |i| at + j * w + i))
     }
 
-    fn fill(&self, grid: &mut [u16], pos: &[u16]) {
+    /// The same tray with no blocks listed.
+    fn clone_empty(&self) -> Tray {
+        Tray { shape: Vec::new(), pos: Vec::new(), ..*self }
+    }
+
+    fn fill(&self, grid: &mut [u32], pos: &[u32]) {
         for (b, &p) in pos.iter().enumerate() {
             for c in self.cells(b, p) {
-                grid[c] = b as u16 + 1;
+                grid[c] = b as u32 + 1;
             }
         }
     }
 
-    fn grid(&self) -> Vec<u16> {
+    fn grid(&self) -> Vec<u32> {
         let mut grid = vec![FREE; self.w * self.h];
         self.fill(&mut grid, &self.pos);
         grid
     }
 
     /// Where block `b` at `at` gets by one step in direction `d`, if free.
-    fn step(&self, grid: &[u16], b: usize, at: u16, d: usize) -> Option<u16> {
+    fn step(&self, grid: &[u32], b: usize, at: u32, d: usize) -> Option<u32> {
         let (bw, bh) = (self.shape[b].0 as isize, self.shape[b].1 as isize);
         let (dx, dy) = DIRS[d];
         if self.lanes && (bw > 1) != (dx != 0) {
@@ -191,17 +205,17 @@ impl Tray {
         if x < 0 || y < 0 || x + bw > w || y + bh > h {
             return None;
         }
-        let to = (y * w + x) as u16;
-        self.cells(b, to).all(|c| grid[c] == FREE || grid[c] == b as u16 + 1).then_some(to)
+        let to = (y * w + x) as u32;
+        self.cells(b, to).all(|c| grid[c] == FREE || grid[c] == b as u32 + 1).then_some(to)
     }
 
     /// Put a `bw`×`bh` block at `(x, y)` if there is room.
-    fn place(&mut self, grid: &mut [u16], x: usize, y: usize, shape: (u8, u8)) -> bool {
+    fn place(&mut self, grid: &mut [u32], x: usize, y: usize, shape: (u8, u8)) -> bool {
         if x + shape.0 as usize > self.w || y + shape.1 as usize > self.h {
             return false;
         }
         self.shape.push(shape);
-        self.pos.push((y * self.w + x) as u16);
+        self.pos.push((y * self.w + x) as u32);
         let b = self.shape.len() - 1;
         if self.cells(b, self.pos[b]).any(|c| grid[c] != FREE) {
             self.shape.pop();
@@ -209,14 +223,14 @@ impl Tray {
             return false;
         }
         for c in self.cells(b, self.pos[b]) {
-            grid[c] = b as u16 + 1;
+            grid[c] = b as u32 + 1;
         }
         true
     }
 
     /// Try to add one random block. In `lanes` none may lie along the exit
     /// row, as it could never let the marked block past.
-    fn add_random(&mut self, grid: &mut [u16], rng: &mut Rng) -> bool {
+    fn add_random(&mut self, grid: &mut [u32], rng: &mut Rng) -> bool {
         let (x, y) = (rng.below(self.w), rng.below(self.h));
         let shape = if self.lanes {
             let len = if rng.below(5) < 3 { 2 } else { 3 };
@@ -232,7 +246,7 @@ impl Tray {
 
     /// Add random blocks until only about `holes` cells are free, or nothing
     /// more seems to fit.
-    fn crowd(&mut self, grid: &mut [u16], holes: usize, rng: &mut Rng) {
+    fn crowd(&mut self, grid: &mut [u32], holes: usize, rng: &mut Rng) {
         let mut left = self.w * self.h - self.shape.iter().map(|s| (s.0 * s.1) as usize).sum::<usize>();
         for _ in 0..self.w * self.h * 20 {
             if left <= holes {
@@ -255,29 +269,28 @@ fn empty_tray(w: usize, h: usize, lanes: bool, rng: &mut Rng) -> Tray {
         (h - 2) * w + rng.below(w - 1)
     };
     let shape = if lanes { (2, 1) } else { (2, 2) };
-    Tray { w, h, lanes, goal: goal as u16, shape: vec![shape], pos: vec![goal as u16] }
+    Tray { w, h, lanes, goal: goal as u32, shape: vec![shape], pos: vec![goal as u32] }
 }
 
 /// One move: the block and the cell it goes to.
-type Hop = (u16, u16);
+type Hop = (u32, u32);
 
 /// Lists every move from a position.
 struct Moves {
-    /// Cells that are not part of the tray (blocks held still), or `FREE`.
-    base: Vec<u16>,
-    grid: Vec<u16>,
+    /// Cells that are not part of the tray (blocks held still), or `FREE`;
+    /// the blocks of a position are put in and taken out again.
+    grid: Vec<u32>,
     seen: Vec<u32>,
     stamp: u32,
     out: Vec<Hop>,
 }
 
 impl Moves {
-    fn new(base: Vec<u16>) -> Moves {
-        Moves { grid: base.clone(), seen: vec![0; base.len()], stamp: 0, out: Vec::new(), base }
+    fn new(base: Vec<u32>) -> Moves {
+        Moves { seen: vec![0; base.len()], stamp: 0, out: Vec::new(), grid: base }
     }
 
-    fn list(&mut self, t: &Tray, pos: &[u16]) {
-        self.grid.copy_from_slice(&self.base);
+    fn list(&mut self, t: &Tray, pos: &[u32]) {
         t.fill(&mut self.grid, pos);
         self.out.clear();
         for (b, &at) in pos.iter().enumerate() {
@@ -291,7 +304,7 @@ impl Moves {
                         && self.seen[to as usize] != self.stamp
                     {
                         self.seen[to as usize] = self.stamp;
-                        self.out.push((b as u16, to));
+                        self.out.push((b as u32, to));
                     }
                 }
                 let Some(&(_, next)) = self.out.get(head) else { break };
@@ -299,15 +312,22 @@ impl Moves {
                 head += 1;
             }
         }
+        // Blocks only ever stand on cells that are free without them.
+        for (b, &p) in pos.iter().enumerate() {
+            t.cells(b, p).for_each(|c| self.grid[c] = FREE);
+        }
     }
 }
 
 /// The weight of a block of this shape at this cell. A position is told apart
 /// by the sum over its blocks, so blocks of equal shape are interchangeable.
-fn weight(marked: bool, shape: (u8, u8), at: u16) -> u64 {
-    let mut x = (at as u64 | (shape.0 as u64) << 16 | (shape.1 as u64) << 20 | (marked as u64) << 24)
-        .wrapping_add(1)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+fn weight(marked: bool, shape: (u8, u8), at: u32) -> u64 {
+    // Cells past 16 bits go above the other fields.
+    let at = at as u64;
+    let mut x =
+        ((at & 0xFFFF) | (at >> 16) << 32 | (shape.0 as u64) << 16 | (shape.1 as u64) << 20 | (marked as u64) << 24)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
@@ -317,7 +337,7 @@ fn weight(marked: bool, shape: (u8, u8), at: u16) -> u64 {
 struct Space {
     /// Blocks per position.
     n: usize,
-    pos: Vec<u16>,
+    pos: Vec<u32>,
     hash: Vec<u64>,
     /// The position each was reached from.
     from: Vec<u32>,
@@ -344,7 +364,7 @@ impl Space {
         self.hash.len()
     }
 
-    fn at(&self, i: usize) -> &[u16] {
+    fn at(&self, i: usize) -> &[u32] {
         &self.pos[i * self.n..(i + 1) * self.n]
     }
 
@@ -395,27 +415,43 @@ impl Space {
 
 /// Breadth-first search from the tray's position until `done`, looking at no
 /// more than `cap` positions. Returns the moves of a shortest way.
-fn search(t: &Tray, base: Vec<u16>, cap: usize, done: impl Fn(&[u16]) -> bool) -> Option<Vec<Hop>> {
+fn search(t: &Tray, base: Vec<u32>, cap: usize, done: impl Fn(&[u32]) -> bool) -> Option<Vec<Hop>> {
     if done(&t.pos) {
         return Some(Vec::new());
     }
     let mut space = Space::new(t);
     let mut moves = Moves::new(base);
+    // The way to position `k`.
+    let way = |space: &Space, mut k: usize| {
+        let mut path = Vec::new();
+        while k != 0 {
+            let up = space.from[k] as usize;
+            let b = (0..space.n).find(|&b| space.at(k)[b] != space.at(up)[b]).expect("a move was made");
+            path.push((b as u32, space.at(k)[b]));
+            k = up;
+        }
+        path.reverse();
+        path
+    };
+    let mut scratch = Vec::new();
     let mut i = 0;
     while i < space.len() {
         moves.list(t, space.at(i));
+        scratch.clear();
+        scratch.extend_from_slice(space.at(i));
         for &hop in &moves.out {
-            if space.add(t, i, hop) && done(space.at(space.len() - 1)) {
-                let mut path = Vec::new();
-                let mut k = space.len() - 1;
-                while k != 0 {
-                    let up = space.from[k] as usize;
-                    let b = (0..space.n).find(|&b| space.at(k)[b] != space.at(up)[b]).expect("a move was made");
-                    path.push((b as u16, space.at(k)[b]));
-                    k = up;
+            // Past the cap nothing more is kept, as it would never be moved on
+            // from: a wide tray has thousands of moves, each a whole position.
+            if space.len() > cap {
+                let from = std::mem::replace(&mut scratch[hop.0 as usize], hop.1);
+                if done(&scratch) {
+                    let mut path = way(&space, i);
+                    path.push(hop);
+                    return Some(path);
                 }
-                path.reverse();
-                return Some(path);
+                scratch[hop.0 as usize] = from;
+            } else if space.add(t, i, hop) && done(space.at(space.len() - 1)) {
+                return Some(way(&space, space.len() - 1));
             }
         }
         if space.len() > cap {
@@ -550,7 +586,7 @@ fn climb(w: usize, h: usize, lanes: bool, moves: usize, rng: &mut Rng) -> Option
                 // The same block in the listed position is the one standing there.
                 let same =
                     (0..space.n).find(|&k| space.at(i)[k] == walk.pos[b as usize]).expect("same cells, same shapes");
-                let j = space.find(&t, i, (same as u16, to)).expect("the list is complete");
+                let j = space.find(&t, i, (same as u32, to)).expect("the list is complete");
                 (dist[j] + 1 == dist[i]).then_some(((b, to), j))
             })
             .expect("some move leads nearer");
@@ -564,9 +600,10 @@ fn climb(w: usize, h: usize, lanes: bool, moves: usize, rng: &mut Rng) -> Option
 /// A large tray with a solution of about `moves` moves or more.
 fn march(w: usize, h: usize, lanes: bool, moves: usize, rng: &mut Rng) -> (Tray, Vec<Hop>) {
     let mut best: Option<(Tray, Vec<Hop>)> = None;
-    for i in 0..TRIES {
+    let wide = w.max(h) > NARROW;
+    for i in 0..if wide { WIDE_TRIES } else { TRIES } {
         // Fuller from try to try, as that makes for longer solutions.
-        let holes = if lanes { w * h * (40 - i * 20 / TRIES) / 100 } else { w * h / 10 + 2 };
+        let holes = if lanes { w * h * (40 - i * 20 / TRIES) / 100 } else { w * h / if wide { 8 } else { 10 } + 2 };
         let (t, path) = march_once(w, h, lanes, moves, holes, rng);
         let longest = best.as_ref().map_or(0, |(_, p)| p.len());
         if path.len() <= longest {
@@ -587,8 +624,10 @@ fn march(w: usize, h: usize, lanes: bool, moves: usize, rng: &mut Rng) -> (Tray,
 /// Look for a shorter solution than `path`: first with all blocks, which finds
 /// any that is very short, then with only those that `path` moves.
 fn improve(t: &Tray, path: Vec<Hop>) -> Vec<Hop> {
-    let done = |pos: &[u16]| pos[0] == t.goal;
-    if let Some(short) = search(t, vec![FREE; t.w * t.h], (6_000_000 / t.pos.len()).min(20_000), done) {
+    let done = |pos: &[u32]| pos[0] == t.goal;
+    // Listing all moves of a wide tray costs too much to be worth it.
+    let wide = t.w.max(t.h) > NARROW;
+    if !wide && let Some(short) = search(t, vec![FREE; t.w * t.h], (6_000_000 / t.pos.len()).min(20_000), done) {
         return short;
     }
     let mut used: Vec<usize> = path.iter().map(|hop| hop.0 as usize).chain([0]).collect();
@@ -604,8 +643,9 @@ fn improve(t: &Tray, path: Vec<Hop>) -> Vec<Hop> {
         t.cells(b, t.pos[b]).for_each(|c| base[c] = FREE);
     }
     base.iter_mut().filter(|c| **c != FREE).for_each(|c| *c = FIXED);
-    match search(&sub, base, 150_000, done) {
-        Some(hops) => hops.into_iter().map(|(b, to)| (used[b as usize] as u16, to)).collect(),
+    let cap = if wide { (2_000_000 / used.len()).min(20_000) } else { 150_000 };
+    match search(&sub, base, cap, done) {
+        Some(hops) => hops.into_iter().map(|(b, to)| (used[b as usize] as u32, to)).collect(),
         None => path,
     }
 }
@@ -615,7 +655,7 @@ fn march_once(w: usize, h: usize, lanes: bool, moves: usize, holes: usize, rng: 
     let (gx, gy) = (t.goal as usize % w, t.goal as usize / w);
     let mut grid;
     if lanes {
-        t.pos[0] = (gy * w) as u16;
+        t.pos[0] = (gy * w) as u32;
         grid = t.grid();
         // Each block across the way costs at least one move.
         let mut columns: Vec<usize> = (2..w).collect();
@@ -638,7 +678,7 @@ fn march_once(w: usize, h: usize, lanes: bool, moves: usize, holes: usize, rng: 
         loop {
             let (x, y) = (rng.below(w - 1), rng.below(h - 1));
             if x.abs_diff(gx) + y.abs_diff(gy) >= (w + h) / 2 - 1 {
-                t.pos[0] = (y * w + x) as u16;
+                t.pos[0] = (y * w + x) as u32;
                 break;
             }
         }
@@ -648,16 +688,21 @@ fn march_once(w: usize, h: usize, lanes: bool, moves: usize, holes: usize, rng: 
 
     // Find the way out stage by stage; `now` is the tray as the moves in
     // `path` leave it.
+    let cap = if w.max(h) > NARROW { WIDE_STAGE_CAP } else { STAGE_CAP };
     let mut now = t.clone();
     let mut path: Vec<Hop> = Vec::new();
+    // The picture of `now`, kept up to date: a stage only looks at its window.
+    let mut grid = now.grid();
+    let set = |t: &Tray, grid: &mut [u32], b: usize, at: u32, v: u32| t.cells(b, at).for_each(|c| grid[c] = v);
     while now.pos[0] != t.goal {
         let (mx, my) = (now.pos[0] as usize % w, now.pos[0] as usize / w);
-        let grid = now.grid();
         // Centre of the window, and how far it reaches.
         let (cx, cy, rx, ry) = if lanes {
             match (mx + 2..w).find(|&x| grid[gy * w + x] != FREE) {
                 Some(x) => (x, gy, 3, 5),
                 None => {
+                    set(&now, &mut grid, 0, now.pos[0], FREE);
+                    set(&now, &mut grid, 0, t.goal, 1);
                     now.pos[0] = t.goal;
                     path.push((0, t.goal));
                     continue;
@@ -666,44 +711,62 @@ fn march_once(w: usize, h: usize, lanes: bool, moves: usize, holes: usize, rng: 
         } else {
             (mx, my, 3, 3)
         };
-        let (x0, y0, x1, y1) = (cx.saturating_sub(rx), cy.saturating_sub(ry), cx + rx + 1, cy + ry + 1);
-        let inside: Vec<usize> = (0..now.pos.len())
-            .filter(|&b| {
-                let (x, y) = (now.pos[b] as usize % w, now.pos[b] as usize / w);
+        let (x0, y0) = (cx.saturating_sub(rx), cy.saturating_sub(ry));
+        let (x1, y1) = ((cx + rx + 1).min(w), (cy + ry + 1).min(h));
+        let (ww, wh) = (x1 - x0, y1 - y0);
+        let global = |p: u32| ((y0 + p as usize / ww) * w + x0 + p as usize % ww) as u32;
+        let local = |p: u32| ((p as usize / w - y0) * ww + p as usize % w - x0) as u32;
+        // The blocks wholly inside, found by their corners.
+        let mut inside: Vec<usize> = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let v = grid[y * w + x];
+                if v == FREE || v == FIXED {
+                    continue;
+                }
+                let b = v as usize - 1;
                 let (bw, bh) = (now.shape[b].0 as usize, now.shape[b].1 as usize);
-                (b > 0 || !lanes) && x >= x0 && y >= y0 && x + bw <= x1 && y + bh <= y1
+                if now.pos[b] as usize == y * w + x && (b > 0 || !lanes) && x + bw <= x1 && y + bh <= y1 {
+                    inside.push(b);
+                }
+            }
+        }
+        inside.sort_unstable();
+        // Everything else stands still, and nothing leaves the window.
+        let base = (0..ww * wh)
+            .map(|c| {
+                let v = grid[global(c as u32) as usize];
+                if v != FREE && inside.binary_search(&(v as usize - 1)).is_err() { FIXED } else { FREE }
             })
             .collect();
-        // Everything else stands still, and nothing leaves the window.
-        let mut base = grid;
-        for (c, v) in base.iter_mut().enumerate() {
-            let (x, y) = (c % w, c / w);
-            let out = x < x0 || y < y0 || x >= x1 || y >= y1;
-            *v = if out || *v != FREE && !inside.contains(&(*v as usize - 1)) { FIXED } else { FREE };
-        }
         let sub = Tray {
+            w: ww,
+            h: wh,
             shape: inside.iter().map(|&b| now.shape[b]).collect(),
-            pos: inside.iter().map(|&b| now.pos[b]).collect(),
-            ..now.clone()
+            pos: inside.iter().map(|&b| local(now.pos[b])).collect(),
+            ..now.clone_empty()
         };
-        let far = |p: u16| (p as usize % w).abs_diff(gx) + (p as usize / w).abs_diff(gy);
-        let found = search(&sub, base, STAGE_CAP, |pos| {
+        let far = |p: u32| (p as usize % w).abs_diff(gx) + (p as usize / w).abs_diff(gy);
+        let found = search(&sub, base, cap, |pos| {
             if lanes {
                 // The way is clear as far as the obstacle's column.
                 pos.iter().zip(&sub.shape).all(|(&p, &(_, bh))| {
-                    let (x, y) = (p as usize % w, p as usize / w);
+                    let p = global(p) as usize;
+                    let (x, y) = (p % w, p / w);
                     x > cx || y > gy || y + bh as usize <= gy
                 })
             } else {
-                far(pos[0]) < far(now.pos[0])
+                far(global(pos[0])) < far(now.pos[0])
             }
         });
         match found {
             Some(hops) => {
                 for (b, to) in hops {
-                    let b = inside[b as usize];
+                    let (b, to) = (inside[b as usize], global(to));
+                    set(&now, &mut grid, b, now.pos[b], FREE);
+                    set(&now, &mut grid, b, to, b as u32 + 1);
                     now.pos[b] = to;
-                    path.push((b as u16, to));
+                    path.push((b as u32, to));
                 }
             }
             None => {
@@ -721,14 +784,19 @@ fn march_once(w: usize, h: usize, lanes: bool, moves: usize, holes: usize, rng: 
                 }
                 let gone = loose[rng.below(loose.len())];
                 let last = now.pos.len() - 1;
+                set(&now, &mut grid, gone, now.pos[gone], FREE);
                 for tray in [&mut t, &mut now] {
                     tray.pos.swap_remove(gone);
                     tray.shape.swap_remove(gone);
                 }
+                // The last block has taken its number.
+                if gone != last {
+                    set(&now, &mut grid, gone, now.pos[gone], gone as u32 + 1);
+                }
                 path.retain(|hop| hop.0 as usize != gone);
                 for hop in &mut path {
                     if hop.0 as usize == last {
-                        hop.0 = gone as u16;
+                        hop.0 = gone as u32;
                     }
                 }
             }
@@ -738,64 +806,101 @@ fn march_once(w: usize, h: usize, lanes: bool, moves: usize, holes: usize, rng: 
     (t, path)
 }
 
-/// The straight slides that carry block `b` from where it stands to `to`.
-fn route(t: &Tray, grid: &[u16], pos: &[u16], b: usize, to: u16) -> Option<Vec<(u8, u8)>> {
-    // Breadth-first from the far end, so the way reads forwards.
-    let mut next = vec![u8::MAX; t.w * t.h];
-    let mut queue = vec![to];
-    next[to as usize] = 4;
-    let mut head = 0;
-    while head < queue.len() && next[pos[b] as usize] == u8::MAX {
-        let p = queue[head];
-        head += 1;
-        for d in 0..4 {
-            if let Some(q) = t.step(grid, b, p, d)
-                && next[q as usize] == u8::MAX
-            {
-                next[q as usize] = (d as u8 + 2) % 4;
-                queue.push(q);
-            }
-        }
-    }
-    let mut p = pos[b];
-    let mut out: Vec<(u8, u8)> = Vec::new();
-    while p != to {
-        let d = next[p as usize];
-        if d == u8::MAX {
-            return None;
-        }
-        match out.last_mut() {
-            Some((last, dist)) if *last == d => *dist += 1,
-            _ => out.push((d, 1)),
-        }
-        p = t.step(grid, b, p, d as usize)?;
-    }
-    Some(out)
+/// A tray being played through, with the buffers that takes, so that a
+/// replay costs what its moves cover and not the size of the tray.
+struct Player {
+    pos: Vec<u32>,
+    grid: Vec<u32>,
+    /// For [`Player::route`]: the way on from each cell, `u8::MAX` if unseen.
+    next: Vec<u8>,
+    queue: Vec<u32>,
 }
 
-/// Play `path`, giving each move's slides to `each`; false if a move is blocked
-/// or the marked block does not end at the goal.
-fn replay(t: &Tray, path: &[Hop], mut each: impl FnMut(u16, Vec<(u8, u8)>)) -> bool {
-    let mut pos = t.pos.clone();
-    let mut grid = t.grid();
-    for &(b, to) in path {
-        let Some(way) = route(t, &grid, &pos, b as usize, to) else { return false };
-        t.cells(b as usize, pos[b as usize]).for_each(|c| grid[c] = FREE);
-        t.cells(b as usize, to).for_each(|c| grid[c] = b + 1);
-        pos[b as usize] = to;
-        each(b, way);
+impl Player {
+    fn new(t: &Tray) -> Player {
+        Player { pos: t.pos.clone(), grid: t.grid(), next: vec![u8::MAX; t.w * t.h], queue: Vec::new() }
     }
-    pos[0] == t.goal
+
+    /// The straight slides that carry block `b` from where it stands to `to`.
+    fn route(&mut self, t: &Tray, b: usize, to: u32) -> Option<Vec<(u8, u32)>> {
+        let Player { pos, grid, next, queue } = self;
+        // Breadth-first from the far end, so the way reads forwards.
+        queue.clear();
+        queue.push(to);
+        next[to as usize] = 4;
+        let mut head = 0;
+        while head < queue.len() && next[pos[b] as usize] == u8::MAX {
+            let p = queue[head];
+            head += 1;
+            for d in 0..4 {
+                if let Some(q) = t.step(grid, b, p, d)
+                    && next[q as usize] == u8::MAX
+                {
+                    next[q as usize] = (d as u8 + 2) % 4;
+                    queue.push(q);
+                }
+            }
+        }
+        let mut p = pos[b];
+        let mut out: Vec<(u8, u32)> = Vec::new();
+        let found = loop {
+            if p == to {
+                break true;
+            }
+            let d = next[p as usize];
+            if d == u8::MAX {
+                break false;
+            }
+            match out.last_mut() {
+                Some((last, dist)) if *last == d => *dist += 1,
+                _ => out.push((d, 1)),
+            }
+            let Some(q) = t.step(grid, b, p, d as usize) else { break false };
+            p = q;
+        };
+        queue.iter().for_each(|&c| next[c as usize] = u8::MAX);
+        found.then_some(out)
+    }
+
+    /// Stand block `b` at `to`.
+    fn put(&mut self, t: &Tray, b: usize, to: u32) {
+        t.cells(b, self.pos[b]).for_each(|c| self.grid[c] = FREE);
+        t.cells(b, to).for_each(|c| self.grid[c] = b as u32 + 1);
+        self.pos[b] = to;
+    }
+
+    /// Play `path`, giving each move's slides to `each`; false if a move is
+    /// blocked or the marked block does not end at the goal. The tray is left
+    /// as it was.
+    fn replay(&mut self, t: &Tray, path: &[Hop], mut each: impl FnMut(u32, Vec<(u8, u32)>)) -> bool {
+        let mut done = 0;
+        for &(b, to) in path {
+            let Some(way) = self.route(t, b as usize, to) else { break };
+            self.put(t, b as usize, to);
+            each(b, way);
+            done += 1;
+        }
+        let solved = done == path.len() && self.pos[0] == t.goal;
+        // All moved blocks are lifted first, as their old places may overlap.
+        let moved = || path[..done].iter().map(|hop| hop.0 as usize);
+        moved().for_each(|b| t.cells(b, self.pos[b]).for_each(|c| self.grid[c] = FREE));
+        for b in moved() {
+            self.pos[b] = t.pos[b];
+            t.cells(b, t.pos[b]).for_each(|c| self.grid[c] = b as u32 + 1);
+        }
+        solved
+    }
 }
 
 /// Leave out moves the solution works without.
 fn shorten(t: &Tray, mut path: Vec<Hop>) -> Vec<Hop> {
+    let mut player = Player::new(t);
     let mut i = path.len();
     while i > 0 {
         i -= 1;
         let mut less = path.clone();
         less.remove(i);
-        if replay(t, &less, |_, _| ()) {
+        if player.replay(t, &less, |_, _| ()) {
             path = less;
             i = i.min(path.len());
         }
@@ -805,9 +910,9 @@ fn shorten(t: &Tray, mut path: Vec<Hop>) -> Vec<Hop> {
 
 /// The solution as straight slides (block, direction, distance). The slides
 /// of one move follow each other, and no block makes two moves in a row.
-fn slides(t: &Tray, path: &[Hop]) -> Vec<(u16, u8, u8)> {
+fn slides(t: &Tray, path: &[Hop]) -> Vec<(u32, u8, u32)> {
     let mut out = Vec::new();
-    let ok = replay(t, path, |b, way| out.extend(way.into_iter().map(|(d, n)| (b, d, n))));
+    let ok = Player::new(t).replay(t, path, |b, way| out.extend(way.into_iter().map(|(d, n)| (b, d, n))));
     assert!(ok, "the solution plays");
     out
 }
@@ -822,36 +927,36 @@ struct Grip {
     dx: f32,
     dy: f32,
     /// Where the block stood at the press, and where the drag has left it.
-    origin: u16,
-    at: u16,
+    origin: u32,
+    at: u32,
     dragged: bool,
 }
 
 struct Blocks {
     tray: Tray,
-    grid: Vec<u16>,
+    grid: Vec<u32>,
     /// Where the stored solution leaves every block.
-    end: Vec<u16>,
+    end: Vec<u32>,
     /// Moves in the stored solution.
     best: usize,
     moves: i64,
     grip: Option<Grip>,
     /// The last move, for its animation: the block, where it was, and the
     /// corner it turned on the way (one of the two ends if it went straight).
-    slid: Option<(usize, u16, u16)>,
+    slid: Option<(usize, u32, u32)>,
 }
 
 enum BlockMove {
     /// Take a block to a cell, changing the move count by this much.
     Put {
         block: usize,
-        to: u16,
+        to: u32,
         count: i64,
         /// Whether to show it sliding: not while the pointer drags it, as it
         /// is already where the player put it.
         slide: bool,
     },
-    All(Vec<u16>),
+    All(Vec<u32>),
 }
 
 impl Blocks {
@@ -867,10 +972,14 @@ impl Blocks {
         }
         let n = r.range(1, w * h)?;
         let mut tray =
-            Tray { w, h, lanes, goal: (gy * w + gx) as u16, shape: Vec::with_capacity(n), pos: Vec::with_capacity(n) };
+            Tray { w, h, lanes, goal: (gy * w + gx) as u32, shape: Vec::with_capacity(n), pos: Vec::with_capacity(n) };
         let mut grid = vec![FREE; w * h];
+        let wide = w.max(h) > NARROW;
+        let coord = |r: &mut Reader, side: usize| {
+            if wide { r.range(0, side - 1) } else { r.u8().map(usize::from) }
+        };
         for b in 0..n {
-            let (x, y, s) = (r.u8()? as usize, r.u8()? as usize, r.u8()?);
+            let (x, y, s) = (coord(&mut r, w)?, coord(&mut r, h)?, r.u8()?);
             let shape = (s >> 4, s & 15);
             let fine = match (b, lanes) {
                 (0, true) => shape == (2, 1) && y == gy,
@@ -900,7 +1009,7 @@ impl Blocks {
             for _ in 0..dist {
                 end[b] = tray.step(&moving, b, end[b], (s >> 6) as usize).ok_or_else(corrupt)?;
             }
-            tray.cells(b, end[b]).for_each(|c| moving[c] = b as u16 + 1);
+            tray.cells(b, end[b]).for_each(|c| moving[c] = b as u32 + 1);
             best += (b != last) as usize;
             last = b;
         }
@@ -947,7 +1056,7 @@ impl Blocks {
     }
 
     /// The only cell a block can go to, if there is exactly one.
-    fn only_step(&self, b: usize) -> Option<u16> {
+    fn only_step(&self, b: usize) -> Option<u32> {
         let at = self.tray.pos[b];
         let mut ways = (0..4).filter_map(|d| self.tray.step(&self.grid, b, at, d));
         let to = ways.next()?;
@@ -960,8 +1069,8 @@ impl Blocks {
 
     /// Whether block `b` can slide from `at` straight along x, then along y,
     /// to `to` (or y first, with `across` false); the corner it turns if so.
-    fn corner(&self, b: usize, mut at: u16, to: u16, across: bool) -> Option<u16> {
-        let w = self.tray.w as u16;
+    fn corner(&self, b: usize, mut at: u32, to: u32, across: bool) -> Option<u32> {
+        let w = self.tray.w as u32;
         let turn = if across { at / w * w + to % w } else { to / w * w + at % w };
         for end in [turn, to] {
             while at != end {
@@ -977,7 +1086,7 @@ impl Blocks {
         Some(turn)
     }
 
-    fn colour(&self, v: u16, t: &Theme) -> u32 {
+    fn colour(&self, v: u32, t: &Theme) -> u32 {
         match v {
             FREE => t.given,
             1 => t.err,
@@ -1041,7 +1150,7 @@ impl Rules for Blocks {
                 });
                 let from = std::mem::replace(&mut self.tray.pos[block], to);
                 self.tray.cells(block, from).for_each(|c| self.grid[c] = FREE);
-                self.tray.cells(block, to).for_each(|c| self.grid[c] = block as u16 + 1);
+                self.tray.cells(block, to).for_each(|c| self.grid[c] = block as u32 + 1);
                 self.moves += count;
                 BlockMove::Put { block, to: from, count: -count, slide: true }
             }
@@ -1083,9 +1192,9 @@ impl Rules for Blocks {
 impl Blocks {
     /// The corner of block `b` in tray cells, `done` of the way through the
     /// last move.
-    fn on_the_way(&self, b: usize, from: u16, turn: u16, done: f32) -> (f32, f32) {
+    fn on_the_way(&self, b: usize, from: u32, turn: u32, done: f32) -> (f32, f32) {
         let w = self.tray.w;
-        let xy = |p: u16| ((p as usize % w) as f32, (p as usize / w) as f32);
+        let xy = |p: u32| ((p as usize % w) as f32, (p as usize / w) as f32);
         let (a, m, z) = (xy(from), xy(turn), xy(self.tray.pos[b]));
         let length = |p: (f32, f32), q: (f32, f32)| (q.0 - p.0).hypot(q.1 - p.1);
         let (first, second) = (length(a, m), length(m, z));
@@ -1098,7 +1207,7 @@ impl Blocks {
     fn block(&self, b: usize, x: f32, y: f32, scale: f32, t: &Theme, c: &mut Canvas) {
         let inset = if scale >= 5.0 { 0.06 } else { 0.0 };
         let (bw, bh) = (self.tray.shape[b].0 as f32, self.tray.shape[b].1 as f32);
-        c.rect(x + inset, y + inset, bw - 2.0 * inset, bh - 2.0 * inset, self.colour(b as u16 + 1, t));
+        c.rect(x + inset, y + inset, bw - 2.0 * inset, bh - 2.0 * inset, self.colour(b as u32 + 1, t));
         if b == 0 {
             c.disc(x + bw / 2.0, y + bh / 2.0, 0.2, t.cell);
         }
@@ -1130,6 +1239,24 @@ impl Blocks {
                     }
                 }
             }
+            // The marked block and where it has to go would be lost among the
+            // samples: both are drawn at least a few pixels large.
+            let least = 9.0 / v.scale;
+            let mark = |c: &mut Canvas, x: f32, y: f32, (bw, bh): (f32, f32), colour: u32| {
+                let (mw, mh) = (bw.max(least), bh.max(least));
+                let (x, y) = (x + (bw - mw) / 2.0, y + (bh - mh) / 2.0);
+                // Kept on the canvas.
+                let (x, y) = (x.min(fw + 2.0 * WALL - mw).max(0.0), y.min(fh + 2.0 * WALL - mh).max(0.0));
+                c.rect(x, y, mw, mh, colour);
+            };
+            if self.tray.lanes {
+                mark(c, WALL + fw, WALL + gy, (WALL, 1.0), t.good);
+            } else {
+                mark(c, WALL + gx, WALL + gy, (2.0, 2.0), t.good);
+            }
+            let p = self.tray.pos[0] as usize;
+            let size = (self.tray.shape[0].0 as f32, self.tray.shape[0].1 as f32);
+            mark(c, WALL + (p % w) as f32, WALL + (p / w) as f32, size, t.err);
             return;
         }
         if v.scale >= 10.0 {
@@ -1202,11 +1329,17 @@ mod tests {
     /// The stored slides as (block, direction, distance).
     fn stored(desc: &[u8]) -> Vec<(usize, usize, usize)> {
         let mut r = Reader::new(desc);
-        for _ in 0..5 {
-            r.var().unwrap();
+        let mut head = [0; 5];
+        head.iter_mut().for_each(|v| *v = r.var().unwrap());
+        for _ in 0..r.var().unwrap() {
+            if head[0].max(head[1]) > NARROW as u64 {
+                r.var().unwrap();
+                r.var().unwrap();
+            } else {
+                r.take(2).unwrap();
+            }
+            r.u8().unwrap();
         }
-        let n = r.var().unwrap() as usize;
-        r.take(3 * n).unwrap();
         let count = r.var().unwrap();
         (0..count)
             .map(|_| {
@@ -1333,6 +1466,70 @@ mod tests {
                 assert!(!game.can_undo());
             }
         }
+    }
+
+    fn hash(desc: &[u8]) -> u64 {
+        desc.iter().fold(0xcbf29ce484222325, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    }
+
+    /// Lengths and hashes of descriptions made when sides stopped at 200.
+    #[test]
+    fn descriptions_up_to_200_are_as_they_were() {
+        for (params, seed, len, was) in [
+            ("w=6,h=6,style=lanes,moves=16", 1, 75, 0x627a98a3d3864b28),
+            ("w=4,h=5,style=free,moves=20", 2, 77, 0x6d0ea1863c414f45),
+            ("w=12,h=12,style=lanes,moves=20", 3, 183, 0x8ba708d464817245),
+            ("w=40,h=30,style=lanes,moves=10", 4, 1006, 0x8a98723b593904b),
+            ("w=10,h=10,style=free,moves=20", 5, 240, 0xeae2d6e8851a55f0),
+            ("w=40,h=40,style=free,moves=20", 6, 2693, 0xaa2cb4746b3dd9db),
+            ("w=200,h=200,style=lanes,moves=10", 7, 30966, 0xd5956eb80b270dbc),
+            ("w=200,h=12,style=free,moves=20", 8, 4115, 0x514dfe289a466c39),
+            ("w=4,h=200,style=lanes,moves=12", 9, 798, 0xe924d710d6e6f2ff),
+            ("w=200,h=4,style=lanes,moves=100", 11, 711, 0xc965bfc0935f3c8e),
+        ] {
+            let (desc, _) = make(params, seed);
+            assert_eq!((desc.len(), hash(&desc)), (len, was), "{params} {seed}");
+        }
+    }
+
+    #[test]
+    fn the_widest_trays_go_round() {
+        for params in ["w=1000,h=1000,style=lanes,moves=200", "w=1000,h=40,style=free,moves=20"] {
+            let (desc, g) = make(params, 1);
+            let mut game = crate::load("slidingblocks", &desc).unwrap();
+            assert!(game.solve() && game.solved(), "{params}");
+            assert!(game.undo() && !game.solved());
+            assert_eq!(Blocks::read(&desc).unwrap().tray.pos, g.tray.pos);
+        }
+    }
+
+    #[test]
+    fn a_block_in_the_far_corner_moves_and_comes_back() {
+        let mut d = Writer::new();
+        for v in [1000, 1000, 0, 998, 500, 2] {
+            d.var(v);
+        }
+        // The marked block, and one two cells short of the far corner.
+        for (x, y) in [(0, 500), (997, 999)] {
+            d.var(x);
+            d.var(y);
+            d.u8(0x21);
+        }
+        // One slide: the marked block 998 cells right.
+        for v in [1, 0, 0, 998] {
+            d.var(v);
+        }
+        let mut g = Blocks::read(&d.0).unwrap();
+        let start = g.grid.clone();
+        let button = Button::Left;
+        let (x, y) = (997.5 + WALL, 999.5 + WALL);
+        g.input(&Input::Down { x, y, button });
+        let Act::Move(mv) = g.input(&Input::Drag { x: x + 2.0, y, button }) else { panic!("the block moves") };
+        let back = g.apply(mv);
+        assert_eq!((g.tray.pos[1], g.moves), (999 * 1000 + 998, 1));
+        g.apply(back);
+        assert_eq!((g.tray.pos[1], g.moves), (999 * 1000 + 997, 0));
+        assert_eq!(g.grid, start);
     }
 
     /// A 4x4 lanes tray: the marked block at (0, 1), an upright bar from (2, 0)
