@@ -23,8 +23,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Theme, View, Writer,
 };
 
 pub struct Mines;
@@ -55,7 +55,8 @@ impl Puzzle for Mines {
         "Left-click a hidden cell to open it; a number tells how many of its eight neighbours hide a mine. \
          Right-click a hidden cell to flag or unflag it. Left-click a number whose flags are all placed to \
          open the rest of its neighbours. Opening a mine can be undone. Every board, at every size, can be \
-         cleared from the given opening by deduction alone, without guessing and without the mine count."
+         cleared from the given opening by deduction alone, without guessing and without the mine count. \
+         Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -504,6 +505,7 @@ struct MinesGame {
     /// Safe cells not yet open.
     hidden_safe: usize,
     mines_open: usize,
+    cursor: Cursor,
 }
 
 enum MinesMove {
@@ -517,8 +519,18 @@ impl MinesGame {
     fn new(w: usize, h: usize, start: usize, mine: Vec<bool>) -> MinesGame {
         let cnt = counts(w, h, &mine);
         let n = w * h;
-        let mut g =
-            MinesGame { w, h, mine, cnt, st: vec![HIDDEN; n], mines: 0, flags: 0, hidden_safe: 0, mines_open: 0 };
+        let mut g = MinesGame {
+            w,
+            h,
+            mine,
+            cnt,
+            st: vec![HIDDEN; n],
+            mines: 0,
+            flags: 0,
+            hidden_safe: 0,
+            mines_open: 0,
+            cursor: Cursor::new(w, h),
+        };
         let mut opened = Vec::new();
         g.flood(start, &mut opened);
         g.recount();
@@ -584,6 +596,22 @@ impl MinesGame {
         nb[..m].iter().filter(|&&j| self.st[j] == FLAG).count()
     }
 
+    fn click(&mut self, i: usize, button: Button) -> Act<MinesMove> {
+        match (button, self.st[i]) {
+            (Button::Left, HIDDEN) => self.open(&[i]),
+            (Button::Left, SHOWN) if !self.mine[i] && self.cnt[i] > 0 => {
+                if self.flags_around(i) != self.cnt[i] as usize {
+                    return Act::None;
+                }
+                let mut nb = [0usize; 8];
+                let m = around(self.w, self.h, i, &mut nb);
+                self.open(&nb[..m])
+            }
+            (Button::Right, HIDDEN | FLAG) => Act::Move(MinesMove::Flag(i as u32)),
+            _ => Act::None,
+        }
+    }
+
     fn fill(&self, i: usize, detail: bool, t: &Theme) -> u32 {
         match self.st[i] {
             HIDDEN => t.given,
@@ -604,19 +632,17 @@ impl Rules for MinesGame {
     }
 
     fn input(&mut self, input: &Input) -> Act<MinesMove> {
-        let Input::Down { x, y, button } = *input else { return Act::None };
-        let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-        match (button, self.st[i]) {
-            (Button::Left, HIDDEN) => self.open(&[i]),
-            (Button::Left, SHOWN) if !self.mine[i] && self.cnt[i] > 0 => {
-                if self.flags_around(i) != self.cnt[i] as usize {
-                    return Act::None;
-                }
-                let mut nb = [0usize; 8];
-                let m = around(self.w, self.h, i, &mut nb);
-                self.open(&nb[..m])
+        match *input {
+            Input::Down { x, y, button } => {
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                cell.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
             }
-            (Button::Right, HIDDEN | FLAG) => Act::Move(MinesMove::Flag(i as u32)),
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             _ => Act::None,
         }
     }
@@ -707,40 +733,41 @@ impl Rules for MinesGame {
             }
         }
         c.grid(v, t, w, h, 0, 0);
-        if !detail || v.scale < 4.0 {
-            return;
-        }
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let i = y * w + x;
-                let (fx, fy) = (x as f32, y as f32);
-                match self.st[i] {
-                    SHOWN if self.mine[i] => c.disc(fx + 0.5, fy + 0.5, 0.3, t.err),
-                    SHOWN if self.cnt[i] > 0 && v.scale >= 9.0 => {
-                        let n = self.cnt[i] as usize;
-                        let colour = if self.flags_around(i) > n { t.err } else { PALETTE[NUM_COLOUR[n - 1]] };
-                        c.num(fx + 0.5, fy + 0.5, 0.7, colour, n as u64);
+        if detail && v.scale >= 4.0 {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = y * w + x;
+                    let (fx, fy) = (x as f32, y as f32);
+                    match self.st[i] {
+                        SHOWN if self.mine[i] => c.disc(fx + 0.5, fy + 0.5, 0.3, t.err),
+                        SHOWN if self.cnt[i] > 0 && v.scale >= 9.0 => {
+                            let n = self.cnt[i] as usize;
+                            let colour = if self.flags_around(i) > n { t.err } else { PALETTE[NUM_COLOUR[n - 1]] };
+                            c.num(fx + 0.5, fy + 0.5, 0.7, colour, n as u64);
+                        }
+                        FLAG if v.scale >= 6.0 => {
+                            let (px, top, mid) = (fx + 0.38, fy + 0.2, fy + 0.52);
+                            c.line(px, top, px, fy + 0.8, 0.07, t.ink);
+                            c.line(fx + 0.24, fy + 0.8, fx + 0.62, fy + 0.8, 0.07, t.ink);
+                            c.line(px, top, fx + 0.76, fy + 0.36, 0.09, t.accent);
+                            c.line(fx + 0.76, fy + 0.36, px, mid, 0.09, t.accent);
+                            c.disc(fx + 0.5, fy + 0.36, 0.1, t.accent);
+                        }
+                        FLAG => c.disc(fx + 0.5, fy + 0.5, 0.3, t.accent),
+                        _ => {}
                     }
-                    FLAG if v.scale >= 6.0 => {
-                        let (px, top, mid) = (fx + 0.38, fy + 0.2, fy + 0.52);
-                        c.line(px, top, px, fy + 0.8, 0.07, t.ink);
-                        c.line(fx + 0.24, fy + 0.8, fx + 0.62, fy + 0.8, 0.07, t.ink);
-                        c.line(px, top, fx + 0.76, fy + 0.36, 0.09, t.accent);
-                        c.line(fx + 0.76, fy + 0.36, px, mid, 0.09, t.accent);
-                        c.disc(fx + 0.5, fy + 0.36, 0.1, t.accent);
-                    }
-                    FLAG => c.disc(fx + 0.5, fy + 0.5, 0.3, t.accent),
-                    _ => {}
                 }
             }
         }
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{generate, load};
+    use crate::cursor::press_at;
+    use crate::{generate, key, load};
 
     fn desc(w: usize, h: usize, pct: usize, seed: &str) -> Vec<u8> {
         generate("mines", &format!("w={w},h={h},mines={pct}"), seed).unwrap()
@@ -829,6 +856,29 @@ mod tests {
         assert!(!game.status().contains("opened"));
         click(&mut game, w, last, Button::Left);
         assert!(game.solved());
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let d = generate("mines", "", "keys").unwrap();
+        let (w, h, start, mine) = parse(&d).unwrap();
+        let mut game = load("mines", &d).unwrap();
+        // The same game on the side, to know which cells are still hidden.
+        let mut twin = MinesGame::new(w, h, start, mine.clone());
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        let m = (0..w * h).find(|&i| mine[i]).unwrap();
+        press_at(&mut *game, w, &mut at, m, 'x' as u32);
+        assert!(game.status().contains("flags 1"), "{}", game.status());
+        for i in (0..w * h).filter(|&i| !mine[i]) {
+            if twin.st[i] == HIDDEN {
+                press_at(&mut *game, w, &mut at, i, key::ENTER);
+                if let Act::Move(mv) = twin.open(&[i]) {
+                    twin.apply(mv);
+                }
+            }
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

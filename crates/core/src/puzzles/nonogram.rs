@@ -12,7 +12,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 
 pub struct Nonogram;
@@ -45,7 +46,8 @@ impl Puzzle for Nonogram {
          Left-click or drag fills cells, right-click or drag marks them empty; clicking a cell already in that \
          state clears it, and a drag applies the state set by its first cell. Satisfied lines turn grey. \
          Up to 4000 cells a puzzle can be solved by reasoning on single lines; above that, and when the \
-         generator gives up, several grids may match the clues and any of them wins."
+         generator gives up, several grids may match the clues and any of them wins. \
+         Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -93,9 +95,11 @@ impl Puzzle for Nonogram {
         let sol: Vec<u8> = (0..w * h).map(|i| (bits[i / 8] >> (i % 8)) & 1).collect();
         let clues = Clues::of(&sol, w, h);
         let ok: Vec<bool> = vec![false; w + h];
-        let mut game =
-            NonoGame { w, h, sol, cur: vec![UNKNOWN; w * h], clues, ok, wrong: 0, mx: 0.0, my: 0.0, stroke: 0 };
+        let cur = vec![UNKNOWN; w * h];
+        let cursor = Cursor::new(w, h);
+        let mut game = NonoGame { w, h, sol, cur, clues, ok, wrong: 0, mx: 0.0, my: 0.0, stroke: 0, cursor };
         game.margins();
+        game.cursor = Cursor::new(w, h).corner(game.mx, game.my);
         game.recount();
         Ok(Session::boxed(game))
     }
@@ -332,6 +336,7 @@ struct NonoGame {
     my: f32,
     /// The state the current drag sets.
     stroke: u8,
+    cursor: Cursor,
 }
 
 enum NonoMove {
@@ -416,6 +421,17 @@ impl NonoGame {
         }
     }
 
+    /// A click: the button's state, or unknown if the cell has it already.
+    fn click(&self, i: usize, button: Button) -> Act<NonoMove> {
+        let target = match button {
+            Button::Left => FILLED,
+            Button::Right => EMPTY,
+            Button::Middle => return Act::None,
+        };
+        let new = if self.cur[i] == target { UNKNOWN } else { target };
+        Act::Move(NonoMove::Set(i as u32, new))
+    }
+
     fn text_size(&self, n: u32) -> f32 {
         (0.9 / (0.6 * digits(n) as f32)).min(0.65)
     }
@@ -431,28 +447,20 @@ impl Rules for NonoGame {
     fn input(&mut self, input: &Input) -> Act<NonoMove> {
         match *input {
             Input::Down { x, y, button } => {
-                let Some(i) = cell_at(x - self.mx, y - self.my, self.w, self.h) else { return Act::None };
-                let here = self.cur[i];
-                self.stroke = match button {
-                    Button::Left => {
-                        if here == FILLED {
-                            UNKNOWN
-                        } else {
-                            FILLED
-                        }
-                    }
-                    Button::Right => {
-                        if here == EMPTY {
-                            UNKNOWN
-                        } else {
-                            EMPTY
-                        }
-                    }
-                    Button::Middle => return Act::None,
-                };
-                self.paint(x, y)
+                let cell = cell_at(x - self.mx, y - self.my, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                let act = cell.map_or(Act::None, |i| self.click(i, button));
+                if let Act::Move(NonoMove::Set(_, state)) = act {
+                    self.stroke = state;
+                }
+                act.or_redraw(hidden)
             }
             Input::Drag { x, y, button } if button != Button::Middle => self.paint(x, y),
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             _ => Act::None,
         }
     }
@@ -556,6 +564,7 @@ impl Rules for NonoGame {
         c.line(mx - e, my + fh, mx + fw + e, my + fh, width, t.grid_bold);
         c.line(mx, my - e, mx, my + fh + e, width, t.grid_bold);
         c.line(mx + fw, my - e, mx + fw, my + fh + e, width, t.grid_bold);
+        self.cursor.draw(v, t, c);
     }
 }
 
@@ -617,7 +626,8 @@ impl NonoGame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{generate, load};
+    use crate::cursor::press_at;
+    use crate::{generate, key, load};
 
     fn decode(desc: &[u8]) -> (usize, usize, Vec<u8>) {
         let mut r = Reader::new(desc);
@@ -661,6 +671,20 @@ mod tests {
             let filled = sol.iter().filter(|&&b| b == 1).count();
             assert!(filled > w * h / 4 && filled < w * h * 3 / 4, "{filled} of {} filled", w * h);
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = generate("nonogram", "", "keys").unwrap();
+        let (w, _, sol) = decode(&desc);
+        let mut game = load("nonogram", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for i in (0..sol.len()).filter(|&i| sol[i] == 1) {
+            assert!(!game.solved());
+            press_at(&mut *game, w, &mut at, i, key::ENTER);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
