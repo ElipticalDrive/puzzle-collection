@@ -32,6 +32,10 @@
 //! its few edges against all others once, which on a tangled board is what the
 //! move changes.
 //!
+//! A press takes the nearest point within [`GRAB`] units, or within
+//! [`GRAB_PX`] pixels where that is more. Games begun before [`GRAB`] was this
+//! large replay with [`OLD_GRAB`] up to the mark `save::NEW_DRAGS`.
+//!
 //! With keys there is no cell grid for the shared cursor. A ring marks a
 //! chosen point; the arrows go to the nearest point within 45 degrees of
 //! theirs, found bucket by bucket. A point picked up is carried in steps of
@@ -48,6 +52,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 
+use crate::save::{NEW_DRAGS, OLD_DRAGS};
 use crate::{
     Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, SOLVE_ENTRIES, Session, Theme,
     View, Writer, key,
@@ -87,6 +92,11 @@ const REACH: i64 = 3 * GEN_BUCKET;
 /// below they are thin and small, and in between in between.
 const ROOMY: f32 = 20.0;
 const CLOSE: f32 = 6.0;
+/// The grab radius in units, the same as it was before, and the radius in
+/// pixels of the engine's scale it never falls below.
+const GRAB: f64 = 1.0;
+const OLD_GRAB: f64 = 0.6;
+const GRAB_PX: f64 = 14.0;
 /// The large sizes in screen pixels: a line's width and a point's radius.
 const WIDE: f32 = 2.0;
 const DOT: f32 = 4.5;
@@ -909,6 +919,10 @@ struct Tangle {
     held: Option<(u32, Pt, Pt)>,
     /// The scale it is drawn at, for the grab radius.
     scale: f32,
+    /// The least grab radius in units: [`OLD_GRAB`] while an old journal is replayed.
+    grab: f64,
+    /// Whether the journal has the mark of the larger grab area.
+    marked: bool,
 }
 
 /// An edge index part made.
@@ -970,6 +984,8 @@ impl Tangle {
             ring: false,
             held: None,
             scale: 32.0,
+            grab: GRAB,
+            marked: false,
         }
     }
 
@@ -1238,7 +1254,7 @@ impl Tangle {
 
     /// The nearest point within the grab radius of (x, y).
     fn nearest(&self, x: f32, y: f32) -> Option<u32> {
-        let r = (0.6f64.max(14.0 / self.scale.max(1e-5) as f64) * FP as f64) as i64;
+        let r = (self.grab.max(GRAB_PX / self.scale.max(1e-5) as f64) * FP as f64) as i64;
         let (px, py) = ((x as f64 * FP as f64) as i64, (y as f64 * FP as f64) as i64);
         let mut best: Option<(i128, u32)> = None;
         self.pg.rect(px - r, py - r, px + r, py + r, |ids| {
@@ -1805,6 +1821,14 @@ impl Rules for Tangle {
 
     fn input(&mut self, input: &Input) -> Act<TMove> {
         match *input {
+            Input::Key(NEW_DRAGS) => {
+                self.grab = GRAB;
+                Act::None.or_redraw(!std::mem::replace(&mut self.marked, true))
+            }
+            Input::Key(OLD_DRAGS) => {
+                self.grab = OLD_GRAB;
+                Act::None
+            }
             Input::Down { x, y, button } if button != Button::Middle => {
                 // The pointer takes over: the ring goes, and what the keys held.
                 let hidden = std::mem::replace(&mut self.ring, false);
@@ -2105,11 +2129,47 @@ fn clip(a: Pt, b: Pt, lo: Pt, hi: Pt) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::save::{Play, Saved};
     use crate::{Button, Input};
 
     fn make(n: usize, seed: &str) -> Parts {
         let desc = crate::generate("untangle", &format!("n={n}"), seed).unwrap();
         decode(&desc).unwrap()
+    }
+
+    #[test]
+    fn a_new_game_grabs_farther_and_an_old_journal_as_it_did() {
+        let desc = crate::generate("untangle", "n=10", "grab").unwrap();
+        let start = circle(&decode(&desc).unwrap().2);
+        let mid = world(10) as f32 / 2.0;
+        // 0.9 units outward from a point of the circle: no other point is near.
+        let (px, py) = (start[0].0 as f32 / FP as f32, start[0].1 as f32 / FP as f32);
+        let out = 0.9 / (px - mid).hypot(py - mid);
+        let (x, y) = (px + (px - mid) * out, py + (py - mid) * out);
+        let button = Button::Left;
+        let pull = |play: &mut Play| {
+            let before = play.game().epoch();
+            play.input(&Input::Down { x, y, button });
+            play.input(&Input::Drag { x: mid, y: mid, button });
+            play.input(&Input::Up { x: mid, y: mid, button });
+            play.game().epoch() - before
+        };
+        let resume = |save: &[u8]| Saved::parse(save).unwrap().resume(&desc).unwrap();
+
+        let mut new = Play::new("untangle", "n=10", "grab", &desc).unwrap();
+        assert_eq!(pull(&mut new), 1);
+        let again = resume(&new.save());
+        assert_eq!((again.save(), again.game().status()), (new.save(), new.game().status()));
+
+        let mut old = Play::new("untangle", "n=10", "grab", &desc).unwrap();
+        old.as_before_release_drags();
+        assert_eq!(pull(&mut old), 0);
+        let mut back = resume(&old.save());
+        assert_eq!((back.game().epoch(), back.save()), (0, old.save()));
+        // Played on, the next press takes the mark and the larger area.
+        assert_eq!(pull(&mut back), 1);
+        let again = resume(&back.save());
+        assert_eq!((again.save(), again.game().status()), (back.save(), back.game().status()));
     }
 
     #[test]

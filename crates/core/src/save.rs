@@ -79,12 +79,13 @@ const TOOK_OLD_KEYS: [&str; 26] = [
     "thermometers",
 ];
 
-/// The puzzles whose drags once changed the game while held and now do so at
-/// release. A journal of the new kind says so with the key [`NEW_DRAGS`],
-/// written before the first press; up to there a journal is replayed as the old
-/// puzzle played it, which the game is told with [`OLD_DRAGS`] (not written).
+/// The puzzles whose pointer input once did something else: Map Coloring's drags
+/// changed the game while held and now do so at release, Planar Untangle's
+/// presses took a point from less far. A journal of the new kind says so with
+/// the key [`NEW_DRAGS`], written before the first press; up to there a journal
+/// is replayed as the old puzzle played it, which the game is told with [`OLD_DRAGS`] (not written).
 /// No page sends either: they are no characters.
-const RELEASE_DRAGS: [&str; 1] = ["map"];
+const RELEASE_DRAGS: [&str; 2] = ["map", "untangle"];
 pub(crate) const NEW_DRAGS: u32 = 0x11_0000;
 pub(crate) const OLD_DRAGS: u32 = 0x11_0001;
 
@@ -193,7 +194,7 @@ impl Play {
         self.journal.var(zigzag(dy));
     }
 
-    /// From here on play as before drags waited for the release, and leave no
+    /// From here on play as before the change [`RELEASE_DRAGS`] tells of, and leave no
     /// mark of the new kind.
     #[cfg(test)]
     pub(crate) fn as_before_release_drags(&mut self) {
