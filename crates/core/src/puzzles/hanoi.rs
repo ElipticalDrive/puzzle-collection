@@ -60,8 +60,8 @@ impl Puzzle for Hanoi {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("3 discs", "discs=3,pegs=3,start=tower"),
             ("4 discs", "discs=4,pegs=3,start=tower"),
+            ("3 discs", "discs=3,pegs=3,start=tower"),
             ("5 discs", "discs=5,pegs=3,start=tower"),
             ("7 discs", "discs=7,pegs=3,start=tower"),
             ("8 discs, 4 pegs", "discs=8,pegs=4,start=tower"),

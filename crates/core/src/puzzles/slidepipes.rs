@@ -92,8 +92,8 @@ impl Puzzle for SlidePipes {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("3×3", "w=3,h=3,wrap=off,moves=0"),
             ("4×4", "w=4,h=4,wrap=off,moves=0"),
+            ("3×3", "w=3,h=3,wrap=off,moves=0"),
             ("5×5", "w=5,h=5,wrap=off,moves=0"),
             ("4×4 wrap", "w=4,h=4,wrap=on,moves=0"),
             ("7×7", "w=7,h=7,wrap=off,moves=0"),

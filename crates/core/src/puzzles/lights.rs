@@ -50,9 +50,9 @@ impl Puzzle for Lights {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
+            ("5×5", "w=5,h=5"),
             ("3×3", "w=3,h=3"),
             ("4×4", "w=4,h=4"),
-            ("5×5", "w=5,h=5"),
             ("9×9", "w=9,h=9"),
             ("20×15", "w=20,h=15"),
             ("60×40", "w=60,h=40"),

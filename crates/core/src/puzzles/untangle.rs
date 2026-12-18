@@ -147,8 +147,8 @@ impl Puzzle for Untangle {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("6 points", "n=6,space=open"),
             ("10 points", "n=10,space=open"),
+            ("6 points", "n=6,space=open"),
             ("15 points", "n=15,space=open"),
             ("25 points", "n=25,space=open"),
             ("50 points", "n=50,space=open"),

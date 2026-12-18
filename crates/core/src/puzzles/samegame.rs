@@ -78,8 +78,8 @@ impl Puzzle for SameGame {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5x5, 3 colours", "w=5,h=5,c=3,soluble=on"),
             ("10x8, 3 colours", "w=10,h=8,c=3,soluble=on"),
+            ("5x5, 3 colours", "w=5,h=5,c=3,soluble=on"),
             ("15x10, 3 colours", "w=15,h=10,c=3,soluble=on"),
             ("15x10, 4 colours", "w=15,h=10,c=4,soluble=on"),
             ("20x15, 4 colours", "w=20,h=15,c=4,soluble=on"),

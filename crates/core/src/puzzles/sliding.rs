@@ -54,8 +54,8 @@ impl Puzzle for Sliding {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("3×3", "w=3,h=3"),
             ("4×4", "w=4,h=4"),
+            ("3×3", "w=3,h=3"),
             ("5×5", "w=5,h=5"),
             ("8×8", "w=8,h=8"),
             ("20×15", "w=20,h=15"),

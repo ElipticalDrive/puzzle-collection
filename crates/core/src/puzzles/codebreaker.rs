@@ -50,8 +50,8 @@ impl Puzzle for CodeBreaker {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("Tiny, 4 colours", "colours=4,pegs=3,guesses=8,dup=on,blank=off"),
             ("Classic, 6 colours", "colours=6,pegs=4,guesses=10,dup=on,blank=off"),
+            ("Tiny, 4 colours", "colours=4,pegs=3,guesses=8,dup=on,blank=off"),
             ("Classic, no repeats", "colours=6,pegs=4,guesses=10,dup=off,blank=off"),
             ("Five pegs, 8 colours", "colours=8,pegs=5,guesses=12,dup=on,blank=off"),
             ("Hard, 10 colours", "colours=10,pegs=6,guesses=14,dup=on,blank=off"),

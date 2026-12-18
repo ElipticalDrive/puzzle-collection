@@ -742,3 +742,34 @@ fn long_journals() {
         println!("{id:>14} {kind:>7} {ms:9.1} ms {bytes:8} bytes");
     }
 }
+
+/// The first preset is the board a new player meets (`firstParams` in web/app.js).
+#[test]
+fn every_first_preset_is_a_fair_first_board() {
+    for p in puzzles::all() {
+        let id = p.id();
+        let (name, preset) = p.presets()[0];
+        let params = Params::parse(p.params(), preset).expect("preset parses");
+        let get = |key: &str| params.get(key);
+        let has = |key: &str| p.params().iter().any(|s| s.key == key);
+        // Cells, or what stands for them where a board is not `w` by `h`.
+        let cells = match id {
+            // A full scramble of nine blocks takes many turns, and 4x4 is far longer.
+            "twiddle" => 16,
+            "codebreaker" => get("colours").pow(get("pegs") as u32),
+            "dominosa" => (get("n") + 1) * (get("n") + 2),
+            "hanoi" => 1 << get("discs"),
+            "tubesort" => get("colours") * get("cap"),
+            // Six points are untangled in a few drags.
+            "untangle" => get("n") + 6,
+            _ if has("w") => get("w") * get("h"),
+            _ if has("bw") => (get("bw") * get("bh")).pow(2),
+            _ => get("n").pow(2),
+        };
+        assert!(cells >= 16, "{id}: the first preset {name} is too small ({cells})");
+        let start = std::time::Instant::now();
+        generate(id, preset, "first").unwrap_or_else(|e| panic!("{id} {name}: {e}"));
+        let took = start.elapsed();
+        assert!(took.as_secs_f64() < 1.0, "{id}: the first preset {name} took {took:?}");
+    }
+}

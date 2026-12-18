@@ -824,12 +824,18 @@ function showChips() {
     box.append(chip);
     return chip;
   };
-  describe(current).forEach((part, i) => {
+  const parts = describe(current);
+  parts.forEach((part, i) => {
     if (i === 0) fill(document.createElement('span'), part).classList.add('size');
     else fill(document.createElement('span'), part);
   });
   const preset = puzzle.presets[presetParams(puzzle).indexOf(params)];
-  if (preset) fill(document.createElement('span'), { label: 'Preset', value: preset.name, title: 'The preset with these settings' });
+  // A preset's name is shown only where it says something the chips before it do not.
+  const words = (text) => text.toLowerCase().replace(/(\d) ?x ?(?=\d)/g, '$1×')
+    .split(/[^\p{L}\p{N}×]+/u).filter(Boolean).map((word) => word.replace(/s$/, ''));
+  const said = new Set(words(parts.map((p) => `${p.label} ${p.value}`).join(' ')));
+  const news = preset && words(preset.name).some((word) => !said.has(word));
+  if (news) fill(document.createElement('span'), { label: 'Preset', value: preset.name, title: 'The preset with these settings' });
   const chip = document.createElement('button');
   chip.type = 'button';
   fill(chip, { label: 'Seed', value: seed, title: 'Copy a link to this exact puzzle' });

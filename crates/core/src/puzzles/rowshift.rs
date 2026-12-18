@@ -57,8 +57,8 @@ impl Puzzle for RowShift {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("3×3", "w=3,h=3,moves=0"),
             ("4×4", "w=4,h=4,moves=0"),
+            ("3×3", "w=3,h=3,moves=0"),
             ("5×5", "w=5,h=5,moves=0"),
             ("6×6", "w=6,h=6,moves=0"),
             ("8×8", "w=8,h=8,moves=0"),

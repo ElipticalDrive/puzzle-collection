@@ -69,9 +69,9 @@ impl Puzzle for Sudoku {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
+            ("9x9, easy", "bw=3,bh=3,diff=easy"),
             ("4x4", "bw=2,bh=2,diff=easy"),
             ("6x6", "bw=3,bh=2,diff=easy"),
-            ("9x9, easy", "bw=3,bh=3,diff=easy"),
             ("9x9, hard", "bw=3,bh=3,diff=hard"),
             ("12x12", "bw=4,bh=3,diff=easy"),
             ("16x16", "bw=4,bh=4,diff=easy"),
