@@ -28,8 +28,11 @@
 //! its few edges against all others once, which on a tangled board is what the
 //! move changes.
 //!
-//! Drawing is bounded by the pixels on screen: edges are stored in random
-//! order, so the first ones in view are a fair sample of them.
+//! Drawing is bounded by the screen, not by the number of lines. Up to
+//! [`MAX_LINES`] lines in view are all drawn. Beyond that a sample of them
+//! (edges are stored in random order, so those of lowest index are a fair one)
+//! gives the length of line in every small square of the view, and the square
+//! is shaded as dark as drawing all of them there would make it.
 
 use crate::{
     Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
@@ -57,10 +60,16 @@ const REACH: i64 = 3 * GEN_BUCKET;
 const ALL_LINES: usize = 300;
 /// With more points in view than this all are drawn small.
 const MAX_SIZED: usize = 1000;
-/// Most lines drawn besides those.
+/// Up to this many lines passing through the view are all drawn.
 const MAX_LINES: usize = 6000;
-/// Share of the view's pixels that sampled lines may cover.
-const COVER: f64 = 0.3;
+/// With more, this many of them stand for all.
+const SAMPLE: usize = 12_000;
+/// Side of the shaded squares, in pixels.
+const CELL: f64 = 4.0;
+/// Most lines drawn over the shading, and the length of them in pixels per
+/// pixel of the view.
+const TEXTURE: usize = 1500;
+const TEXTURE_COVER: f64 = 0.15;
 
 static SPEC: [ParamSpec; 1] = [ParamSpec::int("n", "Points", MIN_N as i64, MAX_N as i64, 10)];
 
@@ -80,8 +89,8 @@ impl Puzzle for Untangle {
         "The points start on a circle in random order. Press on a point, drag it and let go to move it. Lines that \
          cross are drawn in red. Lines meeting at a shared point do not cross, but a point lying on a line counts \
          as a crossing. Every puzzle can be untangled, and any layout without crossings wins, not only the one the \
-         puzzle was made from. When a great many lines are in view only some of them are drawn; zoom in on a point \
-         to see all of its lines."
+         puzzle was made from. A great many lines in view are shown as shading, as dark as drawing every one of them \
+         would make it, with only some drawn singly; zoom in on a point to see all of its lines."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -717,6 +726,111 @@ impl Tangle {
     }
 }
 
+impl Tangle {
+    /// Shade the view with the lines of `sample`, each standing for `weight`
+    /// lines, and give back those to draw singly over it (crossed, others),
+    /// whose share the shading leaves out.
+    fn shade(&self, v: &View, t: &Theme, c: &mut Canvas, sample: &[u32], weight: f64) -> (Vec<u32>, Vec<u32>) {
+        let (mut red, mut ink) = (Vec::new(), Vec::new());
+        // Pixels per unit. (The page's full detail views name a larger scale
+        // than theirs, but are too small to hold [`MAX_LINES`].)
+        let scale = v.scale.max(1e-6) as f64;
+        // Squares are fixed on the board, so panning does not move them.
+        let side = CELL / scale;
+        let w = (self.wf / FP) as f64;
+        let first = |v: f32| (v.max(0.0) as f64 / side).floor();
+        let (x0, y0) = (first(v.x0), first(v.y0));
+        let count = |to: f32, from: f64| (((to as f64).min(w) / side).ceil() - from).clamp(0.0, 1024.0) as usize;
+        let (cols, rows) = (count(v.x1, x0), count(v.y1, y0));
+        if cols == 0 || rows == 0 {
+            return (red, ink);
+        }
+        let fp = side * FP as f64;
+        let lo = ((x0 * fp) as i64, (y0 * fp) as i64);
+        let hi = (((x0 + cols as f64) * fp) as i64, ((y0 + rows as f64) * fp) as i64);
+
+        // Pixels of line in each square: crossed lines and others.
+        let mut len = vec![[0f32; 2]; cols * rows];
+        // And which quarters of it lines have been in.
+        let mut quarters = vec![0u8; cols * rows];
+        let mut add = |a: Pt, b: Pt, red: usize, by: f64| {
+            let Some((t0, t1)) = clip(a, b, lo, hi) else { return 0.0 };
+            let at = |t: f64| {
+                let x = (a.0 as f64 + t * (b.0 - a.0) as f64) / fp - x0;
+                let y = (a.1 as f64 + t * (b.1 - a.1) as f64) / fp - y0;
+                (x, y)
+            };
+            let ((ax, ay), (bx, by_)) = (at(t0), at(t1));
+            let squares = (bx - ax).hypot(by_ - ay);
+            let steps = squares.ceil().max(1.0);
+            let (dx, dy) = ((bx - ax) / steps, (by_ - ay) / steps);
+            let each = (squares / steps * CELL * by) as f32;
+            let (mut x, mut y) = (ax + dx / 2.0, ay + dy / 2.0);
+            for _ in 0..steps as usize {
+                let k = (y as usize).min(rows - 1) * cols + (x as usize).min(cols - 1);
+                len[k][red] += each;
+                quarters[k] |= 1 << ((x.fract() >= 0.5) as u8 + 2 * (y.fract() >= 0.5) as u8);
+                x += dx;
+                y += dy;
+            }
+            squares * CELL
+        };
+        let mut left = TEXTURE_COVER * (cols * rows) as f64 * CELL * CELL;
+        for &e in sample {
+            let (a, b) = self.end_pts(e);
+            let crossed = self.now.cross[e as usize] > 0;
+            let drawn = left > 0.0 && red.len() + ink.len() < TEXTURE;
+            let added = add(a, b, crossed as usize, if drawn { weight - 1.0 } else { weight });
+            if drawn {
+                left -= added;
+                if crossed { red.push(e) } else { ink.push(e) }
+            }
+        }
+
+        // Lines at random places leave exp(-length / area) of a square bare
+        // (a hairline is a pixel wide). Crossed lines lie over the others.
+        // 64 shades of each, and runs of a shade in one rectangle.
+        let area = (CELL * CELL) as f32;
+        let shade = |l: f32, part: f32| ((1.0 - (-l / part / area).exp()) * part * 64.0).round() as u32;
+        let channel = |colour: u32, shift: u32| ((colour >> shift) & 255) as f32;
+        let mix = |(red, ink): (u32, u32)| {
+            let r = red as f32 / 64.0;
+            let i = ink as f32 / 64.0 * (1.0 - r);
+            [16, 8, 0].iter().fold(0, |out, &k| {
+                let v = channel(t.cell, k) * (1.0 - r - i) + channel(t.err, k) * r + channel(t.ink, k) * i;
+                out | ((v.round() as u32) << k)
+            })
+        };
+        let side = side as f32;
+        for (y, row) in len.chunks(cols).enumerate() {
+            // A square full of lines but only in part, next to an empty one, is
+            // at the rim of where they are: shaded for that part.
+            let empty = |k: usize| len[k][0] + len[k][1] == 0.0;
+            let part = |x: usize, l: &[f32; 2]| {
+                let k = y * cols + x;
+                let rim = (x > 0 && empty(k - 1))
+                    || (x + 1 < cols && empty(k + 1))
+                    || (y > 0 && empty(k - cols))
+                    || (y + 1 < rows && empty(k + cols));
+                if rim && l[0] + l[1] > 2.0 * area { quarters[k].count_ones() as f32 / 4.0 } else { 1.0 }
+            };
+            let shades: Vec<(u32, u32)> =
+                row.iter().enumerate().map(|(x, l)| (shade(l[1], part(x, l)), shade(l[0], part(x, l)))).collect();
+            let mut x = 0;
+            for run in shades.chunk_by(|a, b| a == b) {
+                if run[0] != (0, 0) {
+                    // Sizes as differences of edges, so that neighbours meet.
+                    let edge = |from: f64, k: usize| (from + k as f64) as f32 * side;
+                    let (px, py) = (edge(x0, x), edge(y0, y));
+                    c.rect(px, py, edge(x0, x + run.len()) - px, edge(y0, y + 1) - py, mix(run[0]));
+                }
+                x += run.len();
+            }
+        }
+        (red, ink)
+    }
+}
+
 impl Rules for Tangle {
     type Move = TMove;
 
@@ -814,7 +928,7 @@ impl Rules for Tangle {
         });
 
         // Lines: all those of the points in view when these are few, then
-        // others passing through, until enough of the view is covered.
+        // the others passing through, or a sample of them.
         let (mut red, mut ink) = (Vec::new(), Vec::new());
         let close = pts.len() <= ALL_LINES;
         if close {
@@ -828,23 +942,13 @@ impl Rules for Tangle {
                 }
             }
         }
-        let area = (v.x1.min(w) - v.x0.max(0.0)).max(0.0) as f64 * (v.y1.min(w) - v.y0.max(0.0)).max(0.0) as f64;
-        // Lengths are summed in fixed-point steps.
-        let budget = area * s as f64 * COVER * f;
-        let (mut red_len, mut ink_len) = (0.0, 0.0);
-        let mut more: Vec<(u32, f64)> = Vec::new();
-        let (near_red, mut ink_left) = (red.len(), self.ends.len() - self.now.crossed);
-        for (e, &k) in self.now.cross.iter().enumerate() {
-            let red_full = red_len >= budget || red.len() >= near_red + MAX_LINES;
-            let ink_full = ink_left == 0 || ink_len >= budget || more.len() >= MAX_LINES;
-            if red_full && ink_full {
+        let mut others: Vec<u32> = Vec::new();
+        let mut scanned = 0;
+        for (e, &(a, b)) in self.ends.iter().enumerate() {
+            if others.len() >= SAMPLE {
                 break;
             }
-            ink_left -= (k == 0) as usize;
-            if if k > 0 { red_full } else { ink_full } {
-                continue;
-            }
-            let (a, b) = self.ends[e];
+            scanned += 1;
             if Some(a) == dragged || Some(b) == dragged {
                 continue;
             }
@@ -852,27 +956,19 @@ impl Rules for Tangle {
             if close && (in_view(pa) || in_view(pb)) {
                 continue;
             }
-            let len = inside(pa, pb, (vx0, vy0), (vx1, vy1));
-            if len <= 0.0 {
-                continue;
-            }
-            if k > 0 {
-                red.push(e as u32);
-                red_len += len;
-            } else {
-                more.push((e as u32, len));
-                ink_len += len;
+            if clip(pa, pb, (vx0, vy0), (vx1, vy1)).is_some() {
+                others.push(e as u32);
             }
         }
-        // Lines without crossings take what the crossed ones leave, at least a quarter.
-        let room = (budget - red_len).max(budget / 4.0);
-        let mut used = 0.0;
-        for (e, len) in more {
-            if used >= room {
-                break;
+        if scanned < self.ends.len() || others.len() > MAX_LINES {
+            let weight = self.ends.len() as f64 / scanned as f64;
+            let (textured_red, textured_ink) = self.shade(v, t, c, &others, weight);
+            red.extend(textured_red);
+            ink.extend(textured_ink);
+        } else {
+            for &e in &others {
+                if self.now.cross[e as usize] > 0 { red.push(e) } else { ink.push(e) }
             }
-            used += len;
-            ink.push(e);
         }
         let width = if red.len() + ink.len() > 150 { 0.0 } else { (2.0 / s).max(0.02) };
         for (ids, colour) in [(ink, t.ink), (red, t.err)] {
@@ -930,10 +1026,11 @@ impl Rules for Tangle {
     }
 }
 
-/// Length of the part of segment ab inside the rectangle from `lo` to `hi`.
-fn inside(a: Pt, b: Pt, lo: Pt, hi: Pt) -> f64 {
+/// The part of segment ab inside the rectangle from `lo` to `hi`, as the
+/// fractions of the way from a to b where it begins and ends.
+fn clip(a: Pt, b: Pt, lo: Pt, hi: Pt) -> Option<(f64, f64)> {
     if a.0.max(b.0) < lo.0 || a.0.min(b.0) > hi.0 || a.1.max(b.1) < lo.1 || a.1.min(b.1) > hi.1 {
-        return 0.0;
+        return None;
     }
     let (mut t0, mut t1) = (0.0f64, 1.0f64);
     for (p, q, l, h) in [(a.0, b.0, lo.0, hi.0), (a.1, b.1, lo.1, hi.1)] {
@@ -944,8 +1041,7 @@ fn inside(a: Pt, b: Pt, lo: Pt, hi: Pt) -> f64 {
             t1 = t1.min(u.max(v));
         }
     }
-    let (dx, dy) = ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
-    (t1 - t0).max(0.0) * (dx * dx + dy * dy).sqrt()
+    (t1 > t0).then_some((t0, t1))
 }
 
 #[cfg(test)]
@@ -1226,5 +1322,55 @@ mod tests {
         g.apply(mv);
         views(&g, "solved");
         moves(&mut g, "solved");
+    }
+
+    /// How dark the commands of a view of `px` pixels a side make it, on
+    /// average: rectangles and hairlines painted a pixel at a time.
+    fn darkness(g: &Tangle, px: usize) -> f64 {
+        let w = g.size().0;
+        let scale = px as f32 / w;
+        let mut c = Canvas::default();
+        g.draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: w, scale }, &Theme::LIGHT, &mut c);
+        let dark = |colour: f32| 1.0 - ((colour as u32 >> 8) & 255) as f64 / 255.0;
+        let mut shown = vec![0.0; px * px];
+        let at = |v: f32| ((v * scale).round().max(0.0) as usize).min(px);
+        let mut i = 0;
+        while i < c.cmds.len() {
+            let f = &c.cmds[i..];
+            match f[0] as u32 {
+                1 => {
+                    for y in at(f[2])..at(f[2] + f[4]) {
+                        shown[y * px + at(f[1])..y * px + at(f[1] + f[3])].fill(dark(f[5]));
+                    }
+                    i += 6;
+                }
+                2 => {
+                    let (x, y, dx, dy) = (f[1] * scale, f[2] * scale, (f[3] - f[1]) * scale, (f[4] - f[2]) * scale);
+                    let steps = dx.abs().max(dy.abs()).ceil().max(1.0);
+                    for k in 0..=steps as usize {
+                        let t = k as f32 / steps;
+                        let (x, y) = ((x + t * dx) as usize, (y + t * dy) as usize);
+                        shown[y.min(px - 1) * px + x.min(px - 1)] = dark(f[6]);
+                    }
+                    i += 7;
+                }
+                3 => i += 5,
+                op => panic!("command {op}"),
+            }
+        }
+        shown.iter().sum::<f64>() / shown.len() as f64
+    }
+
+    #[test]
+    fn more_lines_are_darker() {
+        let shades: Vec<f64> = [1000, 5000, 20000]
+            .into_iter()
+            .map(|n| {
+                let (ends, sol, order) = make(n, "ink");
+                darkness(&Tangle::new(ends, &sol, &order), 2000)
+            })
+            .collect();
+        println!("darkness at 1000, 5000, 20000 points: {shades:.3?}");
+        assert!(shades[0] + 0.05 < shades[1] && shades[1] + 0.02 < shades[2], "{shades:?}");
     }
 }
