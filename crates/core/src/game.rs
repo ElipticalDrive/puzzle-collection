@@ -50,6 +50,17 @@ pub enum Act<M> {
     Move(M),
 }
 
+impl<M> Act<M> {
+    /// This, but if nothing happened and `changed` says the display did after
+    /// all, a redraw.
+    pub fn or_redraw(self, changed: bool) -> Act<M> {
+        match self {
+            Act::None if changed => Act::Redraw,
+            act => act,
+        }
+    }
+}
+
 /// An entry in the client's toolbar (a colour, a digit, an eraser).
 pub struct Tool {
     pub label: String,

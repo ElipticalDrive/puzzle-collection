@@ -2,7 +2,8 @@
 //! covered the moment it is registered in `puzzles::all`.
 
 use efpc_core::{
-    Button, Canvas, Command, Input, Params, Play, Rng, Saved, Theme, View, catalog_json, find, generate, load, puzzles,
+    Button, Canvas, Command, Input, Params, Play, Rng, Saved, Theme, View, catalog_json, find, generate, key, load,
+    puzzles,
 };
 
 fn snapshot(game: &dyn efpc_core::Game) -> (Vec<u32>, Vec<u8>) {
@@ -189,6 +190,9 @@ fn random_play_is_reversible() {
         if tools > 0 {
             game.set_tool(start_tool);
         }
+        // A keyboard cursor is hidden by a press beside the board.
+        game.input(&Input::Down { x: -9.0, y: -9.0, button: Button::Middle });
+        game.input(&Input::Up { x: -9.0, y: -9.0, button: Button::Middle });
         assert_eq!(snapshot(&*game), start, "{ctx}: undoing everything did not restore the start");
         assert!(!game.solved(), "{ctx}");
     }
@@ -310,6 +314,46 @@ fn saved_games_resume_as_they_were_left() {
                 assert_eq!(face(&back), face(&play), "{ctx}: after every {command:?}");
             }
         }
+    }
+}
+
+/// The puzzles with the shared keyboard cursor (`efpc_core::Cursor`).
+const WITH_CURSOR: [&str; 3] = ["akari", "binairo", "lights"];
+
+/// The cursor is something to look at: it shows on a key, hides on a press,
+/// is nothing to undo, and a game played with it is saved like any other.
+#[test]
+fn the_keyboard_cursor_is_not_part_of_the_game() {
+    for id in WITH_CURSOR {
+        let desc = generate(id, "", "cursor").unwrap();
+        let mut play = Play::new(id, "", "cursor", &desc).unwrap();
+        let start = snapshot(play.game());
+        assert!(play.input(&Input::Key(key::RIGHT)), "{id}");
+        let shown = snapshot(play.game());
+        assert_ne!(shown, start, "{id}: no cursor");
+        assert!(play.input(&Input::Key(key::RIGHT)), "{id}");
+        assert_ne!(snapshot(play.game()), shown, "{id}: the cursor did not move");
+        assert!(!play.game().can_undo() && play.game().epoch() == 0, "{id}: moving the cursor is a move");
+
+        // Over the whole board, with both keys on every cell.
+        let (w, h) = play.game().size();
+        for step in 0..(w * h) as usize {
+            for code in [key::ENTER, 'x' as u32] {
+                play.input(&Input::Key(code));
+            }
+            let along = if (step / w as usize).is_multiple_of(2) { key::RIGHT } else { key::LEFT };
+            play.input(&Input::Key(if step % w as usize == w as usize - 1 { key::DOWN } else { along }));
+        }
+        assert!(play.game().can_undo(), "{id}: keys play nothing");
+        let back = Saved::parse(&play.save()).unwrap().resume(&desc).unwrap();
+        assert_eq!(face(&back), face(&play), "{id}: resumed");
+        assert_eq!(back.save(), play.save(), "{id}: saved again");
+
+        // Undoing leaves the cursor where it is; a press beside the board hides it.
+        while play.command(Command::Undo) {}
+        assert_ne!(snapshot(play.game()), start, "{id}: undo hid the cursor");
+        assert!(play.input(&Input::Down { x: -3.0, y: -3.0, button: Button::Left }), "{id}: nothing to redraw");
+        assert_eq!(snapshot(play.game()), start, "{id}: the press did not hide the cursor");
     }
 }
 

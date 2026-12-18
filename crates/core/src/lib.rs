@@ -14,6 +14,7 @@
 //! its menus from [`catalog_json`] and draws whatever the puzzle emits.
 
 pub mod codec;
+pub mod cursor;
 pub mod draw;
 pub mod game;
 pub mod icons;
@@ -25,6 +26,7 @@ pub mod tiles;
 mod work;
 
 pub use codec::{Reader, Writer};
+pub use cursor::{Cursor, Keyed};
 pub use draw::{Canvas, PALETTE, Theme, View};
 pub use game::{Act, Button, Game, Input, Puzzle, Rules, Session, Tool, key};
 pub use params::{Kind, ParamSpec, Params};

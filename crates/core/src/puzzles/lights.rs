@@ -13,8 +13,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Theme, View, Writer,
 };
 
 pub struct Lights;
@@ -39,7 +39,7 @@ impl Puzzle for Lights {
     fn help(&self) -> &'static str {
         "Click a cell (left or right button, or tap) to press it: it and the cells above, below, left and right \
          of it change between lit and unlit. Switch all lights off. Several pressings can win; Solve shows one. \
-         A board of a single cell is made two cells wide."
+         A board of a single cell is made two cells wide. Keys: the arrows move a frame, Enter presses its cell."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -150,6 +150,7 @@ struct LightsGame {
     presses: usize,
     /// The cell of the last move, if that was a single press, for the animation.
     pressed: Option<u32>,
+    cursor: Cursor,
 }
 
 /// The cells that pressing `c` flips: itself and its neighbours on the board.
@@ -184,7 +185,7 @@ impl LightsGame {
             return Err("puzzle description is corrupt".into());
         }
         let on = lit.iter().filter(|&&l| l != 0).count();
-        Ok(LightsGame { w, h, lit, todo, on, presses: 0, pressed: None })
+        Ok(LightsGame { w, h, lit, todo, on, presses: 0, pressed: None, cursor: Cursor::new(w, h) })
     }
 
     fn flip(&mut self, i: usize) {
@@ -197,6 +198,13 @@ impl LightsGame {
             self.flip(i);
         }
         self.todo[c] ^= 1;
+    }
+
+    fn click(&self, i: usize, button: Button) -> Act<LightsMove> {
+        match button {
+            Button::Left | Button::Right => Act::Move(LightsMove::Press(i as u32, false)),
+            Button::Middle => Act::None,
+        }
     }
 
     fn count(&mut self, k: usize, back: bool) {
@@ -238,6 +246,7 @@ impl LightsGame {
         } else {
             c.frame(t, w, h);
         }
+        self.cursor.draw(v, t, c);
     }
 }
 
@@ -250,9 +259,15 @@ impl Rules for LightsGame {
 
     fn input(&mut self, input: &Input) -> Act<LightsMove> {
         match *input {
-            Input::Down { x, y, button: Button::Left | Button::Right } => match cell_at(x, y, self.w, self.h) {
-                Some(c) => Act::Move(LightsMove::Press(c as u32, false)),
-                None => Act::None,
+            Input::Down { x, y, button } => {
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                cell.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
+            }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
             },
             _ => Act::None,
         }
@@ -312,11 +327,21 @@ impl Rules for LightsGame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{generate, load};
+    use crate::cursor::press_at;
+    use crate::{generate, key, load};
 
     fn blank(w: usize, h: usize) -> LightsGame {
         let n = w * h;
-        LightsGame { w, h, lit: vec![0; n], todo: vec![0; n], on: 0, presses: 0, pressed: None }
+        LightsGame {
+            w,
+            h,
+            lit: vec![0; n],
+            todo: vec![0; n],
+            on: 0,
+            presses: 0,
+            pressed: None,
+            cursor: Cursor::new(w, h),
+        }
     }
 
     fn lit_cells(g: &LightsGame) -> Vec<usize> {
@@ -364,6 +389,20 @@ mod tests {
             }
             assert!(game.solved(), "{params}");
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = generate("lights", "w=7,h=5", "keys").unwrap();
+        let g = LightsGame::parse(&desc).unwrap();
+        let mut game = load("lights", &desc).unwrap();
+        game.input(&Input::Key(key::UP));
+        let mut at = 0;
+        for i in (0..g.todo.len()).filter(|&i| g.todo[i] != 0) {
+            assert!(!game.solved());
+            press_at(&mut *game, g.w, &mut at, i, key::ENTER);
+        }
+        assert!(game.solved());
     }
 
     #[test]

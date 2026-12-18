@@ -21,8 +21,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Theme, View, Writer,
 };
 use std::cell::Cell;
 
@@ -56,7 +56,7 @@ impl Puzzle for Binairo {
     }
     fn help(&self) -> &'static str {
         "Left click a cell to cycle empty, first colour, second colour; right click cycles the other way; drag \
-         to paint the state the first cell took. Fixed cells (with a dot) cannot change. No three cells in a \
+         to paint the state the first cell took. Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. Fixed cells (with a dot) cannot change. No three cells in a \
          row or column may share a colour, and every row and column holds as many of each colour. With \
          \"All lines different\" no two rows and no two columns may be alike. Mistakes (triples, a colour used \
          too often in a line) are shown in red. Sizes are made even. Up to about 8000 cells (90x90) the clues are chosen so \
@@ -779,6 +779,7 @@ struct BinairoGame {
     version: u64,
     dup: Cell<Option<(u64, bool)>>,
     paint: Option<u8>,
+    cursor: Cursor,
 }
 
 impl BinairoGame {
@@ -799,6 +800,7 @@ impl BinairoGame {
             version: 0,
             dup: Cell::new(None),
             paint: None,
+            cursor: Cursor::new(w, h),
         };
         g.recount();
         g
@@ -899,6 +901,18 @@ impl BinairoGame {
         self.empty == 0 && self.triples == 0 && self.over == 0
     }
 
+    fn click(&self, i: usize, button: Button) -> Act<BinairoMove> {
+        let by = match button {
+            Button::Left => 1,
+            Button::Right => 2,
+            Button::Middle => return Act::None,
+        };
+        if self.given[i] != 0 {
+            return Act::None;
+        }
+        Act::Move(BinairoMove::Set(i as u32, (self.cur[i] + by) % 3))
+    }
+
     fn flat(&self, t: &Theme, x: usize, y: usize, check: bool) -> u32 {
         match self.cur[y * self.w + x] {
             0 => t.cell,
@@ -922,17 +936,21 @@ impl Rules for BinairoGame {
 
     fn input(&mut self, input: &Input) -> Act<BinairoMove> {
         match *input {
-            Input::Down { x, y, button } if button != Button::Middle => {
+            Input::Down { x, y, button } => {
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
                 self.paint = None;
-                let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                if self.given[i] != 0 {
-                    return Act::None;
+                let act = cell.map_or(Act::None, |i| self.click(i, button));
+                if let Act::Move(BinairoMove::Set(_, s)) = act {
+                    self.paint = Some(s);
                 }
-                let cur = self.cur[i];
-                let s = if button == Button::Left { (cur + 1) % 3 } else { (cur + 2) % 3 };
-                self.paint = Some(s);
-                Act::Move(BinairoMove::Set(i as u32, s))
+                act.or_redraw(hidden)
             }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             Input::Drag { x, y, .. } => {
                 let (Some(p), Some(i)) = (self.paint, cell_at(x, y, self.w, self.h)) else { return Act::None };
                 if self.given[i] != 0 || self.cur[i] == p {
@@ -944,7 +962,6 @@ impl Rules for BinairoGame {
                 self.paint = None;
                 Act::None
             }
-            _ => Act::None,
         }
     }
 
@@ -1045,13 +1062,15 @@ impl Rules for BinairoGame {
         } else {
             c.frame(t, w, h);
         }
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{generate, load};
+    use crate::cursor::press_at;
+    use crate::{generate, key, load};
 
     /// Count the grids (at most 2) that fit the clues, by plain backtracking
     /// over whole rows. Independent of the solver.
@@ -1183,6 +1202,21 @@ mod tests {
             assert!(game.undo());
             assert!(!game.solved());
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = generate("binairo", "w=8,h=6", "keys").unwrap();
+        let g = parts(&desc);
+        let mut game = load("binairo", &desc).unwrap();
+        game.input(&Input::Key(key::DOWN));
+        let mut at = 0;
+        for i in (0..g.w * g.h).filter(|&i| g.given[i] == 0) {
+            assert!(!game.solved());
+            // The right click goes backwards: once from empty is the second colour.
+            press_at(&mut *game, g.w, &mut at, i, if g.sol[i] == 1 { key::ENTER } else { 'x' as u32 });
+        }
+        assert!(game.solved());
     }
 
     #[test]

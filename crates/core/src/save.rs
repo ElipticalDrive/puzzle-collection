@@ -18,7 +18,8 @@
 //! ```text
 //! 1xxxxxxx dy       pointer dragged by x - 64, dy steps
 //! 0..=3             undo, redo, restart, solve
-//! 4 tool, 5 key     a tool chosen, a key (var)
+//! 4 tool, 7 key     a tool chosen, a key the game took (var)
+//! 5 key             before 7: any key, also one the game had no use for
 //! 6 f32             the scale the board is drawn at, when a press finds it changed
 //! 8 + b dx dy       button b pressed
 //! 12 + b dx dy      dragged, when the short form cannot say it
@@ -41,8 +42,41 @@ const STEPS: f32 = 64.0;
 const FAR: i64 = 1 << 30;
 
 const TOOL: u8 = 4;
-const KEY: u8 = 5;
+const OLD_KEY: u8 = 5;
+const KEY: u8 = 7;
 const SCALE: u8 = 6;
+
+/// The puzzles that took keys when [`OLD_KEY`] was written. What the others
+/// ignored then must not act now that they take keys too. Never add to this.
+const TOOK_OLD_KEYS: [&str; 26] = [
+    "aquarium",
+    "battleships",
+    "boxpusher",
+    "calcudoku",
+    "codebreaker",
+    "cube",
+    "fillomino",
+    "flood",
+    "futoshiki",
+    "gems",
+    "grouptable",
+    "hanoi",
+    "haunted",
+    "kakuro",
+    "killer",
+    "knightstour",
+    "map",
+    "numberpath",
+    "raydeduction",
+    "ripple",
+    "skyscrapers",
+    "slidepipes",
+    "sliding",
+    "sudoku",
+    "suguru",
+    "thermometers",
+];
+
 const DOWN: u8 = 8;
 const DRAG: u8 = 12;
 const UP: u8 = 16;
@@ -142,9 +176,14 @@ impl Play {
     pub fn input(&mut self, input: &Input) -> bool {
         let exact = match *input {
             Input::Key(code) => {
-                self.journal.u8(KEY);
-                self.journal.var(code as u64);
-                Input::Key(code)
+                // A key the puzzle has no use for is not written down, so that
+                // it may get one later without changing what was played.
+                let changed = self.game.input(input);
+                if changed {
+                    self.journal.u8(KEY);
+                    self.journal.var(code as u64);
+                }
+                return changed;
             }
             Input::Down { x, y, button } => {
                 if self.scale.to_bits() != self.noted_scale.to_bits() {
@@ -258,9 +297,11 @@ impl Play {
             }
             match op {
                 TOOL => self.set_tool(r.range(0, u32::MAX as usize).map_err(|_| CORRUPT)?),
-                KEY => {
+                KEY | OLD_KEY => {
                     let code = r.range(0, u32::MAX as usize).map_err(|_| CORRUPT)?;
-                    self.input(&Input::Key(code as u32));
+                    if op == KEY || TOOK_OLD_KEYS.contains(&self.id.as_str()) {
+                        self.input(&Input::Key(code as u32));
+                    }
                 }
                 SCALE => self.set_scale(f32::from_bits(u32::from_le_bytes(four(&mut r)?))),
                 _ => {
@@ -353,5 +394,44 @@ impl<'a> Saved<'a> {
             play.input(&Input::Up { x, y, button });
         }
         Ok(play)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{generate, key};
+
+    #[test]
+    fn keys_ignored_when_they_were_pressed_stay_ignored() {
+        // As written when Lights Off took no keys: a press, then arrows and Enter.
+        for (id, acts) in [("lights", false), ("flood", true)] {
+            let desc = generate(id, "", "old").unwrap();
+            let mut play = Play::new(id, "", "old", &desc).unwrap();
+            play.input(&Input::Down { x: 0.5, y: 0.5, button: Button::Left });
+            play.input(&Input::Up { x: 0.5, y: 0.5, button: Button::Left });
+            let moves = play.game().epoch();
+            let codes = [key::RIGHT, key::ENTER, key::ENTER, '1' as u32, '2' as u32, '3' as u32];
+            for code in codes {
+                play.journal.u8(OLD_KEY);
+                play.journal.var(code as u64);
+            }
+            let mut back = Play::new(id, "", "old", &desc).unwrap();
+            back.replay(&play.journal.0).unwrap();
+            assert_eq!(back.game().epoch() > moves, acts, "{id}");
+            if !acts {
+                assert_eq!(Saved::parse(&play.save()).unwrap().resume(&desc).unwrap().game().epoch(), moves);
+            }
+        }
+    }
+
+    #[test]
+    fn only_keys_the_game_takes_are_written() {
+        let desc = generate("lights", "", "a").unwrap();
+        let mut play = Play::new("lights", "", "a", &desc).unwrap();
+        assert!(!play.input(&Input::Key('5' as u32)));
+        assert_eq!(play.journal_len(), 0);
+        assert!(play.input(&Input::Key(key::RIGHT)));
+        assert_eq!(play.journal_len(), 2);
     }
 }

@@ -44,7 +44,8 @@ Pipes for an example.
 4. **Undo is exact.** After undoing everything, `draw` must emit exactly
    what it did at the start. Selection or cursor state that is not part of a
    move is fine as long as it is not drawn differently after a full undo
-   (the harness restores the tool before comparing).
+   (the harness restores the tool and presses beside the board before
+   comparing).
 5. **Drawing costs what is on screen.** Use `view.cells(w, h)` for the
    visible range and stride. With stride 1 draw cells properly; with a
    larger stride draw one flat rectangle per sample and skip all detail
@@ -76,8 +77,45 @@ Pipes for an example.
   `tools` so they work by mouse and touch, and accept digit keys too.
 - Keys arrive as Unicode code points, or the constants in `efpc_core::key`
   for arrows, Backspace and Enter. Space never arrives (the page uses it).
-- Return `Act::None` for input that does nothing, `Act::Redraw` when only
+- Every puzzle can be played with keys alone; see "The keyboard cursor".
+- Return `Act::None` for input that does nothing (a key is then not saved), `Act::Redraw` when only
   display state changed, `Act::Move` otherwise.
+
+## The keyboard cursor
+
+A puzzle played by clicking cells gets the shared `Cursor` (`cursor.rs`): the
+arrows move a frame, Enter is the left click on its cell, X the right click.
+The first key only shows it, a pointer press hides it. It is not part of any
+move: `apply`, undo and `solve_move` leave it alone. Space stays the page's.
+
+1. Field `cursor: Cursor`, made in `load` with `Cursor::new(w, h)`; add
+   `.wrapping(true)` if the board's edges join, `.corner(1.0, 1.0)` if the
+   grid begins there and not at (0, 0).
+2. Move what a press does to a cell into `fn click(&mut self, i, button) ->
+   Act<Move>`, with no change for the pointer. What only a drag needs (the
+   colour being painted) stays in the `Input::Down` arm.
+3. In `input`:
+
+   ```rust
+   Input::Down { x, y, button } => {
+       let cell = cell_at(x, y, self.w, self.h);
+       let hidden = self.cursor.pointer(cell);
+       cell.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
+   }
+   Input::Key(code) => match self.cursor.key(code) {
+       Keyed::Press(i, button) => self.click(i, button),
+       Keyed::Moved => Act::Redraw,
+       Keyed::Nothing => Act::None, // or the puzzle's own keys: digits, ...
+   },
+   ```
+
+   Every other way out of the `Down` arm ends in `.or_redraw(hidden)` too.
+4. Last in `draw` (in `paint`, if `draw_anim` shares it), at every stride:
+   `self.cursor.draw(view, theme, canvas)`.
+5. In `help`: "Keys: the arrows move a frame, Enter clicks its cell, X
+   right-clicks it." Leave out X if the right click does the same as the left.
+6. Tests: the id in `WITH_CURSOR` in `crates/core/tests/all_puzzles.rs`, and
+   `keys_alone_win` in your file with `cursor::press_at` (see `akari.rs`).
 
 ## Animating a move
 

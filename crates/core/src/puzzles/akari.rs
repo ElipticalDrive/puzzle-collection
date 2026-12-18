@@ -16,8 +16,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Theme, View, Writer,
 };
 
 pub struct Akari;
@@ -54,6 +54,7 @@ impl Puzzle for Akari {
     }
     fn help(&self) -> &'static str {
         "Left-click a white cell to place or remove a lamp; right-click to mark or unmark a cell as having no lamp. \
+         Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. \
          A lamp lights its row and column up to the next black cell. Lamps may not light each other (they turn red), \
          and a numbered black cell needs exactly that many lamps among its four neighbours. \
          Up to about 2500 cells the solution is unique and can be deduced (not always on very narrow boards); larger boards keep every number \
@@ -144,6 +145,7 @@ impl Puzzle for Akari {
             bad: 0,
             open: 0,
             unique,
+            cursor: Cursor::new(w, h),
         };
         game.recount();
         if !game.solved() {
@@ -523,6 +525,7 @@ struct AkariGame {
     /// Numbers not met.
     open: usize,
     unique: bool,
+    cursor: Cursor,
 }
 
 enum AkariMove {
@@ -531,6 +534,19 @@ enum AkariMove {
 }
 
 impl AkariGame {
+    fn click(&self, i: usize, button: Button) -> Act<AkariMove> {
+        if self.kind[i] != WHITE {
+            return Act::None;
+        }
+        let target = match button {
+            Button::Left => 1,
+            Button::Right => 2,
+            Button::Middle => return Act::None,
+        };
+        let new = if self.mark[i] == target { 0 } else { target };
+        Act::Move(AkariMove::Set(i as u32, new))
+    }
+
     fn recount(&mut self) {
         let (w, h) = (self.w, self.h);
         self.lit.iter_mut().for_each(|v| *v = 0);
@@ -669,18 +685,19 @@ impl Rules for AkariGame {
     }
 
     fn input(&mut self, input: &Input) -> Act<AkariMove> {
-        let Input::Down { x, y, button } = *input else { return Act::None };
-        let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-        if self.kind[i] != WHITE {
-            return Act::None;
+        match *input {
+            Input::Down { x, y, button } => {
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                cell.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
+            }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
+            _ => Act::None,
         }
-        let target = match button {
-            Button::Left => 1,
-            Button::Right => 2,
-            Button::Middle => return Act::None,
-        };
-        let new = if self.mark[i] == target { 0 } else { target };
-        Act::Move(AkariMove::Set(i as u32, new))
     }
 
     fn apply(&mut self, mv: AkariMove) -> AkariMove {
@@ -789,12 +806,15 @@ impl Rules for AkariGame {
             }
         }
         c.frame(t, w, h);
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
 
     fn make(w: usize, h: usize, pct: usize, seed: u64) -> (Vec<u8>, Parsed) {
         let p = Params::parse(&SPEC, &format!("w={w},h={h},black={pct}")).unwrap();
@@ -952,6 +972,19 @@ mod tests {
         assert!(game.solved(), "{}", game.status());
         click(&mut game, lamps[0] % w, lamps[0] / w, Button::Left);
         assert!(!game.solved());
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let (desc, (w, _, _, kind, lamp)) = make(8, 6, 20, 3);
+        let mut game = crate::load("akari", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for i in (0..lamp.len()).filter(|&i| kind[i] == WHITE) {
+            assert!(!game.solved() || !lamp[i]);
+            press_at(&mut *game, w, &mut at, i, if lamp[i] { key::ENTER } else { 'x' as u32 });
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
