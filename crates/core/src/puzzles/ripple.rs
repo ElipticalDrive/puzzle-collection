@@ -25,7 +25,9 @@ const MIN_SIDE: usize = 2;
 const MAX_SIDE: usize = 2000;
 /// Cells at most: generating takes about 12 s natively there.
 const MAX_AREA: usize = 500_000;
-const MIN_K: usize = 3;
+/// Rooms of at most 3 leave almost nothing to find: the numbers 1 to 3 pack so
+/// tightly that the rooms decide them and boards have next to no givens.
+const MIN_K: usize = 4;
 const MAX_K: usize = 9;
 /// Up to this many cells, givens are thinned out one by one.
 const PRUNE_LIMIT: usize = 2500;
@@ -1065,7 +1067,7 @@ mod tests {
 
     #[test]
     fn generated_boards_obey_the_rules() {
-        for (w, h, k) in [(3, 3, 9), (6, 6, 5), (10, 10, 6), (20, 15, 3), (30, 30, 9), (60, 50, 5)] {
+        for (w, h, k) in [(3, 3, 9), (6, 6, 5), (10, 10, 6), (20, 15, 4), (30, 30, 9), (60, 50, 5)] {
             for seed in 0..4 {
                 let (rooms, sol, given) = make(w, h, k, seed);
                 obeys(w, h, k, &rooms, &sol);
@@ -1085,7 +1087,7 @@ mod tests {
                     let mut m = Maker {
                         w,
                         h,
-                        k: 3,
+                        k: MIN_K,
                         of: vec![NONE; n],
                         val: vec![0; n],
                         rooms: Vec::new(),
@@ -1159,5 +1161,31 @@ mod tests {
         );
         obeys(600, 400, 5, &rooms, &sol);
         assert!(Solver::new(600, 400, &rooms).unique(&sol, &given, 0));
+    }
+
+    /// Seeds and saves of boards with k of 4 or more keep their boards: the
+    /// hashes were recorded while the smallest k was 3.
+    #[test]
+    fn fixed_seeds_give_the_same_boards() {
+        for (params, seed, want) in [
+            ("w=8,h=8,k=4", "a", 0x087c1be644b7429b),
+            ("w=30,h=20,k=4", "b", 0x061d8bd466d92c53),
+            ("w=10,h=10,k=6", "c", 0x0edc71edc2c420d1),
+            ("w=60,h=50,k=5", "d", 0x4f80c8d99a8d2d17),
+            ("w=12,h=9,k=9", "e", 0x94c1fea921b99050),
+        ] {
+            let desc = crate::generate("ripple", params, seed).unwrap();
+            let hash = desc.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+            assert_eq!(hash, want, "{params} {seed}");
+        }
+    }
+
+    /// A link made when k could be 3 opens as the k=4 board of its seed.
+    #[test]
+    fn a_link_with_k_3_opens_with_4() {
+        assert_eq!(crate::normalize("ripple", "w=8,h=8,k=3").unwrap(), "w=8,h=8,k=4");
+        let old = crate::generate("ripple", "w=8,h=8,k=3", "a").unwrap();
+        assert_eq!(old, crate::generate("ripple", "w=8,h=8,k=4", "a").unwrap());
+        assert!(crate::load("ripple", &old).is_ok());
     }
 }
