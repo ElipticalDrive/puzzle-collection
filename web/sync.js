@@ -11,7 +11,7 @@
 //   neither          both were played: the later one wins, the other is kept
 //                    beside it (id + OTHER) for "Restore the other version"
 
-import { OTHER, dropSave, getSave, putSave, savedIds } from './saves.js';
+import { OTHER, aside, dropSave, getSave, putSave, savedIds } from './saves.js';
 
 const $ = (id) => document.getElementById(id);
 const SYNCED = 'efpc.synced';
@@ -84,8 +84,7 @@ async function recordOf(id, response) {
 
 // --------------------------------------------------------------- settling
 
-/** A record as the other version of its kind (which is never listed as unfinished), and back. */
-const aside = ({ open, ...record }, from) => ({ ...record, id: record.id + OTHER, wasOpen: open, from });
+/** The other version (saves.js, `aside`) as the game of its kind again. */
 function restored({ wasOpen, from, ...record }, id, at) {
   const back = { ...record, id, at };
   if (wasOpen) back.open = 1;
@@ -249,9 +248,11 @@ export async function showVersions(id) {
   $('versions').hidden = !other;
   $('versions').dataset.id = id;
   if (!other) return;
-  $('versions-text').textContent = other.from === 'server'
-    ? 'This game was also played on another device. That version is kept.'
-    : 'This is the later version, from another device. The one played here is kept.';
+  $('versions-text').textContent = {
+    server: 'This game was also played on another device. That version is kept.',
+    here: 'This is the later version, from another device. The one played here is kept.',
+    before: 'Another game of this puzzle was not finished in this browser. It is kept.',
+  }[other.from];
 }
 
 /** The two versions change places. The one brought back counts as the latest, on every device. */
@@ -262,7 +263,7 @@ async function swapVersions() {
     await page.leave();
     const [mine, other] = [await getSave(id), await getSave(id + OTHER)];
     if (mine && other) {
-      const from = other.from === 'server' ? 'here' : 'server';
+      const from = { server: 'here', here: 'server', before: 'before' }[other.from];
       const back = restored(other, id, Math.max(Date.now(), mine.at + 1, other.at + 1));
       if (await putSave(back, aside(mine, from))) await saved(back, false);
     }

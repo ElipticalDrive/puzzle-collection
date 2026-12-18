@@ -4,7 +4,7 @@
 import { loadEngine } from './engine.js';
 import { paint, css } from './paint.js';
 import { Icons } from './icons.js';
-import { KEEP_DESC, putSave, putView, unfinished } from './saves.js';
+import { KEEP_DESC, firstOf, keepPending, putSave, putView, unfinished } from './saves.js';
 import { initSync, latest, saved as sendSave, showVersions } from './sync.js';
 
 const $ = (id) => document.getElementById(id);
@@ -544,8 +544,8 @@ async function show(game, record) {
 
   current = game;
   current.desc = desc.length <= KEEP_DESC ? desc : undefined;
-  // What is saved of this game: how long its journal was then, when that was, and the camera.
-  current.saved = { journal: engine.journalLen(), at: record?.at ?? null, view: JSON.stringify(record?.view ?? null) };
+  // What is saved of this game: how long its journal was then, when that was and the first time, and the camera.
+  current.saved = { journal: engine.journalLen(), at: record?.at ?? null, first: record ? firstOf(record) : null, view: JSON.stringify(record?.view ?? null) };
   motion = null;
   seenEpoch = engine.epoch();
   store.set(`efpc.params.${puzzle.id}`, game.params);
@@ -582,10 +582,11 @@ function saveNow() {
     // Later than the save it goes on from, also where that came from a device whose clock is ahead.
     const at = Math.max(Date.now(), (saved.at ?? 0) + 1);
     const solved = engine.flags().solved;
-    const record = { id: puzzle.id, save: engine.save(), at, view: camera };
+    const first = saved.first ?? at;
+    const record = { id: puzzle.id, save: engine.save(), at, first, view: camera };
     if (desc) record.desc = desc;
     if (!solved) record.open = 1;
-    current.saved = { journal, at, view: seen };
+    current.saved = { journal, at, first, view: seen };
     return putSave(record).then((kept) => {
       if (!kept) return;
       markUnfinished(puzzle.id, !solved);
@@ -608,9 +609,15 @@ function saveSoon() {
   }
 }
 
+/** The page is out of sight, perhaps for good. */
+function saveLeaving() {
+  saveNow();
+  keepPending();
+}
+
 // Either may be the last the page hears before it is gone.
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
-window.addEventListener('pagehide', saveNow);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveLeaving(); });
+window.addEventListener('pagehide', saveLeaving);
 
 /** What sync.js asks of the page. */
 const forSync = {

@@ -1,10 +1,16 @@
 // Saved games in the browser, one per kind of puzzle: in IndexedDB, or in
 // localStorage where there is none. A record is
-//   { id, save, desc, open, at, view }
+//   { id, save, desc, open, at, first, view }
 // `save` the engine's bytes, `desc` the puzzle's description if it is small
 // enough to keep (it can always be generated again), `open` 1 while unsolved
 // (absent once solved, so the index of that name lists the unfinished),
-// `at` the time of the last move, `view` the camera.
+// `at` the time of the last move, `first` that of the first save of the same
+// game (absent if it is `at`), `view` the camera.
+//
+// Records are also in localStorage for a while where there is IndexedDB: from a
+// visit on which it did not answer in time, and from a page that went away
+// before its put was done (such a put is often lost; localStorage is written at
+// once). The next look at the database moves them there (`adopt`).
 // Storage that fails is silent: every function then answers as if empty.
 
 const STORE = 'games';
@@ -13,8 +19,9 @@ const PREFIX = 'efpc.save.';
 export const OTHER = '~other';
 /** A description longer than this is not kept. */
 export const KEEP_DESC = 256 * 1024;
-/** A browser that does not answer in this time (ms) has no storage. */
-const PATIENCE = 3000;
+/** A browser that does not answer in this time (ms) has no database; one that had it before may be slow. */
+const PATIENCE = { unknown: 3000, known: 10000 };
+const KNOWN = 'efpc.database';
 
 function asked(request) {
   return new Promise((resolve, reject) => {
@@ -23,16 +30,19 @@ function asked(request) {
   });
 }
 
-function open() {
+async function open() {
+  const patience = localStorage.getItem(KNOWN) ? PATIENCE.known : PATIENCE.unknown;
   const request = indexedDB.open('efpc', 1);
   request.onupgradeneeded = () => {
     request.result.createObjectStore(STORE, { keyPath: 'id' }).createIndex('open', 'open');
   };
-  const late = new Promise((_, reject) => { setTimeout(reject, PATIENCE, new Error('no answer')); });
-  return Promise.race([asked(request), late]);
+  const late = new Promise((_, reject) => { setTimeout(reject, patience, new Error('no answer')); });
+  const db = await Promise.race([asked(request), late]);
+  try { localStorage.setItem(KNOWN, '1'); } catch { /* full: the database is there all the same */ }
+  return db;
 }
 
-/** The database, or null: use localStorage. */
+/** The database, or null: use localStorage, for the whole of this visit. */
 const database = (async () => {
   try { return await open(); } catch { return null; }
 })();
@@ -55,10 +65,61 @@ const local = {
   },
 };
 
+/** The time of the first save of a record's game: the same in two records if one goes on from the other. */
+export const firstOf = (record) => record.first ?? record.at;
+
+/**
+ * Move what localStorage holds of a kind to the database. Of two saves the later stays; the other is
+ * kept beside it if it is another game, unfinished: the player may never have been shown it.
+ */
+async function adopt(db, id) {
+  const ours = local.get(id);
+  // Another tab, or another call of this, may have been here.
+  if (!ours) return;
+  const change = db.transaction(STORE, 'readwrite');
+  const done = new Promise((resolve, reject) => {
+    change.oncomplete = resolve;
+    change.onabort = () => reject(change.error);
+  });
+  const games = change.objectStore(STORE);
+  const request = games.get(id);
+  request.onsuccess = () => {
+    const theirs = request.result;
+    if (theirs && (id.endsWith(OTHER) || theirs.at === ours.at)) return;
+    const [later, earlier] = theirs?.at > ours.at ? [theirs, ours] : [ours, theirs];
+    if (later === ours) games.put(ours);
+    if (earlier?.open && firstOf(earlier) !== firstOf(later)) games.put(aside(earlier, 'before'));
+  };
+  await done;
+  forgetLocal(ours);
+}
+
+/** Take a record out of localStorage, if it is still the one there. */
+function forgetLocal({ id, at }) {
+  try {
+    if (local.get(id)?.at === at) localStorage.removeItem(PREFIX + id);
+  } catch { /* looked at again next time */ }
+}
+
+/** The database with all that is saved in it, or null. */
+async function complete() {
+  const db = await database;
+  if (!db) return db;
+  let ids = [];
+  try { ids = local.ids(); } catch { /* no localStorage, then */ }
+  for (const id of ids) {
+    try { await adopt(db, id); } catch { /* next time */ }
+  }
+  return db;
+}
+
+/** A record as the other version of its kind, which is never listed as unfinished. `from`: see sync.js. */
+export const aside = ({ open, ...record }, from) => ({ ...record, id: record.id + OTHER, wasOpen: open, from });
+
 /** The saved game of this kind, or null. */
 export async function getSave(id) {
   try {
-    const db = await database;
+    const db = await complete();
     if (!db) return local.get(id);
     return await asked(db.transaction(STORE).objectStore(STORE).get(id)) ?? null;
   } catch {
@@ -66,8 +127,24 @@ export async function getSave(id) {
   }
 }
 
+/** By id, the records given to the database that it has not confirmed. */
+const pending = new Map();
+
+/** The page may be on its way out: write at once what the database may never finish. */
+export function keepPending() {
+  for (const record of pending.values()) {
+    try {
+      local.put(record);
+    } catch {
+      // No room. The description can be generated again.
+      try { local.put({ ...record, desc: undefined }); } catch { /* the database may still do it */ }
+    }
+  }
+}
+
 /** Keep games in place of those of their ids, all or none. Resolves to whether they are kept. */
 export async function putSave(...records) {
+  for (const record of records) pending.set(record.id, record);
   try {
     const db = await database;
     if (!db) {
@@ -76,14 +153,17 @@ export async function putSave(...records) {
     }
     const change = db.transaction(STORE, 'readwrite');
     for (const record of records) change.objectStore(STORE).put(record);
-    // The page may be on its way out: do not wait to be told the put is done.
     change.commit?.();
-    return await new Promise((resolve) => {
+    const kept = await new Promise((resolve) => {
       change.oncomplete = () => resolve(true);
       change.onabort = () => resolve(false);
     });
+    if (kept) records.forEach(forgetLocal);
+    return kept;
   } catch {
     return false;
+  } finally {
+    for (const record of records) if (pending.get(record.id) === record) pending.delete(record.id);
   }
 }
 
@@ -92,14 +172,14 @@ export async function dropSave(id) {
   try {
     const db = await database;
     if (db) await asked(db.transaction(STORE, 'readwrite').objectStore(STORE).delete(id));
-    else localStorage.removeItem(PREFIX + id);
+    localStorage.removeItem(PREFIX + id);
   } catch { /* then it stays */ }
 }
 
 /** The ids of the kinds that hold a game, solved or not. */
 export async function savedIds() {
   try {
-    const db = await database;
+    const db = await complete();
     const ids = db ? await asked(db.transaction(STORE).objectStore(STORE).getAllKeys()) : local.ids();
     return ids.filter((id) => !id.endsWith(OTHER));
   } catch {
@@ -127,7 +207,7 @@ export async function putView(id, at, view) {
 /** The ids of the kinds that hold an unfinished game. */
 export async function unfinished() {
   try {
-    const db = await database;
+    const db = await complete();
     if (!db) return local.unfinished();
     return await asked(db.transaction(STORE).objectStore(STORE).index('open').getAllKeys());
   } catch {

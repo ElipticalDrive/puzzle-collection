@@ -106,6 +106,13 @@ so following a link or looking at a new puzzle loses nothing. An address that
 names the saved puzzle, or only its kind, resumes it; no address, the game
 last on screen. Storage that fails is silent.
 
+A database write begun as the page goes is often lost, so what the database has
+not confirmed by then is also written to localStorage, which is done at once.
+The next look at the database moves it there, as it does with games saved on a
+visit on which the database did not answer in time. Of two saves of a kind the
+later counts; if the other is a different, unfinished game it is kept as "the
+other version".
+
 For a player who signed in, `sync.js` sends the same bytes to the server a few
 seconds after they are kept in the browser, and asks the server when a puzzle
 is opened (for 2.5 s at most). The browser's save counts while a request is

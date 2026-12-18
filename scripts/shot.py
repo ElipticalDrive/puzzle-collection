@@ -48,9 +48,14 @@ def main():
     ap.add_argument("--light", action="store_true")
     ap.add_argument("--dark", action="store_true")
     ap.add_argument("--size", default="1280x800")
-    ap.add_argument("--wait", type=int, default=4000, help="milliseconds to let the page run before the picture")
+    ap.add_argument("--wait", type=int,
+                    help="milliseconds to let the page run before the picture (4000; with `reload` 25000)")
     ap.add_argument("--query", default="", help="more of the address's query, e.g. shot=full")
     a = ap.parse_args()
+    if a.wait is None:
+        # This clock runs ahead of the browser's database: each of the two visits may wait for it in vain
+        # until the client's patience (web/saves.js) is at its end.
+        a.wait = 25000 if "reload" in a.query.split("&") else 4000
     SHOTS.mkdir(parents=True, exist_ok=True)
     r = subprocess.run(["cargo", "xtask", "web"], cwd=REPO, capture_output=True, text=True)
     if r.returncode:
