@@ -50,6 +50,8 @@ const TRIES: usize = 24;
 const STAGE_CAP: usize = 15_000;
 /// Width of the wall round the tray, in cells.
 const WALL: f32 = 0.35;
+/// How long a block takes to slide to its new place.
+const SLIDE_MS: u32 = 120;
 
 static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 4, MAX_SIDE as i64, 6),
@@ -90,6 +92,10 @@ impl Puzzle for SlidingBlocks {
             ("Lanes 12×12", "w=12,h=12,style=lanes,moves=20"),
             ("Lanes 40×30", "w=40,h=30,style=lanes,moves=10"),
         ]
+    }
+
+    fn animated(&self) -> bool {
+        true
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
@@ -824,6 +830,9 @@ struct Blocks {
     best: usize,
     moves: i64,
     grip: Option<Grip>,
+    /// The last move, for its animation: the block, where it was, and the
+    /// corner it turned on the way (one of the two ends if it went straight).
+    slid: Option<(usize, u16, u16)>,
 }
 
 enum BlockMove {
@@ -832,6 +841,9 @@ enum BlockMove {
         block: usize,
         to: u16,
         count: i64,
+        /// Whether to show it sliding: not while the pointer drags it, as it
+        /// is already where the player put it.
+        slide: bool,
     },
     All(Vec<u16>),
 }
@@ -885,7 +897,7 @@ impl Blocks {
         if end[0] != tray.goal {
             return Err(corrupt());
         }
-        Ok(Blocks { tray, grid, end, best, moves: 0, grip: None })
+        Ok(Blocks { tray, grid, end, best, moves: 0, grip: None, slid: None })
     }
 
     /// Let the held block follow the pointer as far as it is free.
@@ -921,7 +933,7 @@ impl Blocks {
         g.dragged = true;
         // The whole drag is one move, and none if it ends where it began.
         let count = (at != g.origin) as i64 - (p != g.origin) as i64;
-        Act::Move(BlockMove::Put { block: b, to: at, count })
+        Act::Move(BlockMove::Put { block: b, to: at, count, slide: false })
     }
 
     /// The only cell a block can go to, if there is exactly one.
@@ -934,6 +946,25 @@ impl Blocks {
         }
         let on = (0..4).filter_map(|d| self.tray.step(&self.grid, b, to, d)).any(|p| p != at);
         (!on).then_some(to)
+    }
+
+    /// Whether block `b` can slide from `at` straight along x, then along y,
+    /// to `to` (or y first, with `across` false); the corner it turns if so.
+    fn corner(&self, b: usize, mut at: u16, to: u16, across: bool) -> Option<u16> {
+        let w = self.tray.w as u16;
+        let turn = if across { at / w * w + to % w } else { to / w * w + at % w };
+        for end in [turn, to] {
+            while at != end {
+                let d = match (at % w == end % w, end > at) {
+                    (false, _) if end % w > at % w => 0,
+                    (false, _) => 2,
+                    (true, true) => 1,
+                    (true, false) => 3,
+                };
+                at = self.tray.step(&self.grid, b, at, d)?;
+            }
+        }
+        Some(turn)
     }
 
     fn colour(&self, v: u16, t: &Theme) -> u32 {
@@ -981,7 +1012,7 @@ impl Rules for Blocks {
                     && still
                     && let Some(to) = self.only_step(g.block)
                 {
-                    return Act::Move(BlockMove::Put { block: g.block, to, count: 1 });
+                    return Act::Move(BlockMove::Put { block: g.block, to, count: 1, slide: true });
                 }
                 act
             }
@@ -991,16 +1022,23 @@ impl Rules for Blocks {
 
     fn apply(&mut self, mv: BlockMove) -> BlockMove {
         match mv {
-            BlockMove::Put { block, to, count } => {
+            BlockMove::Put { block, to, count, slide } => {
+                // A way round more than one corner is shown as a straight line.
+                let at = self.tray.pos[block];
+                self.slid = slide.then(|| {
+                    let turn = self.corner(block, at, to, true).or_else(|| self.corner(block, at, to, false));
+                    (block, at, turn.unwrap_or(at))
+                });
                 let from = std::mem::replace(&mut self.tray.pos[block], to);
                 self.tray.cells(block, from).for_each(|c| self.grid[c] = FREE);
                 self.tray.cells(block, to).for_each(|c| self.grid[c] = block as u16 + 1);
                 self.moves += count;
-                BlockMove::Put { block, to: from, count: -count }
+                BlockMove::Put { block, to: from, count: -count, slide: true }
             }
             BlockMove::All(pos) => {
                 let old = std::mem::replace(&mut self.tray.pos, pos);
                 self.grid = self.tray.grid();
+                self.slid = None;
                 BlockMove::All(old)
             }
         }
@@ -1020,6 +1058,44 @@ impl Rules for Blocks {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c, 1.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.slid.is_some() { SLIDE_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, t);
+    }
+}
+
+impl Blocks {
+    /// The corner of block `b` in tray cells, `done` of the way through the
+    /// last move.
+    fn on_the_way(&self, b: usize, from: u16, turn: u16, done: f32) -> (f32, f32) {
+        let w = self.tray.w;
+        let xy = |p: u16| ((p as usize % w) as f32, (p as usize / w) as f32);
+        let (a, m, z) = (xy(from), xy(turn), xy(self.tray.pos[b]));
+        let length = |p: (f32, f32), q: (f32, f32)| (q.0 - p.0).hypot(q.1 - p.1);
+        let (first, second) = (length(a, m), length(m, z));
+        let gone = done * (first + second);
+        let (p, q, f) = if gone < first { (a, m, gone / first) } else { (m, z, (gone - first) / second.max(1.0)) };
+        (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f)
+    }
+
+    /// Block `b` with its corner at (`x`, `y`) on the canvas.
+    fn block(&self, b: usize, x: f32, y: f32, scale: f32, t: &Theme, c: &mut Canvas) {
+        let inset = if scale >= 5.0 { 0.06 } else { 0.0 };
+        let (bw, bh) = (self.tray.shape[b].0 as f32, self.tray.shape[b].1 as f32);
+        c.rect(x + inset, y + inset, bw - 2.0 * inset, bh - 2.0 * inset, self.colour(b as u16 + 1, t));
+        if b == 0 {
+            c.disc(x + bw / 2.0, y + bh / 2.0, 0.2, t.cell);
+        }
+    }
+
+    /// The tray with the last move `done` of the way through, 1 being at rest.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
         let (w, h) = (self.tray.w, self.tray.h);
         let (fw, fh) = (w as f32, h as f32);
         let inner = View { x0: v.x0 - WALL, y0: v.y0 - WALL, x1: v.x1 - WALL, y1: v.y1 - WALL, scale: v.scale };
@@ -1054,7 +1130,7 @@ impl Rules for Blocks {
                 c.line(WALL + x0 as f32, WALL + y as f32, WALL + x1 as f32, WALL + y as f32, 0.0, t.grid);
             }
         }
-        let inset = if v.scale >= 5.0 { 0.06 } else { 0.0 };
+        let moving = self.slid.filter(|_| done < 1.0);
         for y in y0..y1 {
             for x in x0..x1 {
                 let cell = self.grid[y * w + x];
@@ -1064,16 +1140,16 @@ impl Rules for Blocks {
                 let b = cell as usize - 1;
                 let (bx, by) = (self.tray.pos[b] as usize % w, self.tray.pos[b] as usize / w);
                 // Once per block, at its first cell in view.
-                if x != bx.max(x0) || y != by.max(y0) {
+                if x != bx.max(x0) || y != by.max(y0) || moving.is_some_and(|m| m.0 == b) {
                     continue;
                 }
-                let (bw, bh) = (self.tray.shape[b].0 as f32, self.tray.shape[b].1 as f32);
-                let (px, py) = (WALL + bx as f32, WALL + by as f32);
-                c.rect(px + inset, py + inset, bw - 2.0 * inset, bh - 2.0 * inset, self.colour(cell, t));
-                if b == 0 {
-                    c.disc(px + bw / 2.0, py + bh / 2.0, 0.2, t.cell);
-                }
+                self.block(b, WALL + bx as f32, WALL + by as f32, v.scale, t, c);
             }
+        }
+        // Drawn wherever it is: its new place may be just out of view.
+        if let Some((b, from, turn)) = moving {
+            let (x, y) = self.on_the_way(b, from, turn, done);
+            self.block(b, WALL + x, WALL + y, v.scale, t, c);
         }
         if !self.tray.lanes {
             let (x, y, width) = (WALL + gx, WALL + gy, 0.1);
@@ -1284,6 +1360,42 @@ mod tests {
         assert!(drag(&mut g, (0.5, 1.5), (9.0, 1.5)));
         assert!(g.solved());
         assert_eq!(g.status(), "3 moves (shortest known 3)");
+    }
+
+    #[test]
+    fn a_slide_is_seen_halfway_and_ends_at_rest() {
+        let shot = |g: &Session<Blocks>, t: Option<f32>| {
+            let (v, mut c) = (View { x0: 0.0, y0: 0.0, x1: 4.7, y1: 4.7, scale: 40.0 }, Canvas::default());
+            match t {
+                Some(t) => g.draw_anim(&v, &Theme::LIGHT, &mut c, t),
+                None => g.draw(&v, &Theme::LIGHT, &mut c),
+            }
+            c.cmds
+        };
+        let seen = |g: &Session<Blocks>| {
+            assert_eq!(g.anim_ms(), SLIDE_MS);
+            assert_ne!(shot(g, Some(0.5)), shot(g, None));
+            assert_eq!(shot(g, Some(1.0)), shot(g, None));
+        };
+        let mut g = Session::new(tiny());
+        assert_eq!(g.anim_ms(), 0);
+        // A drag already shows the block moving; undoing it does not.
+        assert!(drag(&mut g, (1.5, 3.5), (0.5, 3.5)));
+        assert_eq!(g.anim_ms(), 0);
+        assert!(g.undo());
+        seen(&g);
+        assert!(g.redo());
+        seen(&g);
+        // A click, from the start position again.
+        assert!(g.undo());
+        let (x, y, button) = (2.5 + WALL, 0.5 + WALL, Button::Left);
+        g.input(&Input::Down { x, y, button });
+        assert!(g.input(&Input::Up { x, y, button }));
+        seen(&g);
+        assert!(g.undo());
+        seen(&g);
+        g.solve();
+        assert_eq!(g.anim_ms(), 0);
     }
 
     #[test]
