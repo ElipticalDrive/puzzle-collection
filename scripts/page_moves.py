@@ -78,7 +78,7 @@ class Board:
 
     async def drag(self, path, button="left", steps=12):
         """Press at the first point of `path` (window pixels), move through the rest, release."""
-        held = {"left": 1, "middle": 4}[button]
+        held = {"left": 1, "right": 2, "middle": 4}[button]
         await self.mouse("mouseMoved", path[0])
         await self.mouse("mousePressed", path[0], button=button, buttons=held, clickCount=1)
         for a, b in zip(path, path[1:]):
@@ -496,6 +496,96 @@ async def drag_to_pan(board):
     return "a drag from beside the board, or any drag with the hand on, pans and makes no move; otherwise it plays"
 
 
+async def hold(board, point):
+    """One finger pressed and held past the long-press time."""
+    await board.page.call("Input.dispatchTouchEvent", type="touchStart", touchPoints=[{"x": point[0], "y": point[1]}])
+    await asyncio.sleep(0.7)
+    await board.page.call("Input.dispatchTouchEvent", type="touchEnd", touchPoints=[])
+    await board.settle()
+
+
+async def beside_the_board(board):
+    # Gems slides towards a click however far off it is, so the page must not pass one on.
+    await board.open("gems", "w=10,h=8", "beside")
+    await board.fitted(10, 8)
+    # Room beside the board on every side.
+    await board.wheel(0, 0, 300)
+    blank, start = await board.picture(), await board.status()
+
+    async def nothing(what):
+        check(await board.status() == start and await board.page.js("document.getElementById('undo').disabled")
+              and await board.picture() == blank, f"{what} beside the board did something")
+
+    for point in [(-0.6, 4), (10.6, 4), (5, -0.6), (5, 8.6)]:
+        await board.click(*point)
+        await nothing("a click")
+        await touch(board, await board.at(*point))
+        await nothing("a tap")
+    beside = await board.at(-0.8, 4)
+    await board.drag([beside, beside], "right")
+    await nothing("a right click")
+    await hold(board, beside)
+    await nothing("a long-press")
+    # Mouse: under 4 px is a click, more is a drag. Touch: under 8 px.
+    short = lambda by: [beside, (beside[0] + by, beside[1])]
+    await board.drag(short(3))
+    await nothing("a mouse drag of 3 px")
+    await touch(board, *short(6))
+    await nothing("a finger drag of 6 px")
+    for drag, by, name in ((board.drag, 6, "a mouse drag"), (lambda path: touch(board, *path), 12, "a finger drag")):
+        await drag(short(by))
+        check(await board.picture() != blank and await board.status() == start, f"{name} of {by} px did not only pan")
+        await board.button("fit")
+        await board.fitted(10, 8)
+        await board.wheel(0, 0, 300)
+        check(await board.picture() == blank, "the view did not come back")
+    return "beside the board a click, tap, right click or long-press does nothing; a longer drag only pans"
+
+
+async def the_hand(board):
+    await board.open("slither", "w=5,h=5", "hand")
+    await board.fitted(5, 5)
+    blank = await board.picture()
+    undo = "document.getElementById('undo').disabled"
+    active = "document.activeElement.id"
+    pressed = "document.getElementById('hand').getAttribute('aria-pressed')"
+    # Just outside the border is still the line on it.
+    await board.click(2.5, -0.15)
+    check(not await board.page.js(undo), "a click just outside the border drew no line")
+    await board.button("undo")
+    # On the line under the first cell's top.
+    edge = await board.at(2.5, 1)
+    await hold(board, edge)
+    check(not await board.page.js(undo), "hand off, a long-press marked nothing")
+    await board.button("undo")
+    check(await board.picture() == blank, "Undo did not take the mark back")
+
+    button = await board.page.js("(() => { const r = document.getElementById('hand').getBoundingClientRect();"
+                                 " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+
+    async def switched(to, focus, what):
+        await board.settle()
+        check(await board.page.js(pressed) == to, f"{what} did not switch the hand")
+        check(await board.page.js(active) == focus, f"after {what} the focus is on {await board.page.js(active)!r}")
+
+    await board.drag([button, button])
+    await switched("true", "board", "a click on the hand")
+    for what, act in (("a tap", lambda: touch(board, edge)), ("a long-press", lambda: hold(board, edge)),
+                      ("a right click", lambda: board.drag([edge, edge], "right"))):
+        await act()
+        check(await board.page.js(undo) and await board.picture() == blank, f"hand on, {what} did something")
+    await board.shot("hand_on")
+    await touch(board, button)
+    await switched("false", "board", "a tap on the hand")
+    await board.page.js("document.getElementById('hand').focus()")
+    for to in ("true", "false"):
+        enter = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}
+        await board.page.call("Input.dispatchKeyEvent", type="keyDown", text="\r", **enter)
+        await board.page.call("Input.dispatchKeyEvent", type="keyUp", **enter)
+        await switched(to, "hand", "Enter on the hand")
+    return "with the hand on nothing is pressed; a click or tap on it gives the board the focus, Enter keeps it"
+
+
 async def leaving(board):
     page = board.page
     await board.open("lights", "w=5,h=5", "leaving")
@@ -624,7 +714,7 @@ async def undo_tree(board):
     return "a move after an undo starts a branch, the tree shows both and goes to either, by mouse and by keys, also after a reload"
 
 
-PARTS = [("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
+PARTS = [("beside the board", beside_the_board), ("the hand", the_hand), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
          ("leaving", leaving), ("first visit", first_visit)]
