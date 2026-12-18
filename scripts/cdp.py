@@ -2,11 +2,11 @@
 
 Needs the `websockets` module. With the environment variable CI set the browser runs without its
 sandbox, which the CI runner does not let it set up."""
-import asyncio, contextlib, functools, http.server, json, os, subprocess, threading, urllib.request
+import asyncio, contextlib, functools, http.server, json, os, subprocess, tempfile, threading, urllib.request
 
 import websockets
 
-from shot import browser, stop
+from shot import SHOTS, browser, stop
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -22,6 +22,16 @@ def serve(directory):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(directory)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+def scratch():
+    """A directory for a run's browser profile and files, removed afterwards.
+
+    It is under target/shots, which a flatpak browser shares with us: its own /tmp is another
+    place (in /run/user), where nothing of ours would ever be removed (52 profiles had filled
+    it on 2026-12-18)."""
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=SHOTS, prefix=".run-")
 
 
 @contextlib.contextmanager

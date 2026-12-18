@@ -109,7 +109,7 @@ def main():
         sys.exit("page_test.py: web/pkg/efpc.wasm is missing: run `cargo xtask web` first")
     start = time.time()
     server = cdp.serve(WEB)
-    with tempfile.TemporaryDirectory() as profile, cdp.chromium(profile) as browser:
+    with cdp.scratch() as profile, cdp.chromium(profile) as browser:
         count = asyncio.run(asyncio.wait_for(run(browser, f"http://127.0.0.1:{server.server_address[1]}/"), 300))
     server.shutdown()
     if problems:

@@ -94,7 +94,7 @@ async def offline(page):
 def main():
     if not (BUILT / "sw.js").is_file():
         sys.exit("update_test.py: run `cargo xtask pages` first")
-    with tempfile.TemporaryDirectory() as tmp:
+    with cdp.scratch() as tmp:
         site, profile = Path(tmp) / "site", Path(tmp) / "profile"
         site.mkdir()
         put(site, "one")
