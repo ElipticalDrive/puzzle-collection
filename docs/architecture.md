@@ -248,3 +248,31 @@ With a Google client ID it also keeps saves (`/api/`, listed in `api.rs`):
 
 Disk work runs on the two file threads, so the thread that serves never waits.
 Every limit is a constant in `storage.rs`, the cap over all an option.
+
+## Generation in WebAssembly
+
+Measured once each on 2026-12-18 with `scripts/time_wasm.py` (the page's worker
+in a headless Chromium 150.0.7871.181, seed `time`, against `examples/gen` in
+release with the same board and seed), on an AMD Ryzen 9 9955HX with 62 GiB
+under Linux. Loading the engine is not counted.
+
+| Puzzle | Parameters | WebAssembly | Native | Ratio |
+|---|---|---|---|---|
+| Longest Run | 1000x1000, hard | 41.2 s | 33.0 s | 1.25 |
+| Suguru | 1000x1000, k=9 | 16.6 s | 11.4 s | 1.45 |
+| Arrow Path | 2000x8 | 13.5 s | 9.5 s | 1.42 |
+| Ripple Effect | 1000x500, k=9 | 10.2 s | 7.9 s | 1.30 |
+| Longest Run | 1000x1000, normal | 9.4 s | 7.3 s | 1.29 |
+| Nurikabe | 2000x2000 | 6.3 s | 5.4 s | 1.15 |
+| Longest Run | 100x100, hard | 3.5 s | 2.9 s | 1.19 |
+| Longest Run | 100x100, normal | 2.0 s | 1.7 s | 1.20 |
+| Longest Run | 1000x1000, easy (largest preset) | 0.87 s | 0.66 s | 1.31 |
+| Hashiwokakero | 2000x2000, max=4, islands=40 | 0.39 s | 0.22 s | 1.80 |
+| Longest Run | 100x100, easy | 0.38 s | 0.33 s | 1.17 |
+| Slitherlink | 700x500 (largest preset) | 0.12 s | 0.06 s | 2.02 |
+| Sudoku | 25x25, easy (largest preset) | 3 ms | 1 ms | 3.2 |
+| Hashiwokakero | 45x45 | under 1 ms | under 1 ms | |
+
+For limits: WebAssembly costs 15 to 45% more than native on the slow boards, and
+the only maximum measured that passes 30 s is Longest Run 1000x1000 at hard
+(its limit is 2000 a side, so larger hard boards take longer still).
