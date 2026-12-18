@@ -5,7 +5,12 @@
 // enough to keep (it can always be generated again), `open` 1 while unsolved
 // (absent once solved, so the index of that name lists the unfinished),
 // `at` the time of the last move, `first` that of the first save of the same
-// game (absent if it is `at`), `view` the camera.
+// game (absent if it is `at`), `over` the `at` of the save it went on from,
+// `view` the camera.
+//
+// Another tab may play the same kind: localStorage holds, per kind, the `at` of
+// the newest put (`newestAt`), so that a tab learns at once and cheaply that
+// what it shows is not the newest, and `putOver` then keeps the other game.
 //
 // Records are also in localStorage for a while where there is IndexedDB: from a
 // visit on which it did not answer in time, and from a page that went away
@@ -22,6 +27,17 @@ export const KEEP_DESC = 256 * 1024;
 /** A browser that does not answer in this time (ms) has no database; one that had it before may be slow. */
 const PATIENCE = { unknown: 3000, known: 10000 };
 const KNOWN = 'efpc.database';
+const NEWEST = 'efpc.at.';
+
+/** The `at` of the newest put of a kind by any tab, or null if not known. */
+export function newestAt(id) {
+  try { return Number(localStorage.getItem(NEWEST + id)) || null; } catch { return null; }
+}
+
+function noteNewest({ id, at }) {
+  if (id.endsWith(OTHER)) return;
+  try { localStorage.setItem(NEWEST + id, at); } catch { /* full: other tabs look less often */ }
+}
 
 function asked(request) {
   return new Promise((resolve, reject) => {
@@ -88,7 +104,10 @@ async function adopt(db, id) {
     if (theirs && (id.endsWith(OTHER) || theirs.at === ours.at)) return;
     const [later, earlier] = theirs?.at > ours.at ? [theirs, ours] : [ours, theirs];
     if (later === ours) games.put(ours);
-    if (earlier?.open && firstOf(earlier) !== firstOf(later)) games.put(aside(earlier, 'before'));
+    if (!earlier?.open) return;
+    if (firstOf(earlier) !== firstOf(later)) games.put(aside(earlier, 'before'));
+    // Ours did not go on from theirs: another tab's moves, which the put that was lost would have kept.
+    else if (later === ours && ours.over !== undefined && ours.over !== theirs.at) games.put(aside(theirs, 'tab'));
   };
   await done;
   forgetLocal(ours);
@@ -142,18 +161,56 @@ export function keepPending() {
   }
 }
 
-/** Keep games in place of those of their ids, all or none. Resolves to whether they are kept. */
-export async function putSave(...records) {
-  for (const record of records) pending.set(record.id, record);
+/**
+ * Keep games in place of those of their ids, all or none. Resolves to whether they are kept.
+ * The puts are asked for at once: a page that is going may manage that.
+ */
+export function putSave(...records) {
+  return write(records, (games) => records.forEach((record) => games.put(record)));
+}
+
+/**
+ * Keep a game in place of the one of its kind, which may be another tab's: if `forked` says so of the
+ * one there, that one is kept beside it (`aside`, from 'tab'). Resolves to { kept, forked }.
+ */
+export async function putOver(record, forked) {
+  let other = false;
+  const kept = await write([record], (games, change) => {
+    const request = games.get(record.id);
+    request.onsuccess = () => {
+      const theirs = request.result;
+      other = Boolean(theirs) && forked(theirs);
+      if (other) games.put(aside(theirs, 'tab'));
+      games.put(record);
+      change.commit?.();
+    };
+    return true;
+  }, () => {
+    const theirs = local.get(record.id);
+    other = Boolean(theirs) && forked(theirs);
+    if (other) local.put(aside(theirs, 'tab'));
+  });
+  return { kept, forked: kept && other };
+}
+
+/**
+ * One transaction of puts: `ask(games, change)` makes them (true: it commits later by itself).
+ * Without a database `before` runs and the records go to localStorage.
+ */
+async function write(records, ask, before) {
+  for (const record of records) {
+    pending.set(record.id, record);
+    noteNewest(record);
+  }
   try {
     const db = await database;
     if (!db) {
+      before?.();
       records.forEach(local.put);
       return true;
     }
     const change = db.transaction(STORE, 'readwrite');
-    for (const record of records) change.objectStore(STORE).put(record);
-    change.commit?.();
+    if (!ask(change.objectStore(STORE), change)) change.commit?.();
     const kept = await new Promise((resolve) => {
       change.oncomplete = () => resolve(true);
       change.onabort = () => resolve(false);

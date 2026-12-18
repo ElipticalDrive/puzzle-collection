@@ -6,6 +6,7 @@ does not. A cell's place on screen is computed as the page fits a board; nothing
 beyond what a visitor sees. With PAGE_SHOTS=DIR, pictures of the page are written there."""
 import asyncio, base64, json, math, os
 from pathlib import Path
+from types import SimpleNamespace
 
 SEED = "moves"
 # The page's limits (web/app.js): the closest a board is fitted, and the wheel's speed.
@@ -932,9 +933,89 @@ async def tree_lanes(board):
     await page.call("Emulation.clearDeviceMetricsOverride")
 
 
+# The kinds' saves as the database holds them: [id, moves] per record.
+RECORDS = """new Promise((done) => { indexedDB.open('efpc').onsuccess = (e) => {
+  const all = e.target.result.transaction('games').objectStore('games').getAll();
+  all.onsuccess = () => done(all.result.filter((r) => r.id.startsWith('slither')).map((r) => [r.id, r.at]));
+}; })"""
+# A click as the page hears it, for a tab out of sight, which takes no input from the protocol.
+UNSEEN = """(([x, y]) => { const board = document.getElementById('board');
+  board.setPointerCapture = () => {};  // there is no such pointer to capture
+  for (const type of ['pointerdown', 'pointerup'])
+    board.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, pointerId: 7, button: 0, bubbles: true }));
+  delete board.setPointerCapture; })"""
+
+
+async def two_tabs(board):
+    """The same puzzle in two tabs: neither tab's moves are lost."""
+    first = board.page
+    address = "#slither/w=5,h=5/tabs"
+    await board.open("slither", "w=5,h=5", "tabs")
+    await board.fitted(5, 5)
+    fresh = await board.status()
+    target = (await first.call("Target.createTarget", url=f"{board.site}{address}"))["targetId"]
+    second = type(first)(first.ws, first.on_event)
+    second.shot = lambda name: Board.shot(SimpleNamespace(page=second), name)
+    second.n = 10 ** 6  # apart from the first's requests
+    second.session = (await first.call("Target.attachToTarget", targetId=target, flatten=True))["sessionId"]
+    status = "document.getElementById('status').textContent"
+    versions = "document.getElementById('versions').hidden ? '' : document.getElementById('versions-text').textContent"
+
+    async def front(page):
+        await (first.call("Target.activateTarget", targetId=target) if page is second
+               else first.call("Page.bringToFront"))
+
+    async def saved(moves):
+        await first.until(f"{RECORDS}.then((r) => JSON.stringify(r) !== {json.dumps(json.dumps(moves, separators=(',', ':')))})", "a save")
+        return await first.js(RECORDS)
+
+    try:
+        await second.call("Runtime.enable")
+        await second.until(f"{status} === {json.dumps(fresh)}", "the puzzle in a second tab")
+        before = await first.js(RECORDS)
+
+        await front(first)
+        await board.click(1.5, 1)
+        one = await board.status()
+        records = await saved(before)
+        await front(second)
+        await second.until(f"{status}.startsWith({json.dumps(one)}) && {status}.includes('another tab')",
+                           "the second tab shows the first's move and says so")
+        await second.shot("two_tabs_taken")
+
+        # A move in each, the first tab's out of sight and so without it having seen the second's.
+        point = await board.at(3.5, 5)
+        for kind in ("mousePressed", "mouseReleased"):
+            await second.call("Input.dispatchMouseEvent", type=kind, x=point[0], y=point[1], button="left", clickCount=1)
+        records = await saved(records)
+        theirs = records[0][1]
+        await first.js(f"{UNSEEN}({json.dumps(await board.at(2.5, 3))})")
+        # A tab out of sight draws nothing and so saves nothing by itself: what it does on leaving.
+        await first.js("document.dispatchEvent(new Event('visibilitychange'))")
+        await first.until(f"{versions}.includes('another tab')", "the first tab keeps the second's game")
+        kept = dict(await first.js(RECORDS))
+        check(kept.get("slither~other") == theirs and kept["slither"] > theirs, f"not both kept: {kept}, theirs {theirs}")
+        ours = await board.status()
+
+        await front(first)
+        await front(second)
+        await second.until(f"{status}.startsWith({json.dumps(ours)}) && {versions}.includes('another tab')",
+                           "the second tab shows the later game and offers the other")
+        await second.shot("two_tabs_forked")
+        await second.click("#restore")
+        await second.until(f"{status} !== '' && !{status}.startsWith({json.dumps(ours)})", "the other version restored")
+        await front(first)
+        other = await second.js(status)
+        await first.until(f"{status}.startsWith({json.dumps(other)})", "the first tab follows the restored game")
+    finally:
+        await first.call("Target.closeTarget", targetId=target)
+        await front(first)
+    return "two tabs of one puzzle: the other's moves are taken over and said, a fork keeps both"
+
+
 PARTS = [("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("narrow screens", narrow_screens),
          ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),
          ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
-         ("leaving", leaving), ("first visit", first_visit)]
+         ("leaving", leaving), ("first visit", first_visit), ("two tabs", two_tabs)]
