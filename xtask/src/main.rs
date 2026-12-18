@@ -98,7 +98,7 @@ fn pages() {
     // not with the index page.
     fs::write(
         out.join("404.html"),
-        "<!doctype html><title>Not found</title><p>Not found. <a href=\"/\">The puzzles</a>\n",
+        "<!doctype html><title>Not found</title><p>Not found. <a href=\"./\">The puzzles</a>\n",
     )
     .expect("write 404.html");
     println!("target/pages is ready: upload that directory to the static host");
