@@ -721,11 +721,16 @@ function valuesOf(params) {
 /** The parameters in words, size first: [{ label, value, title }]. */
 function describe({ puzzle, params }) {
   const values = valuesOf(params);
-  const out = [];
-  const size = 'w' in values && 'h' in values;
-  if (size) out.push({ label: '', value: `${values.w}×${values.h}`, title: 'Width × height' });
+  // The catalogue's size text, "{bw*bh}×{bw*bh}": sums of products of keys and numbers.
+  const alone = new Set();
+  const size = puzzle.size.replace(/\{(.*?)\}/g, (_, expr) => {
+    if (expr in values) alone.add(expr);
+    return expr.split('+').reduce((sum, term) =>
+      sum + term.split('*').reduce((product, f) => product * Number(values[f] ?? f), 1), 0);
+  });
+  const out = [{ label: '', value: size, title: 'Size' }];
   for (const spec of puzzle.params) {
-    if (size && (spec.key === 'w' || spec.key === 'h')) continue;
+    if (alone.has(spec.key)) continue;
     // A label may end in a note on its unit or on what 0 means: "Mines (% of cells)", "Moves (0 = automatic)".
     const [, name, note = ''] = spec.label.match(/^(.*?)\s*(?:\((.*)\))?$/);
     const percent = name.endsWith('%') || note.startsWith('%');

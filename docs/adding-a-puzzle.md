@@ -16,7 +16,7 @@ every part below in about 600 lines.
 |---|---|
 | `id` | Lowercase letters and digits. Appears in URLs; never change it later. |
 | `name`, `blurb`, `help` | The genre's common name; one sentence on the goal; one short paragraph on the controls. |
-| `params` | A `static [ParamSpec; N]`. Use `w` and `h` for grid size. |
+| `params` | A `static [ParamSpec; N]`. Use `w` and `h` for grid size; without them, give the size chip in `SIZES` in `lib.rs`. |
 | `presets` | Named parameter strings in **canonical form**: every key, in spec order. Small to huge. |
 | `generate` | Parameters and an `Rng` to a description (`Vec<u8>`). |
 | `load` | A description to `Session::boxed(your_rules)`. |

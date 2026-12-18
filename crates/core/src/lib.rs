@@ -128,6 +128,28 @@ fn aka(id: &str) -> &'static [&'static str] {
     AKA.iter().find(|(key, _)| *key == id).map_or(&[], |(_, names)| names)
 }
 
+/// The size chip of the puzzles that have no `w` and `h`, by id, emitted as "size" (the others
+/// get `{w}×{h}`). `{…}` is filled in from the parameters: a key, or sums of products of keys and
+/// numbers. A key standing alone in its braces gets no chip of its own.
+const SIZES: &[(&str, &str)] = &[
+    ("calcudoku", "{n}×{n}"),
+    ("codebreaker", "{pegs} pegs, {colours} colours"),
+    ("dominosa", "{n+2}×{n+1}"),
+    ("futoshiki", "{n}×{n}"),
+    ("grouptable", "{n}×{n}"),
+    ("hanoi", "{discs} discs"),
+    ("killer", "{bw*bh}×{bw*bh}, boxes {bw}×{bh}"),
+    ("skyscrapers", "{n}×{n}"),
+    ("starbattle", "{n}×{n}"),
+    ("sudoku", "{bw*bh}×{bw*bh}, boxes {bw}×{bh}"),
+    ("tubesort", "{colours+spare} tubes of {cap}"),
+    ("untangle", "{n} points"),
+];
+
+fn size_text(id: &str) -> &'static str {
+    SIZES.iter().find(|(key, _)| *key == id).map_or("{w}×{h}", |(_, text)| text)
+}
+
 fn json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
@@ -168,7 +190,9 @@ pub fn catalog_json() -> String {
             }
             json_str(&mut o, n);
         }
-        o.push_str("],\"blurb\":");
+        o.push_str("],\"size\":");
+        json_str(&mut o, size_text(p.id()));
+        o.push_str(",\"blurb\":");
         json_str(&mut o, p.blurb());
         o.push_str(",\"help\":");
         json_str(&mut o, p.help());
@@ -257,6 +281,29 @@ mod tests {
                 let word = &s[..end];
                 (word == "true" || word == "false" || word.parse::<f64>().is_ok()).then(|| &s[end..])
             }
+        }
+    }
+
+    #[test]
+    fn size_texts() {
+        for (id, _) in SIZES {
+            assert!(find(id).is_some(), "'{id}' is not a puzzle");
+        }
+        for p in puzzles::all() {
+            let id = p.id();
+            let mut parts = size_text(id).split('{');
+            parts.next();
+            let mut filled = 0;
+            for part in parts {
+                let (expr, _) = part.split_once('}').unwrap_or_else(|| panic!("{id}: unclosed brace"));
+                for factor in expr.split(['+', '*']) {
+                    let number = factor.parse::<i64>().is_ok();
+                    let int = p.params().iter().any(|s| s.key == factor && matches!(s.kind, Kind::Int { .. }));
+                    assert!(number || int, "{id}: '{factor}' is not a number parameter");
+                }
+                filled += 1;
+            }
+            assert!(filled > 0, "{id}: a size without a parameter");
         }
     }
 
