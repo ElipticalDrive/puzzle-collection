@@ -11,6 +11,45 @@ function css(color) {
   return s;
 }
 
+// Colours the player switched to grey: 0xRRGGBB to the grey of the same luminance. Only what is
+// painted as the board goes through this (`boardCss`); the icons do not.
+let greys = new Map();
+const boardCache = new Map();
+
+/** A colour as the board shows it. */
+export function boardCss(color) {
+  let s = boardCache.get(color);
+  if (s === undefined) {
+    s = css(greys.get(color) ?? color);
+    boardCache.set(color, s);
+  }
+  return s;
+}
+
+/** The grey of the same relative luminance, so that contrast with anything is what it was. */
+export function greyOf(color) {
+  const linear = (v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  const [r, g, b] = [16, 8, 0].map((shift) => linear(((color >> shift) & 255) / 255));
+  const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const v = Math.round(255 * (y <= 0.0031308 ? 12.92 * y : 1.055 * y ** (1 / 2.4) - 0.055));
+  return v * 0x010101;
+}
+
+/** Show these colours, and no others, in grey. Sprites made before must be made again. */
+export function setGreys(colours) {
+  greys = new Map([...colours].map((color) => [color, greyOf(color)]));
+  boardCache.clear();
+}
+
+// Fields of each command, and where among them its colour is.
+const LENGTH = [0, 6, 7, 5, 7, 6];
+const COLOUR = [0, 5, 6, 4, 4, 5];
+
+/** Add the colour of every command in `f` to the set `into`. */
+export function coloursIn(f, into) {
+  for (let i = 0; i < f.length && LENGTH[f[i]]; i += LENGTH[f[i]]) into.add(f[i + COLOUR[f[i]]]);
+}
+
 const decoder = new TextDecoder();
 const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
 
@@ -22,8 +61,9 @@ const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
  * @param {number} tx        device x of world x = 0
  * @param {number} ty        device y of world y = 0
  * @param {number} thinnest  the least a line is wide, device pixels
+ * @param {(color: number) => string} ink  how a colour is shown; `css` for as it is
  */
-export function paint(ctx, f, text, s, tx, ty, thinnest = 1) {
+export function paint(ctx, f, text, s, tx, ty, thinnest = 1, ink = boardCss) {
   const n = f.length;
   let i = 0;
   let fill = -1;
@@ -41,7 +81,7 @@ export function paint(ctx, f, text, s, tx, ty, thinnest = 1) {
   };
   const setFill = (color) => {
     if (color !== fill) {
-      ctx.fillStyle = css(color);
+      ctx.fillStyle = ink(color);
       fill = color;
     }
   };
@@ -71,7 +111,7 @@ export function paint(ctx, f, text, s, tx, ty, thinnest = 1) {
           flush();
           ctx.beginPath();
           ctx.lineWidth = width;
-          ctx.strokeStyle = css(color);
+          ctx.strokeStyle = ink(color);
           pathWidth = width;
           pathColor = color;
           open = true;
@@ -119,7 +159,7 @@ export function paint(ctx, f, text, s, tx, ty, thinnest = 1) {
         flush();
         ctx.beginPath();
         ctx.lineWidth = Math.max(thinnest, f[i + 4] * s);
-        ctx.strokeStyle = css(f[i + 5]);
+        ctx.strokeStyle = ink(f[i + 5]);
         ctx.arc(f[i + 1] * s + tx, f[i + 2] * s + ty, Math.max(0.5, f[i + 3] * s), 0, 6.283185307179586);
         ctx.stroke();
         i += 6;

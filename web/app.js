@@ -2,7 +2,7 @@
 // any particular puzzle; everything puzzle-specific comes from the engine.
 
 import { loadEngine } from './engine.js';
-import { paint, css } from './paint.js';
+import { paint, css, boardCss, coloursIn, setGreys } from './paint.js';
 import { TileView } from './tiles.js';
 import { Icons } from './icons.js';
 import { KEEP_DESC, firstOf, keepPending, putSave, putView, unfinished } from './saves.js';
@@ -759,6 +759,13 @@ function showPuzzle() {
   filterPuzzles();
   showChips();
 
+  closeColours();
+  // The choice of greys is for the kind of puzzle on screen.
+  if (puzzle.id !== greysFor) {
+    greysFor = puzzle.id;
+    if (off.size) showGreys(new Set());
+  }
+
   // Tools.
   const tools = engine.tools();
   const bar = $('tools');
@@ -771,7 +778,8 @@ function showPuzzle() {
     button.title = '[ previous tool, ] next tool';
     if (tool.color !== null) {
       button.dataset.color = '';
-      button.style.background = css(tool.color);
+      button.dataset.rgb = tool.color;
+      button.style.background = boardCss(tool.color);
     }
     if (tool.label.length > 2) button.classList.add('word');
     button.addEventListener('click', () => {
@@ -1111,6 +1119,7 @@ const SHORTCUTS = [
     does: 'Move the view (without Shift too, if the puzzle has no use for arrows)',
     run: (key) => panArrow(key),
   },
+  { keys: ['c'], button: 'colours', does: 'Colours: show some of them in grey', once: true, run: () => openColours() },
   { keys: ['['], does: 'Previous tool', run: () => stepTool(-1) },
   { keys: [']'], does: 'Next tool', run: () => stepTool(1) },
   { keys: ['/'], button: 'pick', does: 'Choose another puzzle, or find one by name', once: true, run: () => openChooser() },
@@ -1193,7 +1202,8 @@ function toggleHelp(open = !$('how').open) {
  * to read beside the board while playing.
  */
 function closePopups() {
-  const modal = !$('new-menu').hidden || !$('chooser').hidden;
+  const modal = !$('new-menu').hidden || !$('chooser').hidden || !$('colour-menu').hidden;
+  closeColours();
   closeChooser();
   closeMenu();
   $('how').open = false;
@@ -1203,6 +1213,7 @@ function closePopups() {
 function closeAll() {
   if (pending && current) abandon();
   closeMenu();
+  closeColours();
   closeChooser();
   $('how').open = false;
   focusBoard();
@@ -1228,7 +1239,7 @@ window.addEventListener('keydown', (e) => {
   }
   if (target && target.closest('input, select, textarea')) return;
   // In a panel to read or scroll, the arrows and Space are the browser's and the game gets nothing.
-  const reading = target && target.closest('#chooser, #how-text');
+  const reading = target && target.closest('#chooser, #how-text, #colour-menu');
   if (reading && (e.code === 'Space' || e.key.startsWith('Arrow'))) return;
   const onControl = target && target.closest('button, a, summary');
 
@@ -1309,6 +1320,7 @@ function placeMenu() {
 
 function openMenu() {
   if (!basis()) return false;
+  closeColours();
   closeChooser();
   showChoices();
   return true;
@@ -1449,9 +1461,104 @@ $('custom').addEventListener('submit', async (e) => {
   focusField();
 });
 
+// ------------------------------------------------------------------ colours
+
+/** The colours shown in grey, 0xRRGGBB, and the puzzle they were chosen on. Never kept. */
+let off = new Set();
+let greysFor = null;
+
+function showGreys(colours) {
+  off = colours;
+  setGreys(off);
+  tileView.reset();
+  for (const button of $('tools').querySelectorAll('[data-rgb]')) {
+    button.style.background = boardCss(Number(button.dataset.rgb));
+  }
+  for (const button of $('swatches').children) {
+    const rgb = Number(button.dataset.rgb);
+    button.setAttribute('aria-pressed', String(!off.has(rgb)));
+    button.style.background = boardCss(rgb);
+  }
+  requestRender();
+}
+
+/**
+ * The palette's colours this puzzle uses, as [index, rgb]: those of its tools, those on the whole
+ * board as it is now, and those already grey.
+ */
+function coloursUsed() {
+  const used = new Set(off);
+  for (const { color } of engine.tools()) if (color !== null) used.add(color);
+  const [x0, y0, x1, y1] = shownRect();
+  // Every cell of a board small enough; else as far apart as the fitted view's pixels.
+  const all = (x1 - x0) * (y1 - y0) <= DETAIL.budget;
+  const scale = all ? DETAIL.scale : view.fitScale * (window.devicePixelRatio || 1);
+  coloursIn(engine.draw(x0, y0, x1, y1, scale, isDark(), 1, scale).cmds, used);
+  return engine.palette().flatMap((rgb, k) => (used.has(rgb) ? [[k, rgb]] : []));
+}
+
+function placeColours() {
+  const menu = $('colour-menu');
+  if (menu.hidden) return;
+  const button = $('colours').getBoundingClientRect();
+  menu.style.top = `${button.bottom + 4}px`;
+  menu.style.maxHeight = `${Math.max(120, innerHeight - button.bottom - 12)}px`;
+  menu.style.left = `${Math.max(8, Math.min(button.left, innerWidth - menu.offsetWidth - 8))}px`;
+}
+
+function openColours() {
+  if (!current) return false;
+  closeMenu();
+  closeChooser();
+  $('how').open = false;
+  const swatches = coloursUsed().map(([k, rgb]) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = k + 1;
+    button.title = `Colour ${k + 1}: shown, or grey`;
+    button.dataset.rgb = rgb;
+    button.addEventListener('click', () => {
+      const next = new Set(off);
+      if (!next.delete(rgb)) next.add(rgb);
+      showGreys(next);
+    });
+    return button;
+  });
+  $('swatches').replaceChildren(...swatches);
+  $('colour-note').textContent = swatches.length
+    ? 'A colour switched off is shown in grey.'
+    : 'This puzzle shows none of the colours that can be switched.';
+  $('colour-all').hidden = swatches.length === 0;
+  $('colour-menu').hidden = false;
+  $('colours').setAttribute('aria-expanded', 'true');
+  showGreys(off);
+  placeColours();
+  (swatches[0] ?? $('colour-menu')).focus();
+  return true;
+}
+
+function closeColours() {
+  $('colour-menu').hidden = true;
+  $('colours').setAttribute('aria-expanded', 'false');
+}
+
+$('colours').addEventListener('click', () => {
+  if ($('colour-menu').hidden) openColours();
+  else closeColours();
+});
+$('colour-all').addEventListener('click', (e) => {
+  const how = e.target.dataset.set;
+  if (!how) return;
+  const listed = Array.from($('swatches').children, (button) => Number(button.dataset.rgb));
+  showGreys(new Set(listed.filter((rgb) => how === 'none' || (how === 'invert' && !off.has(rgb)))));
+});
+$('colour-menu').addEventListener('focusout', (e) => {
+  if (e.relatedTarget && !e.relatedTarget.closest('#colour-menu, #colours')) closeColours();
+});
+
 // ------------------------------------------------------------------ gestures
 
-const PANELS = '#chooser, #puzzles, #bar, #tools, #new-menu, #how-text, #foot';
+const PANELS = '#chooser, #puzzles, #bar, #tools, #new-menu, #colour-menu, #how-text, #foot';
 const FOCUSABLE = 'button:not(:disabled), a[href], input, select, textarea, summary, [tabindex]';
 
 const focusOn = (element) => element?.focus({ preventScroll: true });
@@ -1469,6 +1576,7 @@ document.addEventListener('pointerdown', (e) => {
   // Leaving a popover closes it.
   if (!e.target.closest('#new-menu, #new')) closeMenu();
   if (!e.target.closest('#chooser, #pick')) closeChooser();
+  if (!e.target.closest('#colour-menu, #colours')) closeColours();
   const panel = e.target.closest(PANELS);
   if (!panel) return;
   let item = e.target.closest('label')?.control ?? e.target.closest(FOCUSABLE);
@@ -1492,6 +1600,7 @@ window.addEventListener('resize', () => {
   fitTools();
   placeMenu();
   placeChooser();
+  placeColours();
 });
 
 // ---------------------------------------------------------------- chooser
@@ -1598,6 +1707,7 @@ function placeChooser() {
 
 /** `typing`: the search field takes the focus, which on a touch screen raises the keyboard. */
 function openChooser(typing = true) {
+  closeColours();
   closeMenu();
   $('how').open = false;
   $('chooser').hidden = false;

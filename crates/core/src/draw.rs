@@ -15,6 +15,9 @@
 //! | 4  | text: x y size colour offset length |
 //! | 5  | ring: cx cy r width colour          |
 //!
+//! The client knows a colour of [`colour`] by its value alone (to show it in
+//! grey on request), so no theme colour equals one.
+//!
 //! Text is centred on (x, y); offset/length index the separate text buffer.
 
 /// Shared colours for puzzles that need "colour 1, colour 2, ...".
@@ -22,6 +25,9 @@ pub const PALETTE: [u32; 12] = [
     0xE5564B, 0x4A8FE0, 0x5DB761, 0xF0C53E, 0x9D62C4, 0xF08B3A, 0x3EC1C1, 0xE884B8, 0x8E6F52, 0xA9D650, 0x5C6FDD,
     0x9AA3AD,
 ];
+
+/// The most colours a puzzle asks [`colour`] for.
+pub const COLOURS: usize = 64;
 
 /// Colour `k` (from 0) of as many as a puzzle asks for: [`PALETTE`], then
 /// generated ones. Their hues step by the golden angle while saturation and
@@ -252,6 +258,30 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_theme_colour_is_a_shared_colour() {
+        for t in [Theme::LIGHT, Theme::DARK] {
+            let theme = [
+                t.bg,
+                t.cell,
+                t.given,
+                t.grid,
+                t.grid_bold,
+                t.ink,
+                t.ink_soft,
+                t.accent,
+                t.accent_bg,
+                t.good,
+                t.good_bg,
+                t.err,
+                t.err_bg,
+            ];
+            for k in 0..COLOURS {
+                assert!(!theme.contains(&colour(k)), "colour {k} is a theme colour");
+            }
+        }
+    }
 
     fn linear(colour: u32) -> [f64; 3] {
         [16, 8, 0].map(|shift| {

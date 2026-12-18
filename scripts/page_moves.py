@@ -168,6 +168,36 @@ async def map_drag(board):
     return f"a Map Coloring drag copies a colour over {count(after) - count(one)} regions, one Undo restores them"
 
 
+async def greys(board):
+    await board.open("map", "w=8,h=8,n=10,c=4", "greys")
+    start = await board.picture()
+
+    async def pixels():
+        """How many of the canvas' pixels have each swatch's colour."""
+        return await board.page.js(f"""(() => {{
+            const c = {CANVAS}, d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, n = {{}};
+            for (let i = 0; i < d.length; i += 4) {{
+                const rgb = d[i] << 16 | d[i + 1] << 8 | d[i + 2];
+                n[rgb] = (n[rgb] || 0) + 1;
+            }}
+            return [...document.querySelectorAll('#swatches button')].map((b) => n[b.dataset.rgb] || 0);
+        }})()""")
+
+    await board.button("colours")
+    before = await pixels()
+    shown = [k for k, n in enumerate(before) if n > 100]
+    check(len(shown) >= 2, f"the popup lists too few colours of the board: pixels {before}")
+    gone, stays = shown[:2]
+    await board.page.click(f"#swatches button:nth-child({gone + 1})")
+    await board.picture()
+    after = await pixels()
+    check(after[gone] == 0 and after[stays] == before[stays], f"one colour off: pixels {before}, then {after}")
+    await board.page.click("#colour-all [data-set=all]")
+    check(await board.picture() == start, "All did not bring the colours back")
+    await board.button("colours")
+    return "a colour switched off leaves no pixel of it on Map Coloring, the others stay, All restores"
+
+
 async def open_space(board):
     # Six points on a circle of radius 5 about (6, 6), the first at (11, 6); the square is 12 wide.
     await board.open("untangle", "n=6,space=open")
@@ -306,6 +336,6 @@ async def leaving(board):
     return "a move made just before leaving the page or reloading it is there again (10 times each)"
 
 
-PARTS = [("Masyu drag", masyu_drag), ("Map drag", map_drag),
+PARTS = [("Masyu drag", masyu_drag), ("Map drag", map_drag), ("greys", greys),
          ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
          ("leaving", leaving)]

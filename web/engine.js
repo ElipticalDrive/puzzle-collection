@@ -157,6 +157,11 @@ export class Engine {
   tool() { return this.#x.efpc_tool(); }
   setTool(index) { this.#x.efpc_set_tool(index); }
 
+  /** The shared colours puzzles use for "colour 1, colour 2, ...", 0xRRGGBB, in that order. */
+  palette() {
+    return Array.from({ length: this.#x.efpc_palette_len() }, (_, k) => this.#x.efpc_palette(k));
+  }
+
   background(dark) { return this.#x.efpc_background(dark ? 1 : 0); }
 
   /**

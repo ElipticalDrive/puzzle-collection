@@ -58,6 +58,14 @@ discs, rings, text) that the page reads straight out of WebAssembly memory
 and replays onto a 2D canvas (`web/paint.js`). Colours come from a `Theme`,
 so every puzzle supports light and dark.
 
+The player can have any of the shared colours (`PALETTE`, `colour(k)`) shown
+in grey of the same luminance. That is the page's alone: it asks the engine for
+their values (`efpc_palette`) and `web/paint.js` replaces them as it paints the
+board, the tools and the screenshot. They are known by value, so no theme colour
+may equal one; a colour a puzzle mixes from them stays as it is. The popup lists
+those of the tools and of one drawing of the whole board. The choice lasts while
+the same kind of puzzle is on screen.
+
 A puzzle may also draw its last move part of the way done
 (`Rules::draw_anim`), from the few numbers `apply` kept about it. The page
 notices a move by the session's `epoch`, runs frames for `anim_ms`

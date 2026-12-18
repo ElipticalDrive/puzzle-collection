@@ -459,6 +459,17 @@ pub extern "C" fn efpc_text_len() -> usize {
 
 /// Page background for the theme, so the client and the board agree.
 #[unsafe(no_mangle)]
+pub extern "C" fn efpc_palette(k: u32) -> u32 {
+    efpc_core::draw::colour(k as usize)
+}
+
+/// How many colours [`efpc_palette`] has: the most any puzzle asks for.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_palette_len() -> u32 {
+    efpc_core::draw::COLOURS as u32
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn efpc_background(dark: u32) -> u32 {
     theme(dark).bg
 }

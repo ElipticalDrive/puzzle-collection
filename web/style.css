@@ -277,6 +277,25 @@ main {
 
 [hidden] { display: none !important; }
 
+/* Which colours are shown: a popover under its button, like New puzzle's. */
+#colour-menu {
+  position: fixed;
+  z-index: 20;
+  width: min(19rem, calc(100vw - 1rem));
+  overflow-y: auto;
+  padding: 0.6rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 0.5rem 1.8rem rgb(0 0 0 / 0.28);
+}
+#colour-note { margin: 0 0 0.5rem; color: var(--ink-soft); font-size: 0.9rem; }
+#swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(2.1rem, 1fr)); gap: 0.35rem; }
+#swatches button { padding: 0; color: #16171a; border-color: rgb(0 0 0 / 0.25); font-weight: 600; font-variant-numeric: tabular-nums; }
+#swatches button:hover { filter: brightness(1.06); }
+#swatches button[aria-pressed="false"] { text-decoration: line-through 2px; opacity: 0.75; border-style: dashed; border-color: var(--ink); }
+#colour-all { margin-top: 0.6rem; }
+
 #choices button {
   display: block;
   width: 100%;

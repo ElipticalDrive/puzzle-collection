@@ -105,7 +105,7 @@ export class Icons {
       ctx.fillStyle = background;
       ctx.fillRect(0, 0, pixels, pixels);
       const s = pixels / side;
-      paint(ctx, cmds, text, s, -x0 * s, -y0 * s);
+      paint(ctx, cmds, text, s, -x0 * s, -y0 * s, 1, css);
     }
   }
 }
