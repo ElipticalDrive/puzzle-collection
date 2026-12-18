@@ -164,8 +164,8 @@ export class Engine {
    * move `t` of the way done (1: the board at rest). The returned
    * views alias engine memory and are valid only until the next engine call.
    */
-  draw(x0, y0, x1, y1, scale, dark, t = 1) {
-    return this.#commands(this.#x.efpc_draw(x0, y0, x1, y1, scale, dark ? 1 : 0, t));
+  draw(x0, y0, x1, y1, scale, dark, t = 1, shown = 0) {
+    return this.#commands(this.#x.efpc_draw(x0, y0, x1, y1, scale, dark ? 1 : 0, t, shown));
   }
 
   #commands(count) {
@@ -193,7 +193,7 @@ export class Engine {
   }
 
   /** As `draw`, but only what goes over the tiles. */
-  drawOver(x0, y0, x1, y1, scale, dark, t = 1) {
-    return this.#commands(this.#x.efpc_draw_over(x0, y0, x1, y1, scale, dark ? 1 : 0, t));
+  drawOver(x0, y0, x1, y1, scale, dark, t = 1, shown = 0) {
+    return this.#commands(this.#x.efpc_draw_over(x0, y0, x1, y1, scale, dark ? 1 : 0, t, shown));
   }
 }

@@ -36,7 +36,7 @@ unsafe impl Sync for Shared {}
 
 static STATE: Shared = Shared(Mutex::new(State {
     play: None,
-    canvas: Canvas { cmds: Vec::new(), text: Vec::new() },
+    canvas: Canvas { shown: 0.0, cmds: Vec::new(), text: Vec::new() },
     painter: None,
     out: Vec::new(),
     extent: [0.0; 4],
@@ -337,12 +337,16 @@ fn theme(dark: u32) -> &'static Theme {
 /// number of `f32` values in the command buffer (see `efpc_core::draw` for
 /// the format); read it at [`efpc_draw_ptr`], and the text at
 /// [`efpc_text_ptr`] / [`efpc_text_len`]. `t` is how far the last move is
-/// done: 0 to 1, where 1 is the board at rest (see [`efpc_anim_ms`]).
+/// done: 0 to 1, where 1 is the board at rest (see [`efpc_anim_ms`]). `shown`
+/// is the pixels per unit the commands are painted at (0: `scale`; see
+/// `Canvas::shown`).
 #[unsafe(no_mangle)]
-pub extern "C" fn efpc_draw(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32, dark: u32, t: f32) -> usize {
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn efpc_draw(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32, dark: u32, t: f32, shown: f32) -> usize {
     let mut s = state();
     let s = &mut *s;
     s.canvas.clear();
+    s.canvas.shown = shown;
     if let Some(p) = s.play.as_mut() {
         p.set_scale(scale);
         let g = p.game();
@@ -412,10 +416,21 @@ pub extern "C" fn efpc_paint_tiles(
 
 /// Draw what goes over the tiles; arguments and result as for [`efpc_draw`].
 #[unsafe(no_mangle)]
-pub extern "C" fn efpc_draw_over(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32, dark: u32, t: f32) -> usize {
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn efpc_draw_over(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    scale: f32,
+    dark: u32,
+    t: f32,
+    shown: f32,
+) -> usize {
     let mut s = state();
     let s = &mut *s;
     s.canvas.clear();
+    s.canvas.shown = shown;
     if let Some(p) = s.play.as_mut() {
         p.set_scale(scale);
         let game = p.game();
@@ -491,7 +506,7 @@ mod tests {
         efpc_set_tool(2);
         assert_eq!(efpc_tool(), 2);
 
-        let n = efpc_draw(0.0, 0.0, 12.0, 9.0, 40.0, 0, 1.0);
+        let n = efpc_draw(0.0, 0.0, 12.0, 9.0, 40.0, 0, 1.0, 0.0);
         assert!(n > 0);
         let first = unsafe { *efpc_draw_ptr() };
         assert_eq!(first, 1.0, "the first command is a rectangle");
@@ -513,7 +528,7 @@ mod tests {
             assert_eq!(efpc_load(id, id_len, params, 0, seed, seed_len, d, d_len), 0);
         }
         let draw = |t: f32| {
-            let n = efpc_draw(0.0, 0.0, 4.0, 4.0, 40.0, 0, t);
+            let n = efpc_draw(0.0, 0.0, 4.0, 4.0, 40.0, 0, t, 0.0);
             unsafe { std::slice::from_raw_parts(efpc_draw_ptr(), n) }.to_vec()
         };
         let before = draw(1.0);
@@ -541,11 +556,14 @@ mod tests {
         let pixels = efpc_paint_tiles(1.0, 1.0, 1.5, 12, 12, 0, 1.0);
         let pixels = unsafe { std::slice::from_raw_parts(pixels, 144) };
         assert_eq!((pixels[0], pixels[12 * 5 + 5]), (0xFFEC_F1F3, 0xFF00_00FF));
-        let over = efpc_draw_over(0.0, 0.0, 7.0, 7.0, 40.0, 0, 0.5);
+        let over = efpc_draw_over(0.0, 0.0, 7.0, 7.0, 40.0, 0, 0.5, 0.0);
         assert!(over > 0);
         efpc_input(0, 0, 0.5, 0.5);
-        assert!(efpc_draw_over(0.0, 0.0, 7.0, 7.0, 40.0, 0, 0.5) > over, "the turning piece is drawn over the tiles");
-        assert_eq!(efpc_draw_over(0.0, 0.0, 7.0, 7.0, 40.0, 0, 1.0), over);
+        assert!(
+            efpc_draw_over(0.0, 0.0, 7.0, 7.0, 40.0, 0, 0.5, 0.0) > over,
+            "the turning piece is drawn over the tiles"
+        );
+        assert_eq!(efpc_draw_over(0.0, 0.0, 7.0, 7.0, 40.0, 0, 1.0, 0.0), over);
 
         saved_and_resumed();
 
@@ -568,7 +586,7 @@ mod tests {
 
     /// What the page can see of the current game.
     fn seen() -> (Vec<u32>, Vec<u8>, u32, u32, u32, Vec<u8>) {
-        let n = efpc_draw(0.0, 0.0, efpc_width(), efpc_height(), 40.0, 0, 1.0);
+        let n = efpc_draw(0.0, 0.0, efpc_width(), efpc_height(), 40.0, 0, 1.0, 0.0);
         let cmds = unsafe { std::slice::from_raw_parts(efpc_draw_ptr(), n) }.iter().map(|v| v.to_bits()).collect();
         let text = unsafe { bytes(efpc_text_ptr(), efpc_text_len()) }.to_vec();
         efpc_status();

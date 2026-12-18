@@ -8,6 +8,7 @@
 //! tiles in order wins (with `rows`, any order within each row; with
 //! `orient`, every tile also upright).
 
+use crate::cursor;
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
@@ -263,25 +264,11 @@ impl TwiddleGame {
     }
 
     /// The cursor's frame goes around its whole block, not one cell, so it is
-    /// drawn here: the shared cursor's two rings at the block's size.
+    /// drawn here.
     fn draw_cursor(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let Some(i) = self.cursor.cell() else { return };
-        let (across, k) = (self.w - self.k + 1, self.k as f32);
-        let side = (9.0 / v.scale).max(k);
-        let x = (i % across) as f32 + (k - side) / 2.0;
-        let y = (i / across) as f32 + (k - side) / 2.0;
-        if x > v.x1 || y > v.y1 || x + side < v.x0 || y + side < v.y0 {
-            return;
-        }
-        // The lines are as thick as around one cell, unless drawn larger.
-        let unit = side / k;
-        for (inset, width, colour) in [(0.04, 0.07, t.accent), (0.105, 0.035, t.cell)] {
-            let (a, b, width) = (inset * unit, side - inset * unit, width * unit);
-            c.line(x + a - width / 2.0, y + a, x + b + width / 2.0, y + a, width, colour);
-            c.line(x + a - width / 2.0, y + b, x + b + width / 2.0, y + b, width, colour);
-            c.line(x + a, y + a, x + a, y + b, width, colour);
-            c.line(x + b, y + a, x + b, y + b, width, colour);
-        }
+        let across = self.w - self.k + 1;
+        cursor::frame(v, t, c, ((i % across) as f32, (i / across) as f32), self.k as f32);
     }
 
     /// The board with the block of the last turn still `left` of its quarter

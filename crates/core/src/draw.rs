@@ -107,11 +107,22 @@ impl View {
 
 #[derive(Default)]
 pub struct Canvas {
+    /// Screen pixels per world unit as the client paints the commands, where
+    /// that is not [`View::scale`] (it draws a small view as at a large one:
+    /// web/app.js `DETAIL`); 0: it is.
+    pub shown: f32,
     pub cmds: Vec<f32>,
     pub text: Vec<u8>,
 }
 
 impl Canvas {
+    /// The screen pixels per world unit while cells are too small for thin
+    /// lines to be seen; `None` at normal zoom.
+    pub fn tiny(&self, v: &View) -> Option<f32> {
+        let px = if self.shown > 0.0 { self.shown } else { v.scale };
+        (px < 12.0).then_some(px)
+    }
+
     pub fn clear(&mut self) {
         self.cmds.clear();
         self.text.clear();

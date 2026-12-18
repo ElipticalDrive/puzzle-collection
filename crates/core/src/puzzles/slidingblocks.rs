@@ -1288,7 +1288,7 @@ impl Blocks {
             let (x, y) = (WALL + x, WALL + y);
             let (bw, bh) = (self.tray.shape[b].0 as f32, self.tray.shape[b].1 as f32);
             // At least a few pixels wide on the largest trays.
-            let unit = (2.0 / (0.08 * v.scale)).max(1.0);
+            let unit = (2.0 / (0.08 * c.tiny(v).unwrap_or(v.scale))).max(1.0);
             for (inset, width, colour) in [(0.08, 0.08, t.accent), (0.15, 0.05, t.cell)] {
                 let (inset, width) = (inset * unit, width * unit);
                 let (a, z) = (x + inset, x + bw - inset);

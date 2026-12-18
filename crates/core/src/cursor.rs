@@ -92,26 +92,34 @@ impl Cursor {
     }
 
     /// Draw it; call this last. Where cells are too small to see it is drawn
-    /// larger than its cell. Two frames, accent and cell colour: one of them
-    /// differs from whatever fills the cell.
+    /// larger than its cell (see [`frame`]).
     pub fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let Some(i) = self.cell() else { return };
-        let side = (9.0 / v.scale).max(1.0);
-        let x = self.corner.0 + (i % self.w) as f32 + 0.5 - side / 2.0;
-        let y = self.corner.1 + (i / self.w) as f32 + 0.5 - side / 2.0;
-        if x > v.x1 || y > v.y1 || x + side < v.x0 || y + side < v.y0 {
-            return;
-        }
-        // The accent frame, and inside it a thin one in the cell's colour, so
-        // the cursor is also seen on a cell filled with the accent.
-        let rings = [(0.04, 0.07, t.accent), (0.105, 0.035, t.cell)];
-        for (inset, width, colour) in rings {
-            let (a, b, width) = (inset * side, (1.0 - inset) * side, width * side);
-            c.line(x + a - width / 2.0, y + a, x + b + width / 2.0, y + a, width, colour);
-            c.line(x + a - width / 2.0, y + b, x + b + width / 2.0, y + b, width, colour);
-            c.line(x + a, y + a, x + a, y + b, width, colour);
-            c.line(x + b, y + a, x + b, y + b, width, colour);
-        }
+        let (x, y) = (self.corner.0 + (i % self.w) as f32, self.corner.1 + (i / self.w) as f32);
+        frame(v, t, c, (x, y), 1.0);
+    }
+}
+
+/// The cursor's frame around the `side`×`side` cells at `at`: two frames,
+/// accent and cell colour, so that one of them differs from whatever fills the
+/// cell. Where cells are tiny ([`Canvas::tiny`]) the accent one is 2 screen
+/// pixels thick and at least 14 across, centred on the cells.
+pub(crate) fn frame(v: &View, t: &Theme, c: &mut Canvas, at: (f32, f32), side: f32) {
+    // Each ring: how far its middle is inside the edge, and its width.
+    let (size, rings) = match c.tiny(v) {
+        Some(px) => (side.max(14.0 / px), [(1.0 / px, 2.0 / px), (2.5 / px, 1.0 / px)]),
+        None => (side, [(0.04, 0.07), (0.105, 0.035)]),
+    };
+    let (x, y) = (at.0 + (side - size) / 2.0, at.1 + (side - size) / 2.0);
+    if x > v.x1 || y > v.y1 || x + size < v.x0 || y + size < v.y0 {
+        return;
+    }
+    for ((inset, width), colour) in rings.into_iter().zip([t.accent, t.cell]) {
+        let (a, b) = (inset, size - inset);
+        c.line(x + a - width / 2.0, y + a, x + b + width / 2.0, y + a, width, colour);
+        c.line(x + a - width / 2.0, y + b, x + b + width / 2.0, y + b, width, colour);
+        c.line(x + a, y + a, x + a, y + b, width, colour);
+        c.line(x + b, y + a, x + b, y + b, width, colour);
     }
 }
 
@@ -196,7 +204,17 @@ mod tests {
         // The top line: it starts half its width left of the frame, to close the corner.
         assert!((near[1] - 1.005).abs() < 1e-4 && near[2] == 2.04, "{near:?}");
         assert!(lines(&c, 20.0, 30.0).is_empty());
-        let far = lines(&c, 0.0, 1.0);
-        assert!(far[3] - far[1] > 8.0, "{far:?}");
+        // Tiny cells: the accent frame is 2 pixels thick and 14 across.
+        let far = lines(&c, 0.0, 4.0);
+        assert!((far[5] - 0.5).abs() < 1e-4 && (far[3] - far[1] - 3.5).abs() < 1e-4, "{far:?}");
+        // The same where the client draws a small view as at a large scale.
+        let mut canvas = Canvas { shown: 4.0, ..Canvas::default() };
+        c.draw(&View { x0: 0.0, y0: 0.0, x1: 50.0, y1: 50.0, scale: 48.0 }, &Theme::LIGHT, &mut canvas);
+        assert_eq!(canvas.cmds, far);
+        // At normal zoom what is shown changes nothing.
+        canvas.clear();
+        canvas.shown = 30.0;
+        c.draw(&View { x0: 0.0, y0: 0.0, x1: 50.0, y1: 50.0, scale: 48.0 }, &Theme::LIGHT, &mut canvas);
+        assert_eq!(canvas.cmds, near);
     }
 }

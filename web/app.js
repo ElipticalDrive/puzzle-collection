@@ -142,10 +142,10 @@ function asTiles(s) {
   return fullDetail() && tileView.suits(s);
 }
 
-/** Draw what goes over the tiles, world (0, 0) at the device pixel (x, y) of `c`. */
-function paintOver(c, s, x, y, dark, t = 1) {
+/** Draw what goes over the tiles, world (0, 0) at the device pixel (x, y) of `c`; `shown`: screen pixels a cell. */
+function paintOver(c, s, x, y, dark, t = 1, shown = s) {
   const { cmds, text } = engine.drawOver(-x / s, -y / s, (c.canvas.width - x) / s, (c.canvas.height - y) / s,
-    DETAIL.scale, dark, t);
+    DETAIL.scale, dark, t, shown);
   paint(c, cmds, text, s, x, y);
 }
 
@@ -162,7 +162,7 @@ function render() {
     const y = Math.round(-view.oy * s);
     const t = motionNow();
     tileView.paint(ctx, s, x, y, dark, t);
-    paintOver(ctx, s, x, y, dark, t);
+    paintOver(ctx, s, x, y, dark, t, view.scale);
     saveSoon();
     return;
   }
@@ -171,7 +171,7 @@ function render() {
   if (!current) return;
   const x1 = view.ox + canvas.width / s;
   const y1 = view.oy + canvas.height / s;
-  const { cmds, text } = engine.draw(view.ox, view.oy, x1, y1, engineScale(s, x1, y1), dark, motionNow());
+  const { cmds, text } = engine.draw(view.ox, view.oy, x1, y1, engineScale(s, x1, y1), dark, motionNow(), view.scale);
   paint(ctx, cmds, text, s, -view.ox * s, -view.oy * s);
   saveSoon();
 }
@@ -380,7 +380,7 @@ function renderWholeBoard() {
       c.rect(x, y, x1 - x, y1 - y);
       c.clip();
       const { cmds, text } = engine.draw((x - ox) / scale - extra, (y - oy) / scale - extra,
-        (x1 - ox) / scale + extra, (y1 - oy) / scale + extra, drawScale, dark);
+        (x1 - ox) / scale + extra, (y1 - oy) / scale + extra, drawScale, dark, 1, scale);
       paint(c, cmds, text, scale, ox, oy);
       c.restore();
     }

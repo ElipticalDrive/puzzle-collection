@@ -633,7 +633,7 @@ impl TubeGame {
     fn frame(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let Some(i) = self.cursor.cell() else { return };
         let (x, y) = self.layout.origin(i);
-        let width = (2.5 / v.scale).max(0.08);
+        let width = (2.5 / c.tiny(v).unwrap_or(v.scale)).max(0.08);
         for (inset, width, colour) in [(0.0, width, t.accent), (0.75 * width, width / 2.0, t.cell)] {
             let (l, r) = (x - 0.69 + inset, x + 0.69 - inset);
             let (a, b) = (y - 0.05 + inset, y + self.tubes.cap as f32 + 1.4 - inset);
