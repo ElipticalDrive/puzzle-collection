@@ -427,15 +427,25 @@ mod tests {
         assert!(fill(&shot(&*g, Some(0.0), 40.0), 0.0, 0.0, on));
         g.redo();
         assert_eq!(g.anim_ms(), FADE_MS);
-        // Several presses taken back at once, and a solve, are shown at rest.
-        click(&mut *g, 2.5, 2.5);
-        g.restart();
-        assert_eq!(g.anim_ms(), 0);
-        assert_eq!(shot(&*g, Some(0.5), 40.0), shot(&*g, None, 40.0));
+        // A restart is shown at rest, after one press or several; so is a solve.
+        for presses in [1, 3] {
+            g.restart();
+            for x in 0..presses {
+                click(&mut *g, x as f32 + 0.5, 2.5);
+                assert_eq!(g.anim_ms(), FADE_MS);
+            }
+            assert!(g.restart());
+            assert_eq!(g.anim_ms(), 0);
+            assert_eq!(shot(&*g, Some(0.5), 40.0), shot(&*g, None, 40.0));
+        }
         let mut g = load("lights", &generate("lights", "w=5,h=5", "s").unwrap()).unwrap();
         assert!(g.solve());
         assert_eq!(g.anim_ms(), 0);
         g.undo();
+        assert_eq!(g.anim_ms(), 0);
+        // So is restarting a solve, which is one move.
+        g.redo();
+        assert!(g.restart());
         assert_eq!(g.anim_ms(), 0);
     }
 

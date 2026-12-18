@@ -21,7 +21,8 @@
 //!
 //! After a fill the new colour spreads over the old area as a wave from the
 //! top-left cell (by distance in cells, x + y); the absorbed cells wear it
-//! already. Undo and Solve show at once.
+//! already. Undoing one fill sweeps the area back to its old colour the same
+//! way; Restart and Solve show at once.
 
 use crate::game::cell_at;
 use std::collections::HashSet;
@@ -275,7 +276,7 @@ struct FloodGame {
     seq: Vec<u8>,
     /// The largest x + y among the owned cells.
     far: usize,
-    /// The last move's fill, for showing it; `None` after any other move.
+    /// The last move's fill or its undoing, for showing it; `None` after Solve.
     spread: Option<Spread>,
 }
 
@@ -285,6 +286,7 @@ struct Spread {
     /// The largest x + y of the area as it was.
     far: usize,
     /// The cells just absorbed: they wore the new colour before the move.
+    /// Empty when the move undid a fill.
     fresh: HashSet<u32>,
 }
 
@@ -358,7 +360,8 @@ impl Rules for FloodGame {
             FloodMove::Revert(prev, far, absorbed) => {
                 let was = self.board.cur;
                 self.board.revert(prev, &absorbed);
-                (self.far, self.spread) = (far, None);
+                self.far = far;
+                self.spread = Some(Spread { from: was, far, fresh: HashSet::new() });
                 FloodMove::Fill(was)
             }
             FloodMove::Restore(s) => {
@@ -416,7 +419,7 @@ impl Rules for FloodGame {
 }
 
 impl FloodGame {
-    /// The board with the last fill's colour `done` (0..=1) of the way across
+    /// The board with the last move's colour `done` (0..=1) of the way across
     /// the area it had; costs what a still draw does.
     fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
         // Owned cells at this x + y or beyond still wear the old colour.
@@ -680,8 +683,11 @@ mod tests {
                 assert_ne!(picture(&*game, Some(0.0)), picture(&*game, Some(1.0)));
                 assert_eq!(picture(&*game, Some(1.0)), after);
             }
+            let before = picture(&*game, None);
             assert!(game.undo());
-            assert_eq!(game.anim_ms(), 0);
+            assert_eq!(game.anim_ms(), SPREAD_MS);
+            assert_eq!(picture(&*game, Some(0.0)), before);
+            assert_eq!(picture(&*game, Some(1.0)), picture(&*game, None));
             assert!(game.redo());
             assert_eq!(game.anim_ms(), SPREAD_MS);
             assert!(game.restart());

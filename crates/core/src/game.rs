@@ -178,8 +178,9 @@ pub struct Session<R: Rules> {
     stroke_moved: bool,
     /// Moves applied so far, wrapping.
     epoch: u32,
-    /// The last change applied several moves at once; it is shown at rest.
-    several: bool,
+    /// The last change is shown at rest: it took several moves at once, or
+    /// was a restart or a solve.
+    at_rest: bool,
 }
 
 impl<R: Rules> Session<R> {
@@ -191,7 +192,7 @@ impl<R: Rules> Session<R> {
             in_stroke: false,
             stroke_moved: false,
             epoch: 0,
-            several: false,
+            at_rest: false,
         }
     }
 
@@ -201,14 +202,14 @@ impl<R: Rules> Session<R> {
 
     fn apply(&mut self, mv: R::Move) -> R::Move {
         self.epoch = self.epoch.wrapping_add(1);
-        self.several = false;
+        self.at_rest = false;
         self.rules.apply(mv)
     }
 
     /// Note whether the change that began at epoch `before` took several moves.
     fn changed_since(&mut self, before: u32) -> bool {
         let moves = self.epoch.wrapping_sub(before);
-        self.several = if moves == 0 { self.several } else { moves > 1 };
+        self.at_rest = if moves == 0 { self.at_rest } else { moves > 1 };
         moves > 0
     }
 
@@ -276,7 +277,10 @@ impl<R: Rules> Game for Session<R> {
     fn restart(&mut self) -> bool {
         let before = self.epoch;
         while self.undo() {}
-        self.changed_since(before)
+        // Even a single move taken back this way has no motion.
+        let changed = self.changed_since(before);
+        self.at_rest |= changed;
+        changed
     }
 
     fn solve(&mut self) -> bool {
@@ -285,6 +289,7 @@ impl<R: Rules> Game for Session<R> {
         }
         self.in_stroke = false;
         self.push(self.rules.solve_move());
+        self.at_rest = true;
         true
     }
 
@@ -309,11 +314,11 @@ impl<R: Rules> Game for Session<R> {
     }
 
     fn anim_ms(&self) -> u32 {
-        if self.several { 0 } else { self.rules.anim_ms() }
+        if self.at_rest { 0 } else { self.rules.anim_ms() }
     }
 
     fn draw_anim(&self, view: &View, theme: &Theme, canvas: &mut Canvas, t: f32) {
-        if self.several {
+        if self.at_rest {
             self.rules.draw(view, theme, canvas)
         } else {
             self.rules.draw_anim(view, theme, canvas, t.clamp(0.0, 1.0))
