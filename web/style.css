@@ -329,7 +329,8 @@ main {
   white-space: nowrap;
   cursor: pointer;
 }
-#tree-list span { overflow: hidden; text-overflow: ellipsis; }
+/* A row is never cut: with many branch lanes the list scrolls sideways. */
+#tree-list span { flex: none; }
 #tree-list svg { flex: none; }
 #tree-list .path { color: var(--ink); }
 #tree-list [data-node]:hover { background: var(--hover); }

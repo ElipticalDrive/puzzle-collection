@@ -1033,11 +1033,8 @@ impl Rules for PipesGame {
 
     fn label(&self, mv: &PipesMove) -> Option<String> {
         let PipesMove::Turn(i, q) = *mv else { return None };
-        let way = match q & 3 {
-            1 => "right",
-            3 => "left",
-            _ => "twice",
-        };
+        // A move of the player's is one quarter turn.
+        let way = if q & 3 == 1 { "right" } else { "left" };
         Some(format!("r{}c{} turned {way}", i as usize / self.w + 1, i as usize % self.w + 1))
     }
 

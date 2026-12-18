@@ -739,7 +739,51 @@ async def undo_tree(board):
     return "a move after an undo starts a branch, the tree shows both and goes to either, by mouse and by keys, also after a reload"
 
 
-PARTS = [("beside the board", beside_the_board), ("the hand", the_hand), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
+async def tree_lanes(board):
+    """A row of the undo tree is whole however many branch lanes are left of it. 50000 moves
+    allow 16 lanes, and a tree that has them takes thousands of moves to play: the rows here are
+    made up, a fork a row, and given to the page's own list."""
+    page = board.page
+    for width, height in [(390, 700), (1280, 800)]:
+        await page.call("Emulation.setDeviceMetricsOverride", width=width, height=height,
+                        deviceScaleFactor=1, mobile=False)
+        await board.open("lights", "w=5,h=5", "lanes")
+        await board.button("tree")
+        cut = await page.js("""import(new URL('history.js', document.baseURI)).then(({ HistoryList }) => {
+            const old = document.getElementById('tree-list');
+            const list = old.cloneNode(false);
+            old.replaceWith(list);
+            window.treeList = old;
+            const rows = new Uint32Array(16 * 4);
+            // Forked, on the path, something after it; the last is where the game is.
+            for (let i = 0; i < 16; i++) rows.set([i, i, (1 << i) - 1, i === 0 ? 10 : i < 15 ? 14 : 7], 4 * i);
+            const engine = { history: () => rows, nodeLabel: () => 'path 999999: 4000000 erased +999' };
+            new HistoryList(list, document.createElement('p'), () => {}).update(engine, true);
+            const box = list.getBoundingClientRect();
+            const words = [...list.querySelectorAll('[data-node] span')];
+            const last = words.at(-1).parentElement.getBoundingClientRect();
+            const end = words.at(-1).getBoundingClientRect();
+            return {
+                rows: words.length,
+                whole: words.every((w) => w.scrollWidth <= w.clientWidth),
+                shown: end.left >= box.left && end.right <= box.left + list.clientWidth
+                    && last.bottom <= box.top + list.clientTop + list.clientHeight + 0.5,
+                reached: words.every((w) => w.offsetLeft + w.offsetWidth <= list.scrollWidth),
+                // The first lane whose row is wider than the list.
+                first: words.findIndex((w) => w.offsetLeft + w.offsetWidth > list.clientWidth),
+                sideways: list.scrollLeft,
+            };
+        })""")
+        check(cut["rows"] == 16 and cut["whole"] and cut["shown"] and cut["reached"] and cut["sideways"] > 0,
+              f"16 lanes at {width} px: {cut}")
+        await board.shot(f"tree-lanes-{width}")
+        # The page's own list back, and the panel closed, for what comes after.
+        await page.js("document.getElementById('tree-list').replaceWith(window.treeList)")
+        await board.button("tree")
+    await page.call("Emulation.clearDeviceMetricsOverride")
+
+
+PARTS = [("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
          ("leaving", leaving), ("first visit", first_visit)]

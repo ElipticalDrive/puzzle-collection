@@ -55,6 +55,8 @@ export class HistoryList {
     this.head = 0;
     /** The row the keys are on. */
     this.active = 0;
+    /** The width of the widest row made since the tree was read, if one was wider than the list. */
+    this.wide = 0;
     this.space = document.createElement('div');
     list.replaceChildren(this.space);
     list.addEventListener('scroll', () => this.paint());
@@ -85,18 +87,28 @@ export class HistoryList {
       ? 'Your moves will be listed here. A move made after an undo starts a new branch, and the old one is kept.'
       : `${moves} ${moves === 1 ? 'move' : 'moves'}, ${ends} ${ends === 1 ? 'branch' : 'branches'}. Choose a move to go to it.`;
     this.space.style.height = `${this.count * ROW}px`;
+    this.wide = 0;
+    this.space.style.minWidth = '';
     this.reveal(this.head, centre);
   }
 
   /** Scroll as little as shows row `i` with one on each side, or to have it in the middle. */
   reveal(i, centre) {
     const { list } = this;
-    const height = list.clientHeight;
     const top = i * ROW;
-    if (centre) list.scrollTop = top - (height - ROW) / 2;
-    else if (top - ROW < list.scrollTop) list.scrollTop = top - ROW;
-    else if (top + 2 * ROW > list.scrollTop + height) list.scrollTop = top + 2 * ROW - height;
-    this.paint();
+    const place = () => {
+      const height = list.clientHeight;
+      if (centre) list.scrollTop = top - (height - ROW) / 2;
+      else if (top - ROW < list.scrollTop) list.scrollTop = top - ROW;
+      else if (top + 2 * ROW > list.scrollTop + height) list.scrollTop = top + 2 * ROW - height;
+      this.paint();
+    };
+    place();
+    // Rows wider than the list bring a scrollbar, which takes from its height.
+    place();
+    // Sideways, as little as shows the end of the row's words.
+    const words = document.getElementById(`tree-row-${i}`)?.lastChild;
+    if (words) list.scrollLeft = Math.max(0, words.offsetLeft + words.offsetWidth + 10 - list.clientWidth);
   }
 
   /** Make the rows in view. */
@@ -122,6 +134,12 @@ export class HistoryList {
       made.push(row);
     }
     this.space.replaceChildren(...made);
+    // Only rows in view exist, so the width grows as wider ones come and is kept.
+    const wide = Math.max(this.wide, ...made.map((row) => (row.scrollWidth > row.clientWidth ? row.scrollWidth : 0)));
+    if (wide > this.wide) {
+      this.wide = wide;
+      this.space.style.minWidth = `${wide}px`;
+    }
     list.setAttribute('aria-activedescendant', `tree-row-${this.active}`);
   }
 
