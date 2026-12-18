@@ -577,6 +577,8 @@ fn unique_board(w: usize, h: usize, rng: &mut Rng) -> Result<Board, String> {
 }
 
 struct Tank {
+    /// Far-out tone of each tank, 0 to 2, unlike its neighbours' where three are enough.
+    tone: Vec<u8>,
     w: usize,
     h: usize,
     tanks: Tanks,
@@ -602,11 +604,59 @@ enum Move {
     All(Vec<u32>, Vec<u32>),
 }
 
+/// How a row's or column's water stands against its number; the later, the more
+/// it wants a look, so a bar that stands for several shows the greatest.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Fill {
+    Done,
+    Open,
+    Over,
+}
+
+fn state(have: u32, want: u32) -> Fill {
+    match have.cmp(&want) {
+        std::cmp::Ordering::Less => Fill::Open,
+        std::cmp::Ordering::Equal => Fill::Done,
+        std::cmp::Ordering::Greater => Fill::Over,
+    }
+}
+
+/// The colour `percent` of the way from `a` to `b`.
+fn mix(a: u32, b: u32, percent: u32) -> u32 {
+    let part = |shift: u32| ((a >> shift & 255) * (100 - percent) + (b >> shift & 255) * percent) / 100;
+    part(16) << 16 | part(8) << 8 | part(0)
+}
+
+/// Far-out colours: the three tones of untouched tanks, then a marked cell.
+fn far_tones(t: &Theme) -> [u32; 4] {
+    [0, 17, 34, 75].map(|percent| mix(t.cell, t.ink, percent))
+}
+
+/// Gives each tank in turn the first of three tones no earlier neighbour has.
+fn tones(w: usize, h: usize, tanks: &Tanks) -> Vec<u8> {
+    let mut tone: Vec<u8> = Vec::with_capacity(tanks.len());
+    for t in 0..tanks.len() {
+        let mut used = 0u32;
+        for &i in tanks.own(t) {
+            for j in neighbours(w, h, i as usize) {
+                let other = tanks.of[j] as usize;
+                if other < t {
+                    used |= 1 << tone[other];
+                }
+            }
+        }
+        let free = used.trailing_ones();
+        tone.push(if free < 3 { free as u8 } else { (t % 3) as u8 });
+    }
+    tone
+}
+
 impl Tank {
     fn new(w: usize, h: usize, tanks: Tanks, sol: Vec<u32>) -> Tank {
         let (want_rows, want_cols) = tanks.counts(w, h, &sol);
         let n = tanks.len();
         Tank {
+            tone: tones(w, h, &tanks),
             w,
             h,
             sol,
@@ -670,6 +720,21 @@ impl Tank {
             return Act::None;
         }
         Act::Move(Move::Set { tank: t as u32, level: new_level, cap: new_cap })
+    }
+}
+
+/// Calls `bar(start, length, state)` for the lines `from..to` of `n`, sampled
+/// `s` together, joining neighbouring samples that stand alike.
+fn bars(from: usize, to: usize, n: usize, s: usize, have: &[u32], want: &[u32], mut bar: impl FnMut(f32, f32, Fill)) {
+    let worst = |a: usize| (a..(a + s).min(n)).map(|i| state(have[i], want[i])).max().unwrap_or(Fill::Done);
+    let mut a = from;
+    while a < to {
+        let (start, fill) = (a, worst(a));
+        a += s;
+        while a < to && worst(a) == fill {
+            a += s;
+        }
+        bar(start as f32, (a.min(n) - start) as f32, fill);
     }
 }
 
@@ -744,6 +809,7 @@ impl Rules for Tank {
         let py = |y: usize| my + y as f32;
         // Too small for tank borders: dry cells show their tank as one of three
         // tones, and a mark as a fourth.
+        let far = far_tones(t);
         let flat = s > 1 || v.scale < 4.0;
         let fill = |i: usize| {
             if self.water[i] {
@@ -754,9 +820,9 @@ impl Rules for Tank {
             }
             let tank = self.tanks.of[i] as usize;
             if self.tanks.bottom[tank] - (i / w) as u32 >= self.cap[tank] {
-                t.ink_soft
+                far[3]
             } else {
-                [t.cell, t.given, t.grid][tank % 3]
+                far[self.tone[tank] as usize]
             }
         };
         for y in (y0..y1).step_by(s) {
@@ -826,10 +892,10 @@ impl Rules for Tank {
         c.line(mx, my - 0.05, mx, low + 0.05, 0.1, t.grid_bold);
         c.line(right, my - 0.05, right, low + 0.05, 0.1, t.grid_bold);
         if s == 1 && v.scale >= 9.0 {
-            let colour = |have: u32, want: u32| match have.cmp(&want) {
-                std::cmp::Ordering::Less => t.ink,
-                std::cmp::Ordering::Equal => t.ink_soft,
-                std::cmp::Ordering::Greater => t.err,
+            let colour = |have: u32, want: u32| match state(have, want) {
+                Fill::Open => t.ink,
+                Fill::Done => t.ink_soft,
+                Fill::Over => t.err,
             };
             // Smaller text for numbers of three or four digits.
             let size = |n: u32, room: f32| (room / (0.62 * (n.max(1).ilog10() + 1) as f32)).min(0.6);
@@ -841,6 +907,19 @@ impl Rules for Tank {
                 let n = self.want_cols[x];
                 c.num(px(x) + 0.5, my * 0.5, size(n, 0.9), colour(self.cols[x], n), n as u64);
             }
+        } else {
+            // Too small for numbers: a bar per row and column says how it stands.
+            let colour = |fill: Fill| match fill {
+                Fill::Done => t.good,
+                Fill::Open => t.ink_soft,
+                Fill::Over => t.err,
+            };
+            bars(y0, y1, h, s, &self.rows, &self.want_rows, |at, len, fill| {
+                c.rect(0.0, my + at, mx * 0.85, len, colour(fill));
+            });
+            bars(x0, x1, w, s, &self.cols, &self.want_cols, |at, len, fill| {
+                c.rect(mx + at, 0.0, len, my * 0.85, colour(fill));
+            });
         }
     }
 }
@@ -1027,12 +1106,29 @@ mod tests {
         let mut g = Tank::new(p.w, p.h, tanks, p.sol.clone());
         let t = Theme::LIGHT;
         let seen = far(&|v, c| g.draw(v, &t, c), g.size());
-        assert!([t.given, t.grid].iter().all(|col| seen.contains(col)) && !seen.contains(&WATER));
+        let far_of = far_tones(&t);
+        assert!(far_of[..3].iter().all(|col| seen.contains(col)) && !seen.contains(&WATER));
+        assert!(seen.contains(&t.ink_soft) && !seen.contains(&t.err));
         for (n, &k) in p.sol.iter().enumerate() {
             g.pour(n, k);
             g.cap[n] = k;
         }
         let seen = far(&|v, c| g.draw(v, &t, c), g.size());
-        assert!([WATER, t.ink_soft].iter().all(|col| seen.contains(col)));
+        assert!([WATER, far_of[3], t.good].iter().all(|col| seen.contains(col)));
+        assert!(!seen.contains(&t.err));
+    }
+
+    #[test]
+    fn far_bars_show_the_worst_of_the_rows_they_stand_for() {
+        let (have, want) = ([1, 1, 1, 1, 0, 3, 2], [1, 1, 1, 1, 2, 2, 2]);
+        let seen = |from, s| {
+            let mut got = Vec::new();
+            bars(from, 7, 7, s, &have, &want, |at, len, fill| got.push((at as usize, len as usize, fill)));
+            got
+        };
+        use Fill::*;
+        assert_eq!(seen(0, 1), [(0, 4, Done), (4, 1, Open), (5, 1, Over), (6, 1, Done)]);
+        assert_eq!(seen(0, 3), [(0, 3, Done), (3, 3, Over), (6, 1, Done)]);
+        assert_eq!(seen(4, 2), [(4, 2, Over), (6, 1, Done)]);
     }
 }
