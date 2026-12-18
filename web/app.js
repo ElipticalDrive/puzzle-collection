@@ -529,18 +529,20 @@ let starts = 0;
 
 /**
  * Show a game: the saved one of its kind if that is what is asked for (no seed, or the same puzzle),
- * unless `fresh`; else a new one. Missing params fall back to the last used, missing seed to a random one.
+ * unless `fresh`; else a new one. Missing params fall back to the last used, or on a first visit to the
+ * first preset; missing seed to a random one.
  * Returns null when the game is on screen, otherwise the error.
  */
 async function start(id, params, seed, fresh = false) {
   const turn = ++starts;
   cancelGeneration();
   const puzzle = catalog.find((p) => p.id === id) || catalog[0];
+  const asked = params ?? store.get(`efpc.params.${puzzle.id}`);
   let canonical;
   try {
-    canonical = engine.normalize(puzzle.id, params ?? store.get(`efpc.params.${puzzle.id}`) ?? '');
+    canonical = asked === null ? firstParams(puzzle) : engine.normalize(puzzle.id, asked);
   } catch {
-    canonical = engine.normalize(puzzle.id, '');
+    canonical = firstParams(puzzle);
   }
   const game = { puzzle, params: canonical, seed: seed || randomSeed() };
 
@@ -712,6 +714,14 @@ function markUnfinished(id, on) {
 function presetParams(puzzle) {
   puzzle.canonical ??= puzzle.presets.map((p) => engine.normalize(puzzle.id, p.params));
   return puzzle.canonical;
+}
+
+/**
+ * What a puzzle starts with when nothing says otherwise: its first preset. The engine's defaults
+ * are not that: a setting added later is off in them, so that old seeds keep their boards.
+ */
+function firstParams(puzzle) {
+  return presetParams(puzzle)[0] ?? engine.normalize(puzzle.id, '');
 }
 
 function valuesOf(params) {

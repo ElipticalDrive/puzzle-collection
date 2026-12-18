@@ -3,8 +3,8 @@
 
     cargo xtask web && scripts/page_test.py
 
-Serves web/, opens the start page, then every puzzle of the chooser at its default parameters
-with a fixed seed, and left-clicks the middle of each board; then drags, turns the wheel, moves the
+Serves web/, opens the start page, then every puzzle of the chooser at its first preset's
+parameters with a fixed seed, and left-clicks the middle of each board; then drags, turns the wheel, moves the
 view and leaves the page (page_moves.py), printing a line for each part that holds. Fails on an uncaught exception, a
 failed load, a `console.error` (of the page or its worker), or a puzzle that does not come on
 screen; each is printed with the puzzle it happened on and, where known, file and line.

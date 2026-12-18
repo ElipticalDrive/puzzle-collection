@@ -443,7 +443,34 @@ async def leaving(board):
     return "a move made just before leaving the page or reloading it is there again (10 times each)"
 
 
+async def first_visit(board):
+    page = board.page
+    async def visit(stored):
+        """Open #pipes with an empty store but for `stored`; the parameters the address then shows."""
+        await page.call("Page.navigate", url="about:blank")
+        origin = board.site.rstrip("/")
+        await page.call("Storage.clearDataForOrigin", origin=origin, storageTypes="all")
+        # Put there before the page's own scripts run.
+        script = None
+        if stored is not None:
+            source = f"localStorage.setItem('efpc.params.pipes', {json.dumps(stored)})"
+            script = (await page.call("Page.addScriptToEvaluateOnNewDocument", source=source))["identifier"]
+        await page.call("Page.navigate", url=f"{board.site}#pipes")
+        check(await board.opened(page, None), "#pipes did not come up")
+        if script is not None:
+            await page.call("Page.removeScriptToEvaluateOnNewDocument", identifier=script)
+        return await page.js("location.hash.split('/')[1]")
+
+    first = await visit(None)
+    check("w=5,h=5" in first and "unique=on" in first, f"a first visit to Pipes opened {first}, not its first preset")
+    used = await visit("w=7,h=6,wrap=off,unique=off")
+    check("w=7,h=6" in used and "unique=off" in used, f"stored parameters were not used: {used}")
+    bad = await visit("nothing=1")
+    check(bad == first, f"stored parameters that say nothing opened {bad}, not {first}")
+    return "a first visit opens a puzzle's first preset; stored parameters are used"
+
+
 PARTS = [("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list),
          ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
-         ("leaving", leaving)]
+         ("leaving", leaving), ("first visit", first_visit)]
