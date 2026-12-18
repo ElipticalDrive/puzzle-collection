@@ -327,6 +327,19 @@ main {
   font-variant-numeric: tabular-nums;
 }
 
+/* Too many for the usual rows (fitTools in app.js): equal columns, all in view.
+   Where even that is too tall, the bar scrolls down only. */
+#tools.compact {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(28px, 1fr));
+  gap: 4px;
+  padding-block: 6px;
+  max-height: 40vh;
+}
+#tools.compact button { min-width: 0; height: 28px; padding: 0; font-size: 0.85rem; }
+#tools.compact button.word { grid-column: span 2; }
+#tools.compact button[aria-pressed="true"] { outline-width: 2px; outline-offset: 0; }
+
 /* A colour tool is a swatch; its label sits on a readable chip. */
 #tools button[data-color] { color: #16171a; border-color: rgb(0 0 0 / 0.25); }
 #tools button[data-color]:hover { filter: brightness(1.06); }
