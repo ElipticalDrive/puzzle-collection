@@ -80,6 +80,9 @@ button.primary:hover:not(:disabled) { background: var(--accent); filter: brightn
 
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
+/* Panels take the focus when pressed, without a ring of their own. */
+#sidebar:focus, #puzzles:focus, #bar:focus, #tools:focus, #new-menu:focus, #foot:focus { outline: none; }
+
 /* Sidebar */
 
 #sidebar {
@@ -144,6 +147,9 @@ button.primary:hover:not(:disabled) { background: var(--accent); filter: brightn
 #puzzles a.active { outline: 2px solid var(--accent); outline-offset: -2px; }
 #puzzles a[aria-current="page"].active { outline-color: var(--ink); }
 #puzzles a[aria-current="page"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+
+#puzzles a small { margin-left: 0.5rem; color: var(--ink-soft); font-size: 0.78rem; font-weight: 400; }
+#puzzles a[aria-current="page"] small { color: inherit; }
 
 #sidebar footer { padding: 0.6rem; border-top: 1px solid var(--line); }
 #sidebar footer button { width: 100%; }

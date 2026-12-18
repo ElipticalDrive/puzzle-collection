@@ -54,6 +54,77 @@ pub fn normalize(id: &str, params: &str) -> Result<String, String> {
     Ok(Params::parse(puzzle.params(), params)?.encode())
 }
 
+/// Other names a puzzle goes by, keyed by id and sorted: words for the client's search, never a
+/// puzzle's title. A puzzle without an entry has none.
+const AKA: &[(&str, &[&str])] = &[
+    ("akari", &["Light Up", "Bijutsukan"]),
+    ("aquarium", &["Water Tanks"]),
+    ("arrowpath", &["Signpost"]),
+    ("battleships", &["Bimaru", "Solitaire Battleships", "Yubotu"]),
+    ("binairo", &["Takuzu", "Binary Puzzle", "Unruly", "Tic-Tac-Logic"]),
+    ("boxpusher", &["Sokoban", "Warehouse Keeper"]),
+    ("bridges", &["Bridges", "Hashi", "Chopsticks"]),
+    ("calcudoku", &["KenKen", "Keen", "Mathdoku"]),
+    ("codebreaker", &["Mastermind", "Guess", "Bulls and Cows"]),
+    ("cube", &["Cube", "Cube Roll"]),
+    ("dominosa", &["Domino Hunt", "Solitaire Dominoes"]),
+    ("fillomino", &["Filling", "Allied Occupation"]),
+    ("fivecells", &["Palisade", "FiveCells", "Faibu Seruzu"]),
+    ("flood", &["Flood", "Flood It"]),
+    ("futoshiki", &["Unequal", "More or Less", "Hutosiki"]),
+    ("galaxies", &["Galaxies", "Tentai Show"]),
+    ("gems", &["Inertia"]),
+    ("grouptable", &["Group", "Cayley Table"]),
+    ("hanoi", &["Towers of Hanoi", "Tower of Brahma"]),
+    ("haunted", &["Undead", "Ghosts Vampires and Zombies", "Haunted Mirror Maze"]),
+    ("heyawake", &["Heyawacky"]),
+    ("hitori", &["Singles"]),
+    ("kakurasu", &["Number Sums", "Kakurasu Sums"]),
+    ("kakuro", &["Cross Sums", "Kakro"]),
+    ("killer", &["Sum Number Place", "Samunamupure", "Sumdoku", "Solo Killer"]),
+    ("knightstour", &["Knight Tour", "Springer Tour"]),
+    ("kurodoko", &["Kuromasu", "Range"]),
+    ("lights", &["Lights Out", "Flip"]),
+    ("lits", &["Nuruomino"]),
+    ("magnets", &["Magnetic Plates", "Jishaku"]),
+    ("map", &["Map", "Four Colour Map"]),
+    ("masyu", &["Pearl", "Pearls"]),
+    ("mines", &["Mines"]),
+    ("mosaic", &["Fill-a-Pix", "Nurie-Puzzle"]),
+    ("nonogram", &["Picross", "Griddlers", "Paint by Numbers", "Hanjie", "Pattern"]),
+    ("norinori", &["Nori Nori", "Domino Shading"]),
+    ("numberlink", &["Arukone", "Number Link", "Flow"]),
+    ("numberpath", &["Hidato", "Hidoku", "Number Snake"]),
+    ("nurikabe", &["Islands in the Stream", "Cell Structure"]),
+    ("pegs", &["Pegs", "Solitaire", "Hi-Q"]),
+    ("pipes", &["Net", "NetWalk"]),
+    ("raydeduction", &["Black Box"]),
+    ("ripple", &["Hakyuu", "Hakyuu Kouka", "Seismic"]),
+    ("rowshift", &["Sixteen", "Loopover"]),
+    ("samegame", &["SameGame", "Chain Shot", "Bubble Breaker"]),
+    ("shikaku", &["Rectangles", "Rect", "Divide by Squares"]),
+    ("skyscrapers", &["Towers", "Skyscraper"]),
+    ("slants", &["Gokigen Naname", "Slant"]),
+    ("slidepipes", &["Netslide"]),
+    ("sliding", &["Fifteen", "15 Puzzle", "Gem Puzzle"]),
+    ("slidingblocks", &["Klotski", "Sliding Block Puzzle"]),
+    ("slither", &["Loopy", "Loop the Loop", "Fences"]),
+    ("starbattle", &["Two Not Touch"]),
+    ("sudoku", &["Number Place", "Solo"]),
+    ("suguru", &["Tectonic", "Number Blocks"]),
+    ("tents", &["Tents and Trees"]),
+    ("thermometers", &["Thermometer"]),
+    ("tracks", &["Tracks"]),
+    ("tubesort", &["Water Sort", "Ball Sort", "Color Sort"]),
+    ("twiddle", &["Twiddle", "Rotate"]),
+    ("untangle", &["Untangle", "Planarity"]),
+    ("yajilin", &["Arrow Ring", "Yajirin"]),
+];
+
+fn aka(id: &str) -> &'static [&'static str] {
+    AKA.iter().find(|(key, _)| *key == id).map_or(&[], |(_, names)| names)
+}
+
 fn json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
@@ -79,7 +150,14 @@ pub fn catalog_json() -> String {
         json_str(&mut o, p.id());
         o.push_str(",\"name\":");
         json_str(&mut o, p.name());
-        o.push_str(",\"blurb\":");
+        o.push_str(",\"aka\":[");
+        for (j, n) in aka(p.id()).iter().enumerate() {
+            if j > 0 {
+                o.push(',');
+            }
+            json_str(&mut o, n);
+        }
+        o.push_str("],\"blurb\":");
         json_str(&mut o, p.blurb());
         o.push_str(",\"help\":");
         json_str(&mut o, p.help());
@@ -125,4 +203,65 @@ pub fn catalog_json() -> String {
     }
     o.push(']');
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read one JSON value off the front of `s`; `None` if it is not well formed.
+    fn value(s: &str) -> Option<&str> {
+        let s = s.trim_start();
+        match s.chars().next()? {
+            '"' => {
+                let mut chars = s[1..].char_indices();
+                while let Some((i, c)) = chars.next() {
+                    match c {
+                        '"' => return Some(&s[i + 2..]),
+                        '\\' => _ = chars.next()?,
+                        _ => {}
+                    }
+                }
+                None
+            }
+            open @ ('[' | '{') => {
+                let close = if open == '[' { ']' } else { '}' };
+                let mut rest = s[1..].trim_start();
+                if let Some(after) = rest.strip_prefix(close) {
+                    return Some(after);
+                }
+                loop {
+                    if open == '{' {
+                        rest = value(rest)?.trim_start().strip_prefix(':')?;
+                    }
+                    rest = value(rest)?.trim_start();
+                    match rest.strip_prefix(',') {
+                        Some(next) => rest = next,
+                        None => return rest.strip_prefix(close),
+                    }
+                }
+            }
+            _ => {
+                let end = s.find([',', ']', '}']).unwrap_or(s.len());
+                let word = &s[..end];
+                (word == "true" || word == "false" || word.parse::<f64>().is_ok()).then(|| &s[end..])
+            }
+        }
+    }
+
+    #[test]
+    fn other_names() {
+        for (i, (id, names)) in AKA.iter().enumerate() {
+            let puzzle = find(id).unwrap_or_else(|| panic!("'{id}' is not a puzzle"));
+            assert!(i == 0 || AKA[i - 1].0 < *id, "'{id}' is out of order");
+            for name in *names {
+                assert!(!name.trim().is_empty(), "{id}: empty name");
+                assert!(name.to_lowercase() != puzzle.name().to_lowercase(), "{id}: '{name}' is its own name");
+            }
+        }
+        let json = catalog_json();
+        assert_eq!(value(&json), Some(""), "the catalogue is not JSON");
+        let with_names = json.matches("\"aka\":[\"").count();
+        assert!(with_names >= 40, "{with_names} puzzles have other names");
+    }
 }

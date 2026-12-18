@@ -874,6 +874,8 @@ canvas.addEventListener('mousedown', (e) => {
 });
 
 canvas.addEventListener('wheel', (e) => {
+  // Focus must not stay on something that is about to be hidden.
+  if (closePopups() || $('how').contains(document.activeElement)) focusBoard();
   if (!current) return;
   e.preventDefault();
   const unit = e.deltaMode === 1 ? 0.05 : e.deltaMode === 2 ? 1 : 0.0015;
@@ -977,6 +979,22 @@ function toggleHelp(open = !$('how').open) {
   else focusBoard();
 }
 
+/** The puzzle list is a drawer over the page only on narrow screens, where its button shows. */
+const drawerOpen = () => document.body.classList.contains('drawer') && $('menu').offsetParent !== null;
+
+/**
+ * A gesture on the board closes what is open over the page. True if a press doing so is then not
+ * also the board's: after the menu or the drawer, which are modal; not after "How to play", a panel
+ * to read beside the board while playing.
+ */
+function closePopups() {
+  const modal = !$('new-menu').hidden || drawerOpen();
+  if (drawerOpen()) closeList();
+  closeMenu();
+  $('how').open = false;
+  return modal;
+}
+
 function closeAll() {
   if (pending && current) abandon();
   closeMenu();
@@ -1004,6 +1022,9 @@ window.addEventListener('keydown', (e) => {
     }
   }
   if (target && target.closest('input, select, textarea')) return;
+  // In a panel to read or scroll, the arrows and Space are the browser's and the game gets nothing.
+  const reading = target && target.closest('#sidebar, #how-text');
+  if (reading && (e.code === 'Space' || e.key.startsWith('Arrow'))) return;
   const onControl = target && target.closest('button, a, summary');
 
   if (e.code === 'Space') {
@@ -1018,7 +1039,7 @@ window.addEventListener('keydown', (e) => {
   if (arrow && target && target.closest('#how')) return;
 
   // The game first. Shift+arrows and the Ctrl forms are always the page's.
-  if (current && !ctrl && !(arrow && e.shiftKey) && !(onControl && e.key === 'Enter')) {
+  if (current && !reading && !ctrl && !(arrow && e.shiftKey) && !(onControl && e.key === 'Enter')) {
     const code = KEYS[e.key] ?? (Array.from(e.key).length === 1 ? e.key.codePointAt(0) : null);
     if (code !== null) {
       const kind = keyKind(code);
@@ -1223,16 +1244,38 @@ $('custom').addEventListener('submit', async (e) => {
   focusField();
 });
 
-// Leaving the popover closes it. A click on the board only closes it: it is not also a move.
+// ------------------------------------------------------------------ gestures
+
+const PANELS = '#sidebar, #puzzles, #bar, #tools, #new-menu, #how-text, #foot';
+const FOCUSABLE = 'button:not(:disabled), a[href], input, select, textarea, summary, [tabindex]';
+
+const focusOn = (element) => element?.focus({ preventScroll: true });
+
+// A press on the board closes pop-ups; a press in a panel moves the focus into it.
 document.addEventListener('pointerdown', (e) => {
-  if ($('new-menu').hidden || e.target.closest('#new-menu, #new')) return;
-  closeMenu();
-  $('new').focus();
   if (e.target === canvas) {
-    e.stopPropagation();
-    e.preventDefault();
+    if (closePopups()) {
+      focusBoard();
+      e.stopPropagation();
+      e.preventDefault();
+    }
+    return;
   }
+  // Leaving the popover closes it.
+  if (!e.target.closest('#new-menu, #new')) closeMenu();
+  const panel = e.target.closest(PANELS);
+  if (!panel) return;
+  let item = e.target.closest('label')?.control ?? e.target.closest(FOCUSABLE);
+  // A finger may be starting to scroll: the panel takes the focus, and a tap then gives it to the
+  // item (the browser does that), so a swipe over a field does not raise the keyboard.
+  if (e.pointerType === 'touch' && item !== document.activeElement) item = panel;
+  focusOn(item);
 }, true);
+// The wheel over a panel is a gesture in it too.
+document.addEventListener('wheel', (e) => {
+  const panel = !e.ctrlKey && e.target.closest(PANELS);
+  if (panel && !panel.contains(document.activeElement)) focusOn(panel);
+}, { passive: true });
 $('new-menu').addEventListener('focusout', (e) => {
   if (e.relatedTarget && !e.relatedTarget.closest('#new-menu, #new')) closeMenu();
 });
@@ -1257,12 +1300,23 @@ function setActive(link) {
   }
 }
 
-/** Show the puzzles whose name has every word typed. One link at a time is a Tab stop. */
+/**
+ * Show the puzzles whose name, or one of whose other names, has every word typed; the other name
+ * is shown when the puzzle's own did not match. One link at a time is a Tab stop.
+ */
 function filterPuzzles() {
   const words = $('filter').value.toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = (name) => words.every((word) => name.toLowerCase().includes(word));
   for (const link of $('puzzles').children) {
-    const name = link.textContent.toLowerCase();
-    link.hidden = !words.every((word) => name.includes(word));
+    const { name, aka } = catalog.find((puzzle) => puzzle.id === link.dataset.id);
+    const other = matches(name) ? undefined : aka.find(matches);
+    link.hidden = !matches(name) && other === undefined;
+    link.querySelector('small')?.remove();
+    if (other !== undefined) {
+      const small = document.createElement('small');
+      small.textContent = other;
+      link.append(small);
+    }
   }
   const links = shownLinks();
   $('no-match').hidden = links.length > 0;
@@ -1293,6 +1347,8 @@ function listKey(e) {
     closeAll();
     return true;
   }
+  // The list itself has the focus after being scrolled: the arrows go on scrolling it.
+  if (e.target === $('puzzles')) return false;
   const inFilter = e.target === $('filter');
   if (inFilter && e.key === 'Enter') {
     if (active) active.click();
@@ -1387,6 +1443,35 @@ function pressAll(presses, t) {
   if (t !== null) motion = engine.animMs() > 0 ? { hold: Math.min(1, Math.max(0, Number(t) || 0)) } : null;
 }
 
+/**
+ * `?gesture=%23board,wheel:%23puzzles,key:u` makes these, after `open`: a left press on the first
+ * element a selector finds, a wheel turn over it, or a key to whatever has the focus. The status
+ * line then says where the focus is.
+ */
+function gestures(list) {
+  for (const gesture of list) {
+    const [, kind, what] = gesture.match(/^(?:(wheel|key):)?(.*)$/);
+    const options = { bubbles: true, cancelable: true };
+    if (kind === 'key') {
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { ...options, key: what }));
+      continue;
+    }
+    const target = document.querySelector(what);
+    const box = target.getBoundingClientRect();
+    const at = { ...options, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 };
+    if (kind === 'wheel') {
+      target.dispatchEvent(new WheelEvent('wheel', { ...at, deltaY: 1 }));
+    } else {
+      const press = { ...at, pointerId: 1, pointerType: 'mouse', button: 0 };
+      target.dispatchEvent(new PointerEvent('pointerdown', press));
+      target.dispatchEvent(new PointerEvent('pointerup', press));
+      if (target !== canvas) target.click();
+    }
+  }
+  const held = document.activeElement;
+  showStatus(`focus: ${held.id || held.textContent}`);
+}
+
 async function boot() {
   try {
     engine = await loadEngine();
@@ -1439,6 +1524,11 @@ async function boot() {
     showCustom();
   } else if (query.get('open') === 'help') {
     toggleHelp(true);
+  }
+  if (query.has('gesture')) gestures(query.get('gesture').split(','));
+  if (query.has('find')) {
+    $('filter').value = query.get('find');
+    filterPuzzles();
   }
 }
 

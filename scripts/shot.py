@@ -14,6 +14,8 @@ picture of the whole board), `open=new`, `open=custom` or `open=help` (that pane
 and with it `t=0.5` (the last move's animation stands still halfway) or `reload` (the page then
 leaves and opens again without an address: the picture shows what was saved). Saved games do
 not pass from one run to the next: each serves at another port, which is another site.
+`gesture=%23board,wheel:%23bar,key:u` (after `open`: presses, wheel turns and keys on the page; the
+status line then names what has the focus), `find=loopy` (that is typed in the puzzle search).
 Needs Chromium: the flatpak org.chromium.Chromium, or `chromium` / `google-chrome` on PATH."""
 import argparse
 import pathlib

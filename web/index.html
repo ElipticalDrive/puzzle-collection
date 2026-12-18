@@ -19,7 +19,7 @@
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <aside id="sidebar">
+  <aside id="sidebar" tabindex="-1">
     <header>
       <img src="icon.svg" alt="" width="28" height="28">
       <div>
@@ -31,21 +31,21 @@
       <input id="filter" type="text" autocomplete="off" spellcheck="false" placeholder="Find a puzzle"
         role="combobox" aria-label="Find a puzzle" aria-controls="puzzles" aria-expanded="true">
     </div>
-    <nav id="puzzles" aria-label="Puzzles"></nav>
-    <p id="no-match" hidden>No puzzle has that in its name.</p>
+    <nav id="puzzles" tabindex="-1" aria-label="Puzzles"></nav>
+    <p id="no-match" hidden>No puzzle goes by that name.</p>
     <footer>
       <button id="theme" type="button" title="Switch between light and dark">Theme</button>
     </footer>
   </aside>
 
   <main>
-    <div id="bar">
+    <div id="bar" tabindex="-1">
       <button id="menu" type="button" aria-label="Puzzles" title="Puzzles">☰</button>
       <h1 id="title">&nbsp;</h1>
       <div id="chips" role="group" aria-label="This puzzle's settings"></div>
       <div class="group">
         <button id="new" type="button" class="primary" aria-haspopup="menu" aria-expanded="false" aria-controls="new-menu">New puzzle</button>
-        <div id="new-menu" hidden>
+        <div id="new-menu" tabindex="-1" hidden>
           <div id="choices" role="menu" aria-label="New puzzle"></div>
           <form id="custom" novalidate hidden>
             <div id="fields"></div>
@@ -71,7 +71,7 @@
       </div>
     </div>
 
-    <div id="tools" role="toolbar" aria-label="Tools" hidden></div>
+    <div id="tools" role="toolbar" aria-label="Tools" tabindex="-1" hidden></div>
 
     <div id="stage">
       <canvas id="board" tabindex="0" aria-label="Puzzle board"></canvas>
@@ -82,7 +82,7 @@
       <div id="fatal" role="alert" hidden></div>
     </div>
 
-    <div id="foot">
+    <div id="foot" tabindex="-1">
       <span id="status" role="status"></span>
       <details id="how">
         <summary id="how-summary">How to play</summary>
