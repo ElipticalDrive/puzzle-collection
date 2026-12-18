@@ -42,6 +42,8 @@ const BLOCK: usize = 8;
 const MAX_SOLUTION: usize = 1 << 20;
 /// The number on a ball; dark in both themes, as it sits on a palette colour.
 const BALL_INK: u32 = 0x1B1C1F;
+/// How long a ball takes to lift out, travel and drop in.
+const MOVE_MS: u32 = 160;
 
 static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("colours", "Colours", 2, MAX_COLOURS as i64, 6),
@@ -59,6 +61,9 @@ impl Puzzle for TubeSort {
     }
     fn blurb(&self) -> &'static str {
         "Sort the balls until every tube is empty or full of one colour."
+    }
+    fn animated(&self) -> bool {
+        true
     }
     fn help(&self) -> &'static str {
         "Click a tube to lift its top ball, then click another tube to drop it, or drag from tube to tube. \
@@ -504,6 +509,17 @@ struct TubeGame {
     lifted: Option<usize>,
     /// The tube lifted by the press now held, for dragging.
     drag: Option<usize>,
+    /// The ball of the last move, for its motion.
+    moved: Option<Moved>,
+}
+
+/// One ball carried from tube `from` to tube `to`.
+#[derive(Clone, Copy)]
+struct Moved {
+    from: u8,
+    to: u8,
+    /// It already hung above `from`, lifted, when it was moved.
+    hung: bool,
 }
 
 enum TubeMove {
@@ -552,7 +568,7 @@ fn parse(desc: &[u8]) -> Result<(TubeGame, Solution), String> {
     }
     let done = (0..n).filter(|&i| tubes.full(i)).count();
     let layout = Layout::new(n, cap);
-    Ok((TubeGame { colours, any, tubes, layout, done, moves: 0, lifted: None, drag: None }, solution))
+    Ok((TubeGame { colours, any, tubes, layout, done, moves: 0, lifted: None, drag: None, moved: None }, solution))
 }
 
 impl TubeGame {
@@ -566,6 +582,90 @@ impl TubeGame {
 
     fn put_back(&mut self) -> Act<TubeMove> {
         if self.lifted.take().is_some() { Act::Redraw } else { Act::None }
+    }
+
+    /// Height of a ball lifted out of tube `i`.
+    fn hang(&self, i: usize) -> f32 {
+        self.layout.origin(i).1 + 0.5
+    }
+
+    /// Height of the ball `k` from the bottom of tube `i`.
+    fn slot(&self, i: usize, k: usize) -> f32 {
+        self.layout.origin(i).1 + 1.05 + self.tubes.cap as f32 + 0.15 - 0.55 - k as f32
+    }
+
+    /// Where the moved ball is, `t` of the way up out of one tube, across to
+    /// the other and down into it, at an even speed along that path.
+    fn travel(&self, m: Moved, t: f32) -> (f32, f32) {
+        let (from, to) = (m.from as usize, m.to as usize);
+        let (ax, bx) = (self.layout.origin(from).0, self.layout.origin(to).0);
+        let (above_a, above_b) = (self.hang(from), self.hang(to));
+        // The source has already lost the ball: it sat on the ones left.
+        let start = if m.hung { above_a } else { self.slot(from, self.tubes.len_of(from)) };
+        let end = if self.lifted == Some(to) { above_b } else { self.slot(to, self.tubes.len_of(to) - 1) };
+        let path = [(ax, start), (ax, above_a), (bx, above_b), (bx, end)];
+        let length = |w: &[(f32, f32)]| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+        let mut left = t * path.windows(2).map(length).sum::<f32>();
+        for w in path.windows(2) {
+            let d = length(w);
+            if left < d {
+                let f = left / d;
+                return (w[0].0 + (w[1].0 - w[0].0) * f, w[0].1 + (w[1].1 - w[0].1) * f);
+            }
+            left -= d;
+        }
+        (bx, end)
+    }
+
+    fn ball(&self, v: &View, c: &mut Canvas, x: f32, y: f32, ball: u8) {
+        let n = ball as usize - 1;
+        c.disc(x, y, RADIUS, PALETTE[n % PALETTE.len()]);
+        if self.colours > PALETTE.len() && v.scale >= 14.0 {
+            c.num(x, y, 0.5, BALL_INK, ball as u64);
+        }
+    }
+
+    /// The board with the last move `done` of the way done (1: at rest).
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
+        let cap = self.tubes.cap;
+        let moving = self.moved.filter(|_| done < 1.0 && v.stride() == 1);
+        for i in 0..self.tubes.len() {
+            let (x, y) = self.layout.origin(i);
+            if x + PITCH < v.x0 || x - PITCH > v.x1 || y > v.y1 || y + self.layout.row_height() < v.y0 {
+                continue;
+            }
+            let full = self.tubes.full(i);
+            let lip = y + 1.05;
+            let bottom = lip + cap as f32 + 0.15;
+            let (l, r) = (x - 0.56, x + 0.56);
+            c.rect(l, lip, r - l, bottom - lip, if full { t.good_bg } else { t.cell });
+            let (width, colour) = if full {
+                (0.14, t.good)
+            } else if self.lifted == Some(i) {
+                (0.12, t.accent)
+            } else {
+                (0.08, t.grid_bold)
+            };
+            let e = width / 2.0;
+            c.line(l, lip, l, bottom + e, width, colour);
+            c.line(r, lip, r, bottom + e, width, colour);
+            c.line(l - e, bottom, r + e, bottom, width, colour);
+            let mut balls = self.tubes.tube(i);
+            // The ball on its way is drawn after all tubes, over them.
+            if moving.is_some_and(|m| m.to as usize == i) {
+                balls = &balls[..balls.len() - 1];
+            }
+            for (k, &ball) in balls.iter().enumerate() {
+                let raised = self.lifted == Some(i) && k + 1 == self.tubes.len_of(i);
+                self.ball(v, c, x, if raised { self.hang(i) } else { self.slot(i, k) }, ball);
+            }
+        }
+        if let Some(m) = moving
+            && let Some(ball) = self.tubes.top(m.to as usize)
+        {
+            let (x, y) = self.travel(m, done);
+            self.ball(v, c, x, y, ball);
+        }
     }
 }
 
@@ -606,13 +706,15 @@ impl Rules for TubeGame {
     }
 
     fn apply(&mut self, mv: TubeMove) -> TubeMove {
-        self.lifted = None;
+        let lifted = self.lifted.take();
         self.drag = None;
+        self.moved = None;
         match mv {
             TubeMove::One { from, to, back } => {
                 let (a, b) = (from as usize, to as usize);
                 self.done -= self.tubes.full(a) as usize + self.tubes.full(b) as usize;
                 self.tubes.shift(a, b);
+                self.moved = Some(Moved { from, to, hung: lifted == Some(a) });
                 self.done += self.tubes.full(a) as usize + self.tubes.full(b) as usize;
                 self.moves = if back { self.moves - 1 } else { self.moves + 1 };
                 TubeMove::One { from: to, to: from, back: !back }
@@ -646,39 +748,15 @@ impl Rules for TubeGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        let cap = self.tubes.cap;
-        let numbers = self.colours > PALETTE.len() && v.scale >= 14.0;
-        for i in 0..self.tubes.len() {
-            let (x, y) = self.layout.origin(i);
-            if x + PITCH < v.x0 || x - PITCH > v.x1 || y > v.y1 || y + self.layout.row_height() < v.y0 {
-                continue;
-            }
-            let full = self.tubes.full(i);
-            let lip = y + 1.05;
-            let bottom = lip + cap as f32 + 0.15;
-            let (l, r) = (x - 0.56, x + 0.56);
-            c.rect(l, lip, r - l, bottom - lip, if full { t.good_bg } else { t.cell });
-            let (width, colour) = if full {
-                (0.14, t.good)
-            } else if self.lifted == Some(i) {
-                (0.12, t.accent)
-            } else {
-                (0.08, t.grid_bold)
-            };
-            let e = width / 2.0;
-            c.line(l, lip, l, bottom + e, width, colour);
-            c.line(r, lip, r, bottom + e, width, colour);
-            c.line(l - e, bottom, r + e, bottom, width, colour);
-            for (k, &ball) in self.tubes.tube(i).iter().enumerate() {
-                let raised = self.lifted == Some(i) && k + 1 == self.tubes.len_of(i);
-                let cy = if raised { y + 0.5 } else { bottom - 0.55 - k as f32 };
-                let n = ball as usize - 1;
-                c.disc(x, cy, RADIUS, PALETTE[n % PALETTE.len()]);
-                if numbers {
-                    c.num(x, cy, 0.5, BALL_INK, ball as u64);
-                }
-            }
-        }
+        self.paint(v, t, c, 1.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.moved.is_some() { MOVE_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, t);
     }
 }
 
@@ -775,6 +853,39 @@ mod tests {
         assert_eq!(game.status(), "0 of 4 tubes sorted, 1 move.");
         assert!(game.undo());
         assert_eq!(game.status(), status);
+    }
+
+    #[test]
+    fn a_move_is_shown_and_solve_is_not() {
+        let desc = crate::generate("tubesort", &params("4/4+2"), "d").unwrap();
+        let mut game = crate::load("tubesort", &desc).unwrap();
+        let l = Layout::new(6, 4);
+        let shot = |g: &dyn Game, t: Option<f32>| {
+            let (w, h) = l.size();
+            let (v, mut c) = (View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 40.0 }, Canvas::default());
+            match t {
+                Some(t) => g.draw_anim(&v, &Theme::LIGHT, &mut c, t),
+                None => g.draw(&v, &Theme::LIGHT, &mut c),
+            }
+            (c.cmds, c.text)
+        };
+        let shown = |g: &dyn Game| {
+            assert_eq!(g.anim_ms(), MOVE_MS);
+            assert_ne!(shot(g, Some(0.5)), shot(g, None));
+            assert_eq!(shot(g, Some(1.0)), shot(g, None));
+        };
+        assert_eq!(game.anim_ms(), 0);
+        click(&mut *game, &l, 0);
+        click(&mut *game, &l, 5);
+        shown(&*game);
+        // The ball may be lifted again while it is still on its way.
+        click(&mut *game, &l, 5);
+        shown(&*game);
+        click(&mut *game, &l, 5);
+        assert!(game.undo());
+        shown(&*game);
+        game.solve();
+        assert_eq!(game.anim_ms(), 0);
     }
 
     #[test]
