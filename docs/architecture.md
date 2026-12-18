@@ -51,7 +51,7 @@ Two rules make any size workable, and every puzzle is written to them:
    screen's pixels. The page's "Full detail when zoomed out" setting (on by
    default) instead asks for the zoom of 48 pixels a cell and paints that at
    the real size, while at most 100 000 cells are in view (`web/app.js`,
-   `DETAIL`).
+   `DETAIL`). Boards of tiles need no such limit (see "Tiles").
 
 Drawing is a flat `Vec<f32>` of commands (`draw.rs`: rectangles, lines,
 discs, rings, text) that the page reads straight out of WebAssembly memory
@@ -62,6 +62,37 @@ A puzzle may also draw its last move part of the way done
 (`Rules::draw_anim`), from the few numbers `apply` kept about it. The page
 notices a move by the session's `epoch`, runs frames for `anim_ms`
 milliseconds if animations are on for that puzzle, and is idle again.
+
+### Tiles
+
+Where every cell shows one of a few pictures, sending each cell's commands is
+waste. Such a game also offers `Rules::tiles` (`tiles.rs`): how many different
+tiles there are, how to draw each into a unit cell, which tiles a row of cells
+shows, and what goes over them (the frame, a piece on the move). Pipes does;
+its 64 tiles are the connections, powered or not, centre or not.
+
+Below 48 device pixels a cell, with "Full detail" on, the page paints such a
+board from pictures (*sprites*). `web/tiles.js` draws each tile once with the
+ordinary painter, as many pixels wide as a cell on screen, rounded up, and
+keeps the sprites per size and theme until another game is loaded. So panning
+and playing draw no tile again, and zooming does only when a cell becomes a
+whole pixel larger or smaller. At one and two pixels the sprites are averaged
+from larger ones; at one, a tile is its mean colour.
+
+A frame is then made in the engine (`TilePainter`), going from the pixels of
+the screen to those of the sprites: a pixel is the mean of all the sprite
+pixels it covers, weighted by how much of each it covers, whichever cells they
+are in. There are no seams, every line weighs the same wherever it falls, and
+a pixel over many cells has the mean of their colours. The weights are the same
+for all pixels of a column, and of a row, so they are worked out once a frame;
+the board is laid out one row of sprite pixels at a time, never as a whole. The
+page puts the result on the canvas with one `putImageData` and replays the
+commands for what goes over it. The cost is that of the screen's pixels plus,
+far zoomed out, that of reading the cells in view; with three or more cells to a
+pixel, only every second row (or fewer) is read.
+
+The screenshot is painted the same way, in strips. The icons, larger cells and
+"Full detail" off use `draw`, so a puzzle with tiles still has to draw itself.
 
 ### Progress
 
@@ -85,7 +116,7 @@ journal too. The harness replays random play of every puzzle.
 
 ## The bridge (crates/wasm)
 
-A plain C ABI, about thirty functions, no binding generator. Text and bytes
+A plain C ABI, about forty functions, no binding generator. Text and bytes
 cross through buffers the caller allocates; results sit in an output buffer.
 `web/engine.js` is the only JavaScript that touches it. The crate also
 builds natively, where its tests drive a whole game through the same ABI.

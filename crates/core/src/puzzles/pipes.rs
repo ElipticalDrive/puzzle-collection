@@ -20,7 +20,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, TileGrid, Tiles,
+    View, Writer,
 };
 
 pub struct Pipes;
@@ -314,30 +315,100 @@ impl PipesGame {
         for y in y0..y1 {
             for x in x0..x1 {
                 let i = y * w + x;
-                let m = self.cur[i];
-                let colour = self.colour(i, t);
-                let (fx, fy) = (x as f32, y as f32);
-                let (cx, cy) = (fx + 0.5, fy + 0.5);
-                let mut ends = [(fx + 1.0, cy), (cx, fy + 1.0), (fx, cy), (cx, fy)];
-                if let Some((cell, quarters)) = self.turned
-                    && left > 0.0
-                    && cell as usize == i
-                {
-                    for (d, end) in ends.iter_mut().enumerate() {
-                        let angle = (d as f32 - quarters as f32 * left) * std::f32::consts::FRAC_PI_2;
-                        *end = (cx + 0.5 * angle.cos(), cy + 0.5 * angle.sin());
-                    }
-                }
-                for (d, (ex, ey)) in ends.into_iter().enumerate() {
-                    if m >> d & 1 == 1 {
-                        c.line(cx, cy, ex, ey, 0.2, colour);
-                    }
-                }
-                c.disc(cx, cy, if m.count_ones() == 1 { 0.19 } else { 0.12 }, colour);
-                if i == self.source {
-                    c.rect(cx - 0.17, cy - 0.17, 0.34, 0.34, t.ink);
-                }
+                let short = match self.turned {
+                    Some((cell, quarters)) if cell as usize == i => quarters as f32 * left,
+                    _ => 0.0,
+                };
+                piece(c, t, (x as f32, y as f32), self.tile(i), short);
             }
+        }
+    }
+
+    /// The picture cell `i` shows: its mask, with [`LIT`] and [`SOURCE`].
+    fn tile(&self, i: usize) -> u16 {
+        let lit = self.tracked() && self.powered[i];
+        self.cur[i] as u16 | if lit { LIT } else { 0 } | if i == self.source { SOURCE } else { 0 }
+    }
+}
+
+/// A tile of a powered piece, and of the centre's. A tile without a connection is an empty cell.
+const LIT: u16 = 16;
+const SOURCE: u16 = 32;
+
+/// The piece of a tile in the cell with its corner at (`x`, `y`), still `short`
+/// clockwise quarter turns short of where it points.
+fn piece(c: &mut Canvas, t: &Theme, (x, y): (f32, f32), tile: u16, short: f32) {
+    let colour = if tile & LIT != 0 { t.accent } else { t.ink_soft };
+    let m = tile & 15;
+    let (cx, cy) = (x + 0.5, y + 0.5);
+    let mut ends = [(x + 1.0, cy), (cx, y + 1.0), (x, cy), (cx, y)];
+    if short != 0.0 {
+        for (d, end) in ends.iter_mut().enumerate() {
+            let angle = (d as f32 - short) * std::f32::consts::FRAC_PI_2;
+            *end = (cx + 0.5 * angle.cos(), cy + 0.5 * angle.sin());
+        }
+    }
+    for (d, (ex, ey)) in ends.into_iter().enumerate() {
+        if m >> d & 1 == 1 {
+            c.line(cx, cy, ex, ey, 0.2, colour);
+        }
+    }
+    c.disc(cx, cy, if m.count_ones() == 1 { 0.19 } else { 0.12 }, colour);
+    if tile & SOURCE != 0 {
+        c.rect(cx - 0.17, cy - 0.17, 0.34, 0.34, t.ink);
+    }
+}
+
+impl Tiles for PipesGame {
+    fn grid(&self) -> TileGrid {
+        TileGrid { x: 0.0, y: 0.0, w: self.w, h: self.h }
+    }
+
+    fn count(&self) -> usize {
+        64
+    }
+
+    fn draw_tile(&self, tile: usize, t: &Theme, c: &mut Canvas) {
+        c.rect(0.0, 0.0, 1.0, 1.0, t.cell);
+        for at in [0.0, 1.0] {
+            c.line(at, 0.0, at, 1.0, 0.0, t.grid);
+            c.line(0.0, at, 1.0, at, 0.0, t.grid);
+        }
+        if tile & 15 != 0 {
+            piece(c, t, (0.0, 0.0), tile as u16, 0.0);
+        }
+    }
+
+    fn row(&self, y: usize, x0: usize, moving: bool, out: &mut [u16]) {
+        let from = y * self.w + x0;
+        let cells = from..from + out.len();
+        for (out, &m) in out.iter_mut().zip(&self.cur[cells.clone()]) {
+            *out = m as u16;
+        }
+        if self.tracked() {
+            for (out, &lit) in out.iter_mut().zip(&self.powered[cells.clone()]) {
+                *out |= lit as u16 * LIT;
+            }
+        }
+        if cells.contains(&self.source) {
+            out[self.source - from] |= SOURCE;
+        }
+        if let Some((cell, _)) = self.turned
+            && moving
+            && cells.contains(&(cell as usize))
+        {
+            out[cell as usize - from] = 0;
+        }
+    }
+
+    fn draw_over(&self, _: &View, theme: &Theme, c: &mut Canvas, t: f32) {
+        c.frame(theme, self.w, self.h);
+        if let Some((cell, quarters)) = self.turned
+            && t < 1.0
+        {
+            let i = cell as usize;
+            let corner = ((i % self.w) as f32, (i / self.w) as f32);
+            piece(c, theme, corner, self.tile(i), quarters as f32 * (1.0 - t));
         }
     }
 }
@@ -409,6 +480,10 @@ impl Rules for PipesGame {
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
         self.paint(v, t, c, 0.0);
+    }
+
+    fn tiles(&self) -> Option<&dyn Tiles> {
+        Some(self)
     }
 
     fn anim_ms(&self) -> u32 {
@@ -603,6 +678,27 @@ mod tests {
         assert!(near(end(shot(&*g, Some(0.5), 40.0)), (diagonal, diagonal)));
         g.solve();
         assert_eq!(g.anim_ms(), 0);
+    }
+
+    #[test]
+    fn tiles_show_the_board_and_leave_out_what_moves() {
+        let mut g = parse(&desc(7, 5, "tiles")).unwrap();
+        let row = |g: &PipesGame, y: usize, x0: usize, moving: bool| {
+            let mut out = vec![0; 7 - x0];
+            g.row(y, x0, moving, &mut out);
+            out
+        };
+        g.apply(PipesMove::Turn(2 * 7 + 3, 1));
+        for (y, x0) in (0..5).flat_map(|y| (0..7).map(move |x0| (y, x0))) {
+            let mut want: Vec<u16> = (x0..7).map(|x| g.tile(y * 7 + x)).collect();
+            assert_eq!(row(&g, y, x0, false), want);
+            assert!(want.iter().all(|&t| (t as usize) < g.count()));
+            if y == 2 && x0 <= 3 {
+                want[3 - x0] = 0;
+            }
+            assert_eq!(row(&g, y, x0, true), want);
+        }
+        assert_eq!(g.tile(2 * 7 + 3) & !15, LIT | SOURCE, "the centre is always powered");
     }
 
     #[test]

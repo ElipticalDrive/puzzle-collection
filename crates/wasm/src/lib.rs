@@ -16,12 +16,14 @@
 //! dropped. The crate also builds natively so
 //! the same entry points are covered by ordinary tests.
 
-use efpc_core::{Button, Canvas, Command, Game, Input, Play, Saved, Theme, View};
+use efpc_core::{Button, Canvas, Command, Frame, Game, Input, Play, Saved, Theme, TilePainter, View};
 use std::sync::Mutex;
 
 struct State {
     play: Option<Play>,
     canvas: Canvas,
+    /// Made when a board of tiles is first painted.
+    painter: Option<TilePainter>,
     out: Vec<u8>,
 }
 
@@ -30,8 +32,12 @@ struct State {
 struct Shared(Mutex<State>);
 unsafe impl Sync for Shared {}
 
-static STATE: Shared =
-    Shared(Mutex::new(State { play: None, canvas: Canvas { cmds: Vec::new(), text: Vec::new() }, out: Vec::new() }));
+static STATE: Shared = Shared(Mutex::new(State {
+    play: None,
+    canvas: Canvas { cmds: Vec::new(), text: Vec::new() },
+    painter: None,
+    out: Vec::new(),
+}));
 
 impl State {
     fn game(&self) -> Option<&dyn Game> {
@@ -303,6 +309,10 @@ pub extern "C" fn efpc_set_tool(tool: u32) {
     }
 }
 
+fn theme(dark: u32) -> &'static Theme {
+    if dark != 0 { &Theme::DARK } else { &Theme::LIGHT }
+}
+
 /// Draw the given world rectangle at `scale` pixels per unit. Returns the
 /// number of `f32` values in the command buffer (see `efpc_core::draw` for
 /// the format); read it at [`efpc_draw_ptr`], and the text at
@@ -316,12 +326,82 @@ pub extern "C" fn efpc_draw(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32, dark
     if let Some(p) = s.play.as_mut() {
         p.set_scale(scale);
         let g = p.game();
-        let theme = if dark != 0 { &Theme::DARK } else { &Theme::LIGHT };
+        let theme = theme(dark);
         let view = View { x0, y0, x1, y1, scale };
         if t < 1.0 {
             g.draw_anim(&view, theme, &mut s.canvas, t);
         } else {
             g.draw(&view, theme, &mut s.canvas);
+        }
+    }
+    s.canvas.cmds.len()
+}
+
+/// How many different tiles the current game's board is made of; 0 if it is
+/// not one of tiles (see `efpc_core::tiles`).
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_tile_count() -> usize {
+    state().game().and_then(Game::tiles).map_or(0, |t| t.count())
+}
+
+/// Draw one tile into the unit cell; the result is as for [`efpc_draw`].
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_draw_tile(tile: usize, dark: u32) -> usize {
+    let mut s = state();
+    let s = &mut *s;
+    s.canvas.clear();
+    if let Some(tiles) = s.play.as_ref().and_then(|p| p.game().tiles())
+        && tile < tiles.count()
+    {
+        tiles.draw_tile(tile, theme(dark), &mut s.canvas);
+    }
+    s.canvas.cmds.len()
+}
+
+/// Room for the pictures of all tiles, each `size`×`size` pixels of four
+/// bytes (red, green, blue, alpha), one after another. The caller fills it;
+/// [`efpc_paint_tiles`] uses them until they are asked for again.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_sprites(size: usize) -> *mut u32 {
+    let count = efpc_tile_count();
+    state().painter.get_or_insert_default().sprites(count, size).as_mut_ptr()
+}
+
+/// Paint the board's tiles on `width`×`height` pixels with the world's (0, 0)
+/// at pixel (`x`, `y`), from the sprites given; background all around. With `t`
+/// below 1, what the last move moves is left out. Returns the pixels, four bytes
+/// each as above, valid until the next call.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_paint_tiles(
+    x: f64,
+    y: f64,
+    scale: f64,
+    width: usize,
+    height: usize,
+    dark: u32,
+    t: f32,
+) -> *const u32 {
+    let mut s = state();
+    let s = &mut *s;
+    let Some(game) = s.play.as_ref().map(Play::game) else { return std::ptr::null() };
+    let Some(tiles) = game.tiles() else { return std::ptr::null() };
+    let moving = t < 1.0 && game.anim_ms() > 0;
+    let frame = Frame { width, height, scale, x, y };
+    s.painter.get_or_insert_default().paint(tiles, moving, theme(dark).bg, &frame).as_ptr()
+}
+
+/// Draw what goes over the tiles; arguments and result as for [`efpc_draw`].
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_draw_over(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32, dark: u32, t: f32) -> usize {
+    let mut s = state();
+    let s = &mut *s;
+    s.canvas.clear();
+    if let Some(p) = s.play.as_mut() {
+        p.set_scale(scale);
+        let game = p.game();
+        if let Some(tiles) = game.tiles() {
+            let t = if game.anim_ms() > 0 { t.clamp(0.0, 1.0) } else { 1.0 };
+            tiles.draw_over(&View { x0, y0, x1, y1, scale }, theme(dark), &mut s.canvas, t);
         }
     }
     s.canvas.cmds.len()
@@ -345,7 +425,7 @@ pub extern "C" fn efpc_text_len() -> usize {
 /// Page background for the theme, so the client and the board agree.
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_background(dark: u32) -> u32 {
-    if dark != 0 { Theme::DARK.bg } else { Theme::LIGHT.bg }
+    theme(dark).bg
 }
 
 #[cfg(test)]
@@ -425,6 +505,28 @@ mod tests {
         let (half, after) = (draw(0.5), draw(1.0));
         assert!(half != before && half != after && before != after);
 
+        assert_eq!(efpc_tile_count(), 0);
+
+        // A board of tiles.
+        let (id, id_len) = give(b"pipes");
+        unsafe {
+            assert_eq!(efpc_generate(id, id_len, params, 0, seed, seed_len), 0);
+            let desc = out();
+            let (d, d_len) = give(&desc);
+            assert_eq!(efpc_load(id, id_len, params, 0, seed, seed_len, d, d_len), 0);
+        }
+        let tiles = efpc_tile_count();
+        assert!(tiles > 0 && efpc_draw_tile(0, 0) > 0 && efpc_draw_tile(tiles, 0) == 0);
+        unsafe { std::slice::from_raw_parts_mut(efpc_sprites(2), tiles * 4) }.fill(0xFF00_00FF);
+        let pixels = efpc_paint_tiles(1.0, 1.0, 1.5, 12, 12, 0, 1.0);
+        let pixels = unsafe { std::slice::from_raw_parts(pixels, 144) };
+        assert_eq!((pixels[0], pixels[12 * 5 + 5]), (0xFFEC_F1F3, 0xFF00_00FF));
+        let over = efpc_draw_over(0.0, 0.0, 7.0, 7.0, 40.0, 0, 0.5);
+        assert!(over > 0);
+        efpc_input(0, 0, 0.5, 0.5);
+        assert!(efpc_draw_over(0.0, 0.0, 7.0, 7.0, 40.0, 0, 0.5) > over, "the turning piece is drawn over the tiles");
+        assert_eq!(efpc_draw_over(0.0, 0.0, 7.0, 7.0, 40.0, 0, 1.0), over);
+
         saved_and_resumed();
 
         let (id, id_len) = give(b"akari");
@@ -481,7 +583,7 @@ mod tests {
         let save = out();
         assert_eq!(info(&save), (0, format!("map\nw=12,h=9,n=14,c=4\n0\n{}\na seed\nof two lines", before.4)));
 
-        *state() = State { play: None, canvas: Canvas::default(), out: Vec::new() };
+        *state() = State { play: None, canvas: Canvas::default(), painter: None, out: Vec::new() };
         assert_eq!((efpc_flags(), efpc_journal_len()), (0, 0));
         assert_eq!(resume(&save, &desc), 0);
         assert_eq!(seen(), before);

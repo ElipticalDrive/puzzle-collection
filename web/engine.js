@@ -159,10 +159,35 @@ export class Engine {
    * views alias engine memory and are valid only until the next engine call.
    */
   draw(x0, y0, x1, y1, scale, dark, t = 1) {
-    const count = this.#x.efpc_draw(x0, y0, x1, y1, scale, dark ? 1 : 0, t);
+    return this.#commands(this.#x.efpc_draw(x0, y0, x1, y1, scale, dark ? 1 : 0, t));
+  }
+
+  #commands(count) {
     return {
       cmds: new Float32Array(this.#x.memory.buffer, this.#x.efpc_draw_ptr(), count),
       text: this.#view(this.#x.efpc_text_ptr(), this.#x.efpc_text_len()),
     };
+  }
+
+  // A board of tiles can be painted from pictures of them (crates/core/src/tiles.rs, web/tiles.js).
+
+  /** How many different tiles the board is made of; 0 if it is not one of tiles. */
+  tileCount() { return this.#x.efpc_tile_count(); }
+
+  /** The commands for one tile, in the unit cell; valid as those of `draw`. */
+  drawTile(tile, dark) { return this.#commands(this.#x.efpc_draw_tile(tile, dark ? 1 : 0)); }
+
+  /** Give the pictures of all tiles, `size` pixels square, one after another (RGBA bytes). */
+  setSprites(size, bytes) { this.#view(this.#x.efpc_sprites(size), bytes.length).set(bytes); }
+
+  /** Paint the tiles from the pictures, world (0, 0) at pixel (x, y): RGBA bytes, valid until the next engine call. */
+  paintTiles(x, y, scale, width, height, dark, t = 1) {
+    const ptr = this.#x.efpc_paint_tiles(x, y, scale, width, height, dark ? 1 : 0, t);
+    return new Uint8ClampedArray(this.#x.memory.buffer, ptr, width * height * 4);
+  }
+
+  /** As `draw`, but only what goes over the tiles. */
+  drawOver(x0, y0, x1, y1, scale, dark, t = 1) {
+    return this.#commands(this.#x.efpc_draw_over(x0, y0, x1, y1, scale, dark ? 1 : 0, t));
   }
 }

@@ -3,6 +3,7 @@
 
 import { loadEngine } from './engine.js';
 import { paint, css } from './paint.js';
+import { TileView } from './tiles.js';
 import { Icons } from './icons.js';
 import { KEEP_DESC, firstOf, keepPending, putSave, putView, unfinished } from './saves.js';
 import { initSync, latest, saved as sendSave, showVersions } from './sync.js';
@@ -12,6 +13,8 @@ const canvas = $('board');
 const ctx = canvas.getContext('2d', { alpha: false });
 
 let engine = null;
+/** Paints boards of tiles with small cells. */
+let tileView = null;
 let catalog = [];
 /** The game on screen: { puzzle, params, seed }. */
 let current = null;
@@ -96,7 +99,8 @@ function setAnimations({ id }, on) {
 // Puzzles drop detail by the pixels per cell. With "full detail" on, a view smaller than that is
 // drawn by the engine as at `scale` and painted at its real size: the true board made small.
 // `budget` and `shotBudget` are the most cells (world units squared) drawn so, per frame and per
-// screenshot; `scale` passes every threshold, up to the pencil marks of a 25-wide Sudoku.
+// screenshot, unless the board is one of tiles (web/tiles.js), of which any number is quick to
+// paint; `scale` passes every threshold, up to the pencil marks of a 25-wide Sudoku.
 const DETAIL = { scale: 48, budget: 100000, shotBudget: 1e6 };
 /** `?detail=on` or `off` forces the setting without remembering it. */
 let detailChoice = new URLSearchParams(location.search).get('detail') || null;
@@ -120,11 +124,26 @@ function engineScale(s, x1, y1) {
   const wanted = s < DETAIL.scale && fullDetail();
   // The note can wrap the status line and so shrink the view: the margin keeps it from flickering.
   const over = wanted && cells > DETAIL.budget * (tooMany ? 0.9 : 1);
-  if (over !== tooMany) {
-    tooMany = over;
-    showGameStatus();
-  }
+  noteTooMany(over);
   return wanted && !over ? DETAIL.scale : s;
+}
+
+function noteTooMany(over) {
+  if (over === tooMany) return;
+  tooMany = over;
+  showGameStatus();
+}
+
+/** Whether the board is painted from pictures of its tiles at `s` device pixels a cell. */
+function asTiles(s) {
+  return fullDetail() && tileView.suits(s);
+}
+
+/** Draw what goes over the tiles, world (0, 0) at the device pixel (x, y) of `c`. */
+function paintOver(c, s, x, y, dark, t = 1) {
+  const { cmds, text } = engine.drawOver(-x / s, -y / s, (c.canvas.width - x) / s, (c.canvas.height - y) / s,
+    DETAIL.scale, dark, t);
+  paint(c, cmds, text, s, x, y);
 }
 
 function render() {
@@ -132,10 +151,21 @@ function render() {
   const dark = isDark();
   const dpr = window.devicePixelRatio || 1;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const s = view.scale * dpr;
+  if (current && asTiles(s)) {
+    noteTooMany(false);
+    // On whole pixels, so that panning moves the picture and does not redraw it a little different.
+    const x = Math.round(-view.ox * s);
+    const y = Math.round(-view.oy * s);
+    const t = motionNow();
+    tileView.paint(ctx, s, x, y, dark, t);
+    paintOver(ctx, s, x, y, dark, t);
+    saveSoon();
+    return;
+  }
   ctx.fillStyle = css(engine.background(dark));
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   if (!current) return;
-  const s = view.scale * dpr;
   const x1 = view.ox + canvas.width / s;
   const y1 = view.oy + canvas.height / s;
   const { cmds, text } = engine.draw(view.ox, view.oy, x1, y1, engineScale(s, x1, y1), dark, motionNow());
@@ -305,13 +335,18 @@ function renderWholeBoard() {
 
   // A huge board is drawn in tiles, which bounds the engine's command buffer. Each tile sees a
   // little more than it shows, for what reaches over from outside it.
-  const full = fullDetail() && w * h <= DETAIL.shotBudget;
+  const small = asTiles(scale);
+  const full = small || (fullDetail() && w * h <= DETAIL.shotBudget);
   const drawScale = full ? Math.max(scale, DETAIL.scale) : scale;
   const tiled = w * h > (full ? DETAIL.budget : 400000);
   const tw = tiled ? SHOT.tile : width;
   const th = tiled ? SHOT.tile : height;
   const extra = tiled ? Math.max(2, 4 / scale) : 0;
-  for (let y = top; y < height; y += th) {
+  for (let y = top; small && y < height; y += SHOT.tile) {
+    tileView.paint(c, scale, ox, oy, dark, 1, y, Math.min(SHOT.tile, height - y));
+  }
+  if (small) paintOver(c, scale, ox, oy, dark);
+  for (let y = top; !small && y < height; y += th) {
     for (let x = 0; x < width; x += tw) {
       const x1 = Math.min(width, x + tw);
       const y1 = Math.min(height, y + th);
@@ -529,11 +564,13 @@ async function show(game, record) {
     saveNow();
     if (record) engine.resume(record.save, desc);
     else engine.load(puzzle.id, game.params, game.seed, desc);
+    tileView.reset();
   } catch (err) {
     if (record && err instanceof WebAssembly.RuntimeError) {
       // The save broke the engine: take a new one. The game that was on screen is saved.
       current = null;
       engine = await loadEngine();
+      tileView = new TileView(engine);
       if (turn !== starts) return new Cancelled();
     }
     return err;
@@ -1674,9 +1711,51 @@ function gestures(list) {
   showStatus(`focus: ${held.id || held.textContent}`);
 }
 
+/**
+ * `?frames=60` times that many frames of the view, each panned a little further, and puts the mean
+ * milliseconds in the status line and the console: the engine's part, and the rest up to the
+ * finished pixels (one is read back). Needs a real clock: `scripts/shot.py --time`.
+ */
+function timeFrames(count) {
+  let inEngine = 0;
+  for (const name of ['draw', 'paintTiles', 'drawOver']) {
+    const real = engine[name];
+    if (!real) continue;
+    engine[name] = (...args) => {
+      const from = performance.now();
+      const result = real.apply(engine, args);
+      inEngine += performance.now() - from;
+      return result;
+    };
+  }
+  const frame = () => {
+    const from = performance.now();
+    render();
+    ctx.getImageData(0, 0, 1, 1);
+    return performance.now() - from;
+  };
+  const first = frame();
+  inEngine = 0;
+  const all = [];
+  for (let i = 0; i < count; i++) {
+    view.ox += (i % 20 < 10 ? 1.3 : -1.3) / view.scale;
+    view.oy += (i % 14 < 7 ? 0.7 : -0.7) / view.scale;
+    all.push(frame());
+  }
+  for (const name of ['draw', 'paintTiles', 'drawOver']) delete engine[name];
+  const mean = all.reduce((a, b) => a + b, 0) / count;
+  const e = inEngine / count;
+  const line = `frames: ${mean.toFixed(1)} ms (engine ${e.toFixed(1)}, painting ${(mean - e).toFixed(1)}), longest `
+    + `${Math.max(...all).toFixed(1)}, first ${first.toFixed(1)}; ${canvas.width}x${canvas.height} pixels, `
+    + `${(view.scale * (window.devicePixelRatio || 1)).toFixed(2)} a cell`;
+  showStatus(line);
+  console.log(line);
+}
+
 async function boot() {
   try {
     engine = await loadEngine();
+    tileView = new TileView(engine);
     catalog = engine.catalog();
   } catch (err) {
     const fatal = $('fatal');
@@ -1708,6 +1787,14 @@ async function boot() {
     return;
   }
   await marks;
+  if (query.has('zoom') && current) {
+    zoomCentre(Number(query.get('zoom')) / view.scale);
+    render();
+  }
+  if (query.has('frames') && current) {
+    await pictures;
+    timeFrames(Number(query.get('frames')) || 60);
+  }
   if (query.get('shot') === 'full' && current) {
     const { canvas: picture } = renderWholeBoard();
     document.body.className = 'shot';

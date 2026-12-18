@@ -1,7 +1,7 @@
 //! The traits every puzzle implements, and the session wrapper that gives
 //! each of them undo, redo, restart and solve.
 
-use crate::{Canvas, ParamSpec, Params, Rng, Theme, View};
+use crate::{Canvas, ParamSpec, Params, Rng, Theme, Tiles, View};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Button {
@@ -88,6 +88,13 @@ pub trait Rules: 'static {
         self.draw(view, theme, canvas)
     }
 
+    /// For a board whose cells are tiles: the same board as `draw` shows, in
+    /// a form that is quick to paint with very many cells in view. The client
+    /// uses it while cells are small.
+    fn tiles(&self) -> Option<&dyn Tiles> {
+        None
+    }
+
     fn tools(&self) -> Vec<Tool> {
         Vec::new()
     }
@@ -120,6 +127,8 @@ pub trait Game {
     fn anim_ms(&self) -> u32;
     /// Draw with the last change `t` of the way done (1: as `draw`).
     fn draw_anim(&self, view: &View, theme: &Theme, canvas: &mut Canvas, t: f32);
+    /// See [`Rules::tiles`].
+    fn tiles(&self) -> Option<&dyn Tiles>;
     /// Counts applied moves (wrapping): if it differs, the board changed.
     fn epoch(&self) -> u32;
     fn tools(&self) -> Vec<Tool>;
@@ -297,6 +306,10 @@ impl<R: Rules> Game for Session<R> {
         } else {
             self.rules.draw_anim(view, theme, canvas, t.clamp(0.0, 1.0))
         }
+    }
+
+    fn tiles(&self) -> Option<&dyn Tiles> {
+        self.rules.tiles()
     }
 
     fn epoch(&self) -> u32 {

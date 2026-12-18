@@ -21,8 +21,9 @@ const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
  * @param {number} s         device pixels per world unit
  * @param {number} tx        device x of world x = 0
  * @param {number} ty        device y of world y = 0
+ * @param {number} thinnest  the least a line is wide, device pixels
  */
-export function paint(ctx, f, text, s, tx, ty) {
+export function paint(ctx, f, text, s, tx, ty, thinnest = 1) {
   const n = f.length;
   let i = 0;
   let fill = -1;
@@ -64,7 +65,7 @@ export function paint(ctx, f, text, s, tx, ty) {
         break;
       }
       case 2: { // line: x1 y1 x2 y2 width colour
-        const width = Math.max(1, Math.round(f[i + 5] * s));
+        const width = Math.max(thinnest, Math.round(f[i + 5] * s));
         const color = f[i + 6];
         if (!open || width !== pathWidth || color !== pathColor) {
           flush();
@@ -117,7 +118,7 @@ export function paint(ctx, f, text, s, tx, ty) {
       case 5: { // ring: cx cy r width colour
         flush();
         ctx.beginPath();
-        ctx.lineWidth = Math.max(1, f[i + 4] * s);
+        ctx.lineWidth = Math.max(thinnest, f[i + 4] * s);
         ctx.strokeStyle = css(f[i + 5]);
         ctx.arc(f[i + 1] * s + tx, f[i + 2] * s + ty, Math.max(0.5, f[i + 3] * s), 0, 6.283185307179586);
         ctx.stroke();

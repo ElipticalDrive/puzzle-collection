@@ -23,7 +23,9 @@ every part below in about 600 lines.
 
 `Rules` (one game) on your state struct: `size`, `input`, `apply`, `solved`,
 `solve_move`, `draw`, `status`, and optionally `tools` / `tool` / `set_tool`
-and `anim_ms` / `draw_anim` (see "Animating a move").
+and `anim_ms` / `draw_anim` (see "Animating a move"). If every cell shows one of
+a few pictures, `tiles` makes huge views quick to paint: see `tiles.rs`, and
+Pipes for an example.
 
 ## The rules every puzzle keeps
 
