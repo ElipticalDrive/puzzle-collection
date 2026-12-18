@@ -33,7 +33,7 @@ import sys
 import threading
 import time
 
-from cdp import SHOTS, browser, chromium, output, running, scratch, stop, tab
+from cdp import SHOTS, browser, chromium, launch, output, running, scratch, stop, tab
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 NARROWEST_WINDOW = 500  # headless Chromium lays no window out narrower than this
@@ -102,8 +102,8 @@ def main():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    server = subprocess.Popen([REPO / "target/debug/efpc-server", "--listen", f"127.0.0.1:{port}", "--web",
-                               REPO / "web"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    server = launch([REPO / "target/debug/efpc-server", "--listen", f"127.0.0.1:{port}", "--web", REPO / "web"],
+                    stderr=subprocess.DEVNULL)
     try:
         time.sleep(0.4)
         theme = "?noworker" + ("&theme=light" if a.light else "&theme=dark" if a.dark else "")
@@ -130,7 +130,7 @@ def main():
         print(out if out.exists() else "shot.py: no screenshot was written")
         return 0 if out.exists() else 1
     finally:
-        server.terminate()
+        stop(server)
 
 
 if __name__ == "__main__":

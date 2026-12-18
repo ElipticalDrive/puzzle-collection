@@ -50,7 +50,7 @@ def server(site, data):
     env = {k: v for k, v in os.environ.items() if not k.startswith("EFPC_")}
     command = [str(DIST / "efpc-server"), "--listen", "127.0.0.1:0", "--web", str(site), "--data", str(data),
                "--test-login"]
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env=env, start_new_session=True)
+    process = cdp.launch(command, stdout=subprocess.PIPE, stderr=None, env=env)
     try:
         if not select.select([process.stdout], [], [], 30)[0]:
             sys.exit("update_test.py: efpc-server said nothing")
