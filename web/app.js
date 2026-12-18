@@ -1569,6 +1569,7 @@ function newSwatch(k, rgb) {
   show.addEventListener('click', () => {
     const next = new Set(off);
     if (!next.delete(rgb)) next.add(rgb);
+    greyFound = false;
     showGreys(next);
   });
   const input = document.createElement('input');
@@ -1593,20 +1594,26 @@ function newSwatch(k, rgb) {
 const SCAN = { side: 64, ms: 6 };
 /** Counts the scans; one that is not the latest stops. */
 let scan = 0;
+/** Whether a colour the running scan has yet to find starts grey: what All, None and Invert asked. */
+let greyFound = false;
 
 /** List the shared colours in `used` that the popup does not have yet, in the palette's order. */
 function listColours(used, scanning) {
   const list = $('swatches');
+  const late = [];
   for (const [k, rgb] of engine.palette().entries()) {
     if (!used.has(rgb) || list.querySelector(`[data-rgb="${rgb}"]`)) continue;
+    if (greyFound && !off.has(rgb)) late.push(rgb);
     list.insertBefore(newSwatch(k, rgb), Array.from(list.children).find((other) => Number(other.dataset.k) > k) ?? null);
   }
   const none = list.children.length === 0;
   $('colour-note').textContent = !none
     ? 'A colour switched off is shown in grey. The square beside it changes the colour.'
     : scanning ? 'Looking through the board…' : 'This puzzle shows none of the colours that can be switched.';
-  $('colour-all').hidden = none;
+  // While the board is gone through, All and its like also speak for colours still to come.
+  $('colour-all').hidden = none && !scanning;
   list.toggleAttribute('data-scanning', scanning);
+  if (late.length) showGreys(new Set([...off, ...late]));
   placeColours();
 }
 
@@ -1617,6 +1624,7 @@ function listColours(used, scanning) {
  */
 function findColours() {
   const id = ++scan;
+  greyFound = false;
   const used = new Set(off);
   for (const { color } of engine.tools()) if (color !== null) used.add(color);
   const [x0, y0, x1, y1] = shownRect();
@@ -1694,6 +1702,7 @@ $('colour-all').addEventListener('click', (e) => {
     chooseColour(0, null);
     return;
   }
+  greyFound = how === 'none' || (how === 'invert' && !greyFound);
   const listed = Array.from($('swatches').children, (swatch) => Number(swatch.dataset.rgb));
   showGreys(new Set(listed.filter((rgb) => how === 'none' || (how === 'invert' && !off.has(rgb)))));
 });

@@ -254,30 +254,39 @@ async def triangles(board):
 
 
 async def grey_tints(board):
-    """Battleships' water is mixed from colour 2: with that in grey, no bluish pixel is left."""
-    await board.open("battleships", "w=8,h=8", "greys")
-    bluish = f"""(() => {{
+    """Battleships' water and Star Battle's regions are mixed from shared colours: with those in
+    grey no tinted pixel is left, in both themes, and they come back."""
+    # Pixels as far from grey as a tint: the theme's own greys stay under this.
+    tinted = f"""(() => {{
         const c = {CANVAS}, d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
         let n = 0;
-        for (let i = 0; i < d.length; i += 4) n += d[i + 2] - d[i] > 20;
+        for (let i = 0; i < d.length; i += 4)
+            n += Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]) > 20;
         return n;
     }})()"""
-    # A right click marks water, which is tinted.
-    await board.fitted(9, 10.6)
-    await board.mouse("mousePressed", await board.at(3.5, 3.5), button="right", buttons=2, clickCount=1)
-    await board.mouse("mouseReleased", await board.at(3.5, 3.5), button="right", buttons=0, clickCount=1)
-    await board.picture()
-    before = await board.page.js(bluish)
-    check(before > 500, f"no water to be seen: {before} bluish pixels")
-    await board.button("colours")
-    await board.page.click("#colour-all [data-set=none]")
-    await board.picture()
-    after = await board.page.js(bluish)
-    await board.shot("greys-battleships")
-    await board.page.click("#colour-all [data-set=all]")
-    await board.button("colours")
-    check(after == 0, f"{after} of {before} bluish pixels left with the colours in grey")
-    return "Battleships' water, mixed from colour 2, goes grey with it"
+    for theme in ("light", "dark"):
+        await board.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": theme}])
+        for puzzle, params in (("battleships", "w=8,h=8"), ("starbattle", "")):
+            await board.open(puzzle, params, "greys")
+            if puzzle == "battleships":
+                # A right click marks water, which is tinted.
+                await board.fitted(9, 10.6)
+                await board.mouse("mousePressed", await board.at(3.5, 3.5), button="right", buttons=2, clickCount=1)
+                await board.mouse("mouseReleased", await board.at(3.5, 3.5), button="right", buttons=0, clickCount=1)
+            start = await board.picture()
+            before = await board.page.js(tinted)
+            check(before > 500, f"no tint to be seen on {puzzle}, {theme}: {before} pixels")
+            await board.button("colours")
+            await board.page.click("#colour-all [data-set=none]")
+            await board.picture()
+            after = await board.page.js(tinted)
+            await board.shot(f"greys-{puzzle}-{theme}")
+            await board.page.click("#colour-all [data-set=all]")
+            await board.button("colours")
+            check(after == 0, f"{after} of {before} tinted pixels left on {puzzle} in grey, {theme}")
+            check(await board.picture() == start, f"{puzzle}'s tints did not come back, {theme}")
+    await board.page.call("Emulation.setEmulatedMedia", features=[])
+    return "Battleships' water and Star Battle's regions go grey with their colours and come back, light and dark"
 
 
 async def grey_list(board):
@@ -302,7 +311,23 @@ async def grey_list(board):
     await board.page.until(f"!document.querySelector('#swatches[data-scanning]')", "the colours of the board", 30)
     check(await board.page.js(listed), "the lamp's colour is not listed on a 400x400 board")
     await board.button("colours")
-    return "a colour on a few cells of a 400x400 board is listed among the Colours"
+    # None, Invert and Invert twice, pressed before the scan has come to the lamp.
+    pressed = f"document.querySelector(\"{yellow}\").getAttribute('aria-pressed')"
+    for presses, grey in ((["none"], True), (["invert"], True), (["invert", "invert"], False), (["none", "all"], False)):
+        early = await board.page.js(f"""(() => {{
+            document.getElementById('colours').click();
+            const early = !{listed} && !!document.querySelector('#swatches[data-scanning]')
+                && !document.getElementById('colour-all').hidden;
+            for (const how of {json.dumps(presses)}) document.querySelector(`#colour-all [data-set=${{how}}]`).click();
+            return early;
+        }})()""")
+        check(early, "the lamp's colour was listed before All, None or Invert could be pressed")
+        await board.page.until(f"!document.querySelector('#swatches[data-scanning]')", "the colours of the board", 30)
+        now = await board.page.js(pressed)
+        check(now == ("false" if grey else "true"), f"{presses} during the scan left the later colour pressed={now}")
+        await board.page.click("#colour-all [data-set=all]")
+        await board.button("colours")
+    return "a colour on a few cells of a 400x400 board is listed among the Colours, and obeys None and Invert pressed before"
 
 
 async def own_colours(board):
