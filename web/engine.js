@@ -110,6 +110,12 @@ export class Engine {
     return [this.#x.efpc_width(), this.#x.efpc_height()];
   }
 
+  /** [x0, y0, x1, y1] around all a game without edges has to show; null for a board with edges. */
+  extent() {
+    const at = this.#x.efpc_extent();
+    return at ? Array.from(new Float32Array(this.#x.memory.buffer, at, 4)) : null;
+  }
+
   /** kind: 0 down, 1 drag, 2 up. button: 0 left, 1 right, 2 middle. True if the display changed. */
   pointer(kind, button, x, y) {
     return this.#x.efpc_input(kind, button, x, y) !== 0;

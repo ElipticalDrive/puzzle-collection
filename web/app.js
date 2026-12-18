@@ -119,6 +119,8 @@ function setFullDetail(on) {
 
 /** The scale to ask the engine for, showing the world rectangle up to (x1, y1) at `s`. */
 function engineScale(s, x1, y1) {
+  // A game without edges has no cells to make small.
+  if (engine.extent()) return s;
   const [w, h] = engine.size();
   const cells = Math.max(0, Math.min(w, x1) - Math.max(0, view.ox)) * Math.max(0, Math.min(h, y1) - Math.max(0, view.oy));
   const wanted = s < DETAIL.scale && fullDetail();
@@ -173,19 +175,35 @@ function render() {
   saveSoon();
 }
 
+/** What there is to show, as [x0, y0, x1, y1]: the board, or all of a game without edges. */
+function shownRect() {
+  const extent = engine.extent();
+  if (extent) return extent;
+  const [w, h] = engine.size();
+  return [0, 0, w, h];
+}
+
+/** The furthest out the view zooms: half the fitted size; further where there are no edges. */
+function minScale() {
+  if (!engine.extent()) return view.fitScale * 0.5;
+  const [x0, y0, x1, y1] = shownRect();
+  const fitting = Math.min(canvas.clientWidth / (x1 - x0), canvas.clientHeight / (y1 - y0));
+  return Math.min(view.fitScale, fitting) * 0.25;
+}
+
 function fit() {
   if (!current) return;
   // The bars above may just have changed height: measure the stage as it is now.
   resize();
-  const [w, h] = engine.size();
+  const [x0, y0, x1, y1] = shownRect();
   const cw = canvas.clientWidth;
   const ch = canvas.clientHeight;
   const margin = Math.min(24, cw * 0.04);
-  const scale = Math.max(1e-4, Math.min((cw - 2 * margin) / w, (ch - 2 * margin) / h));
+  const scale = Math.max(1e-4, Math.min((cw - 2 * margin) / (x1 - x0), (ch - 2 * margin) / (y1 - y0)));
   view.fitScale = scale;
   view.scale = Math.min(scale, 72);
-  view.ox = w / 2 - cw / (2 * view.scale);
-  view.oy = h / 2 - ch / (2 * view.scale);
+  view.ox = (x0 + x1) / 2 - cw / (2 * view.scale);
+  view.oy = (y0 + y1) / 2 - ch / (2 * view.scale);
   view.fitted = true;
   requestRender();
 }
@@ -196,7 +214,7 @@ function zoomAt(clientX, clientY, factor) {
   const py = clientY - rect.top;
   const wx = view.ox + px / view.scale;
   const wy = view.oy + py / view.scale;
-  view.scale = Math.min(MAX_SCALE, Math.max(view.fitScale * 0.5, view.scale * factor));
+  view.scale = Math.min(MAX_SCALE, Math.max(minScale(), view.scale * factor));
   view.ox = wx - px / view.scale;
   view.oy = wy - py / view.scale;
   view.fitted = false;
@@ -208,12 +226,16 @@ function zoomCentre(factor) {
   zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, factor);
 }
 
-/** Move the view by a fifth of itself, never so far that its centre leaves the board. */
+/** Move the view by a fifth of itself; its centre stays on a board with edges. */
 function panStep(dx, dy) {
   const [w, h] = engine.size();
   const vw = canvas.clientWidth / view.scale;
   const vh = canvas.clientHeight / view.scale;
-  const step = (from, by, span, size) => Math.min(size, Math.max(0, from + span / 2 + by * span / 5)) - span / 2;
+  const free = engine.extent() !== null;
+  const step = (from, by, span, size) => {
+    const centre = from + span / 2 + by * span / 5;
+    return (free ? centre : Math.min(size, Math.max(0, centre))) - span / 2;
+  };
   if (dx) view.ox = step(view.ox, dx, vw, w);
   if (dy) view.oy = step(view.oy, dy, vh, h);
   view.fitted = false;
@@ -234,16 +256,16 @@ function cameraNow() {
 function look(camera) {
   fit();
   if (!camera) return;
-  view.scale = Math.min(MAX_SCALE, Math.max(view.fitScale * 0.5, camera.scale));
+  view.scale = Math.min(MAX_SCALE, Math.max(minScale(), camera.scale));
   view.ox = camera.x - canvas.clientWidth / (2 * view.scale);
   view.oy = camera.y - canvas.clientHeight / (2 * view.scale);
   view.fitted = false;
 }
 
 function wholeBoardVisible() {
-  const [w, h] = engine.size();
-  return view.ox <= 0 && view.oy <= 0
-    && view.ox + canvas.clientWidth / view.scale >= w && view.oy + canvas.clientHeight / view.scale >= h;
+  const [x0, y0, x1, y1] = shownRect();
+  return view.ox <= x0 && view.oy <= y0
+    && view.ox + canvas.clientWidth / view.scale >= x1 && view.oy + canvas.clientHeight / view.scale >= y1;
 }
 
 function resize() {
@@ -261,8 +283,8 @@ function resize() {
   view.ox = cx - canvas.clientWidth / (2 * view.scale);
   view.oy = cy - canvas.clientHeight / (2 * view.scale);
   if (current) {
-    const [bw, bh] = engine.size();
-    view.fitScale = Math.max(1e-4, Math.min(canvas.clientWidth / bw, canvas.clientHeight / bh));
+    const [x0, y0, x1, y1] = shownRect();
+    view.fitScale = Math.max(1e-4, Math.min(canvas.clientWidth / (x1 - x0), canvas.clientHeight / (y1 - y0)));
   }
   render();
 }
@@ -286,7 +308,9 @@ function wrapText(c, text, width) {
 /** The whole board with a caption, on a canvas of its own: { canvas, scale }. */
 function renderWholeBoard() {
   const dark = isDark();
-  const [w, h] = engine.size();
+  const [left, upper, right, lower] = shownRect();
+  const w = right - left;
+  const h = lower - upper;
   const style = getComputedStyle(document.documentElement);
   const colour = (name) => style.getPropertyValue(name).trim();
   const family = getComputedStyle(document.body).fontFamily;
@@ -330,8 +354,8 @@ function renderWholeBoard() {
   out.height = height;
   c.fillStyle = css(engine.background(dark));
   c.fillRect(0, 0, width, height);
-  const ox = Math.round((width - plan.bw) / 2);
-  const oy = top + SHOT.pad;
+  const ox = Math.round((width - plan.bw) / 2 - left * scale);
+  const oy = Math.round(top + SHOT.pad - upper * scale);
 
   // A huge board is drawn in tiles, which bounds the engine's command buffer. Each tile sees a
   // little more than it shows, for what reaches over from outside it.
@@ -932,7 +956,7 @@ canvas.addEventListener('pointermove', (e) => {
     if (pointers.size < 2) return;
     const rect = canvas.getBoundingClientRect();
     const now = pinchState();
-    view.scale = Math.min(MAX_SCALE, Math.max(view.fitScale * 0.5, pinch.scale * now.d / pinch.d));
+    view.scale = Math.min(MAX_SCALE, Math.max(minScale(), pinch.scale * now.d / pinch.d));
     view.ox = pinch.wx - (now.mx - rect.left) / view.scale;
     view.oy = pinch.wy - (now.my - rect.top) / view.scale;
     view.fitted = false;

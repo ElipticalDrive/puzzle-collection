@@ -107,11 +107,19 @@ pub trait Rules: 'static {
     /// press if it changed. An input must depend on nothing else outside the
     /// game: saved games are replayed (see [`crate::save`]).
     fn set_scale(&mut self, _scale: f32) {}
+    /// For a game without edges: the rectangle (x0, y0, x1, y1) holding all
+    /// there is to show, which the client fits and moves in instead of the
+    /// board of [`Rules::size`]. `None`: the board has edges.
+    fn extent(&self) -> Option<[f32; 4]> {
+        None
+    }
 }
 
 /// A playable game, with the puzzle's move type erased.
 pub trait Game {
     fn size(&self) -> (f32, f32);
+    /// See [`Rules::extent`].
+    fn extent(&self) -> Option<[f32; 4]>;
     /// Returns true if the display changed.
     fn input(&mut self, input: &Input) -> bool;
     fn undo(&mut self) -> bool;
@@ -215,6 +223,10 @@ impl<R: Rules> Session<R> {
 impl<R: Rules> Game for Session<R> {
     fn size(&self) -> (f32, f32) {
         self.rules.size()
+    }
+
+    fn extent(&self) -> Option<[f32; 4]> {
+        self.rules.extent()
     }
 
     fn input(&mut self, input: &Input) -> bool {

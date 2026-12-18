@@ -25,6 +25,8 @@ struct State {
     /// Made when a board of tiles is first painted.
     painter: Option<TilePainter>,
     out: Vec<u8>,
+    /// What `efpc_extent` last answered.
+    extent: [f32; 4],
 }
 
 // The game is only ever touched under the mutex, by whichever thread holds
@@ -37,6 +39,7 @@ static STATE: Shared = Shared(Mutex::new(State {
     canvas: Canvas { cmds: Vec::new(), text: Vec::new() },
     painter: None,
     out: Vec::new(),
+    extent: [0.0; 4],
 }));
 
 impl State {
@@ -223,6 +226,20 @@ pub extern "C" fn efpc_width() -> f32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_height() -> f32 {
     state().game().map_or(0.0, |g| g.size().1)
+}
+
+/// For a game without edges, four floats x0, y0, x1, y1 around all there is
+/// to show (valid until the next call of this); null for a board with edges.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_extent() -> *const f32 {
+    let mut s = state();
+    match s.game().and_then(|g| g.extent()) {
+        Some(e) => {
+            s.extent = e;
+            s.extent.as_ptr()
+        }
+        None => std::ptr::null(),
+    }
 }
 
 /// Pointer and key input. `kind`: 0 down, 1 drag, 2 up, 3 key (the key code
@@ -583,7 +600,7 @@ mod tests {
         let save = out();
         assert_eq!(info(&save), (0, format!("map\nw=12,h=9,n=14,c=4\n0\n{}\na seed\nof two lines", before.4)));
 
-        *state() = State { play: None, canvas: Canvas::default(), painter: None, out: Vec::new() };
+        *state() = State { play: None, canvas: Canvas::default(), painter: None, out: Vec::new(), extent: [0.0; 4] };
         assert_eq!((efpc_flags(), efpc_journal_len()), (0, 0));
         assert_eq!(resume(&save, &desc), 0);
         assert_eq!(seen(), before);

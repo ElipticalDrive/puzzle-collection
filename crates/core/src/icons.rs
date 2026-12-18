@@ -119,7 +119,7 @@ pub const RECIPES: &[Recipe] = &[
     board("tracks", PATHS, "w=4,h=4,diff=easy", "b", "solve").crop(0.85, 0.95, 4.2, 4.2),
     board("tubesort", MOVING, "colours=3,cap=4,spare=1,rule=match", "c", ""),
     board("twiddle", MOVING, "w=3,h=3,k=2,rows=off,orient=on,moves=0", "a", ""),
-    board("untangle", MOVING, "n=7", "f", "").scale(10.0),
+    board("untangle", MOVING, "n=7,space=box", "f", "").scale(10.0),
     board("yajilin", PATHS, "w=5,h=5", "a", "solve"),
 ];
 

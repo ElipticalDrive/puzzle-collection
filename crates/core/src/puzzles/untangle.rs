@@ -15,6 +15,10 @@
 //! The description holds the edges, the solution's lattice points and the
 //! order around the circle.
 //!
+//! The space is that square for `box`. For `open` there are no borders: a
+//! point may be moved [`OUT`] sides of the square away from it in every
+//! direction. The points are bucketed sparsely, only where there are some.
+//!
 //! Positions are integers in 1/[`FP`] of a world unit, fine enough that even
 //! the largest circle is strictly convex after rounding: no point of the start
 //! lies on another's line, and two chords cross exactly when their ends
@@ -34,12 +38,18 @@
 //! gives the length of line in every small square of the view, and the square
 //! is shaded as dark as drawing all of them there would make it.
 
+use std::collections::BTreeMap;
+
 use crate::{
     Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
 };
 
 pub struct Untangle;
 
+/// How many sides of the square an open space reaches beyond it on each side.
+/// At the largest size that is about four million units, where the `f32` of
+/// pointer and picture is still fine to half a unit.
+const OUT: i64 = 64;
 /// Fixed-point steps per world unit.
 const FP: i64 = 1 << 17;
 /// Moved points land on multiples of this (1/64 unit), exact in `f32` at every size.
@@ -71,7 +81,10 @@ const CELL: f64 = 4.0;
 const TEXTURE: usize = 1500;
 const TEXTURE_COVER: f64 = 0.15;
 
-static SPEC: [ParamSpec; 1] = [ParamSpec::int("n", "Points", MIN_N as i64, MAX_N as i64, 10)];
+static SPEC: [ParamSpec; 2] = [
+    ParamSpec::int("n", "Points", MIN_N as i64, MAX_N as i64, 10),
+    ParamSpec::choice("space", "Space", &["open", "box"], 0),
+];
 
 type Pt = (i64, i64);
 
@@ -88,7 +101,8 @@ impl Puzzle for Untangle {
     fn help(&self) -> &'static str {
         "The points start on a circle in random order. Press on a point, drag it and let go to move it. Lines that \
          cross are drawn in red. Lines meeting at a shared point do not cross, but a point lying on a line counts \
-         as a crossing. Every puzzle can be untangled, and any layout without crossings wins, not only the one the \
+         as a crossing. In an open space there are no borders: a point can be dragged far away, to take part of the \
+         tangle aside, and Fit brings all points into view; in a box they stay on the board. Every puzzle can be untangled, and any layout without crossings wins, not only the one the \
          puzzle was made from. A great many lines in view are shown as shading, as dark as drawing every one of them \
          would make it, with only some drawn singly; zoom in on a point to see all of its lines."
     }
@@ -97,14 +111,14 @@ impl Puzzle for Untangle {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("6 points", "n=6"),
-            ("10 points", "n=10"),
-            ("15 points", "n=15"),
-            ("25 points", "n=25"),
-            ("50 points", "n=50"),
-            ("200 points", "n=200"),
-            ("5000 points", "n=5000"),
-            ("200000 points", "n=200000"),
+            ("6 points", "n=6,space=open"),
+            ("10 points", "n=10,space=open"),
+            ("15 points", "n=15,space=open"),
+            ("25 points", "n=25,space=open"),
+            ("50 points", "n=50,space=open"),
+            ("200 points", "n=200,space=open"),
+            ("5000 points", "n=5000,space=open"),
+            ("200000 points", "n=200000,space=open"),
         ]
     }
 
@@ -122,15 +136,17 @@ impl Puzzle for Untangle {
             for _ in 0..20 {
                 rng.shuffle(&mut order);
                 if interleaved(&ends, &order).iter().any(|&k| k > 0) {
-                    return Ok(encode(&ends, &sol, &order));
+                    let mut desc = encode(&ends, &sol, &order);
+                    desc.push(p.get("space") as u8);
+                    return Ok(desc);
                 }
             }
         }
     }
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
-        let (ends, sol, order) = decode(desc)?;
-        Ok(Session::boxed(Tangle::new(ends, &sol, &order)))
+        let (ends, sol, order, open) = decode(desc)?;
+        Ok(Session::boxed(Tangle::new(ends, &sol, &order, open)))
     }
 }
 
@@ -169,8 +185,9 @@ fn encode(ends: &[(u32, u32)], sol: &[Pt], order: &[u32]) -> Vec<u8> {
     out.0
 }
 
-/// Edges, the solution on its lattice, the points in order around the circle.
-type Parts = (Vec<(u32, u32)>, Vec<Pt>, Vec<u32>);
+/// Edges, the solution on its lattice, the points in order around the circle,
+/// whether the space is open.
+type Parts = (Vec<(u32, u32)>, Vec<Pt>, Vec<u32>, bool);
 
 fn decode(desc: &[u8]) -> Result<Parts, String> {
     let corrupt = || "puzzle description is corrupt".to_string();
@@ -195,10 +212,11 @@ fn decode(desc: &[u8]) -> Result<Parts, String> {
         }
         order.push(i as u32);
     }
+    let open = r.range(0, 1)? == 0;
     if !planar(&ends, &sol) {
         return Err(corrupt());
     }
-    Ok((ends, sol, order))
+    Ok((ends, sol, order, open))
 }
 
 // ---------------------------------------------------------------- geometry
@@ -324,16 +342,76 @@ impl Grid {
     fn span(&self, a: Pt, b: Pt, f: impl FnMut(usize)) {
         self.rect(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1), f);
     }
+}
+
+/// Points by place, in square buckets of side `b` anywhere in the plane, only
+/// those holding any being kept: by row and column, the ids in order.
+struct Points {
+    b: i64,
+    cells: BTreeMap<(i64, i64), Vec<u32>>,
+}
+
+impl Points {
+    fn new(b: i64, pts: &[Pt]) -> Points {
+        let mut points = Points { b, cells: BTreeMap::new() };
+        for (i, &p) in pts.iter().enumerate() {
+            points.cells.entry(points.key(p)).or_default().push(i as u32);
+        }
+        points
+    }
+
+    fn key(&self, p: Pt) -> (i64, i64) {
+        (p.1.div_euclid(self.b), p.0.div_euclid(self.b))
+    }
+
+    /// The points of the bucket holding `p`.
+    fn at(&self, p: Pt) -> &[u32] {
+        self.cells.get(&self.key(p)).map_or(&[], Vec::as_slice)
+    }
+
+    /// The points of every bucket meeting the rectangle, row by row.
+    fn rect(&self, x0: i64, y0: i64, x1: i64, y1: i64, mut f: impl FnMut(&[u32])) {
+        let ((cy0, cx0), (cy1, cx1)) = (self.key((x0, y0)), self.key((x1, y1)));
+        if cx0 > cx1 || cy0 > cy1 {
+            return;
+        }
+        // Look up each bucket of a small rectangle; for a large one go
+        // through those there are in its rows.
+        if (cx1 - cx0 + 1).saturating_mul(cy1 - cy0 + 1) <= self.cells.len() as i64 {
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    if let Some(ids) = self.cells.get(&(cy, cx)) {
+                        f(ids);
+                    }
+                }
+            }
+        } else {
+            for (&(_, cx), ids) in self.cells.range((cy0, i64::MIN)..=(cy1, i64::MAX)) {
+                if cx >= cx0 && cx <= cx1 {
+                    f(ids);
+                }
+            }
+        }
+    }
 
     /// Move `id` between buckets, keeping them sorted so that the order does
     /// not depend on the moves played.
     fn shift(&mut self, id: u32, from: Pt, to: Pt) {
-        let (c, d) = (self.of(from), self.of(to));
-        if let Ok(k) = self.cells[c].binary_search(&id) {
-            self.cells[c].remove(k);
+        let (c, d) = (self.key(from), self.key(to));
+        if c == d {
+            return;
         }
-        if let Err(k) = self.cells[d].binary_search(&id) {
-            self.cells[d].insert(k, id);
+        if let Some(ids) = self.cells.get_mut(&c) {
+            if let Ok(k) = ids.binary_search(&id) {
+                ids.remove(k);
+            }
+            if ids.is_empty() {
+                self.cells.remove(&c);
+            }
+        }
+        let ids = self.cells.entry(d).or_default();
+        if let Err(k) = ids.binary_search(&id) {
+            ids.insert(k, id);
         }
     }
 }
@@ -553,6 +631,8 @@ struct Layout {
 struct Tangle {
     /// The world's side in fixed-point steps.
     wf: i64,
+    /// Whether the space has no borders.
+    open: bool,
     ends: Vec<(u32, u32)>,
     /// Edges at each point, compressed: `inc[off[p]..off[p + 1]]`.
     off: Vec<u32>,
@@ -560,7 +640,7 @@ struct Tangle {
     sol: Vec<Pt>,
     now: Layout,
     /// Points by place.
-    pg: Grid,
+    pg: Points,
     /// The point being dragged, its preview position and the grab offset.
     drag: Option<(u32, Pt, Pt)>,
     /// The scale it is drawn at, for the grab radius.
@@ -574,7 +654,7 @@ fn snapped(p: Pt) -> Pt {
 }
 
 impl Tangle {
-    fn new(ends: Vec<(u32, u32)>, sol: &[Pt], order: &[u32]) -> Tangle {
+    fn new(ends: Vec<(u32, u32)>, sol: &[Pt], order: &[u32], open: bool) -> Tangle {
         let n = order.len();
         let mut off = vec![0u32; n + 1];
         for &(a, b) in &ends {
@@ -597,14 +677,20 @@ impl Tangle {
         let crossed = cross.iter().filter(|&&k| k > 0).count();
         let pos = circle(order);
         let wf = world(n) * FP;
-        let pg = Grid::of_points(wf, Tangle::bucket(n), &pos);
+        let pg = Points::new(Tangle::bucket(n), &pos);
         let now = Layout { pos, cross, total, crossed };
-        Tangle { wf, ends, off, inc, sol: stretch(sol), now, pg, drag: None, scale: 32.0 }
+        Tangle { wf, open, ends, off, inc, sol: stretch(sol), now, pg, drag: None, scale: 32.0 }
     }
 
     /// Side of the point buckets: about as many buckets as points.
     fn bucket(n: usize) -> i64 {
         world(n) * FP / (n as f64).sqrt() as i64
+    }
+
+    /// The least and most a coordinate of a moved point can be.
+    fn limits(&self) -> (i64, i64) {
+        let out = if self.open { OUT * self.wf } else { 0 };
+        (-out, self.wf + out)
     }
 
     fn edges_at(&self, p: u32) -> &[u32] {
@@ -693,19 +779,21 @@ impl Tangle {
     /// Where the dragged point goes with the pointer at (x, y).
     fn target(&self, i: u32, grab: Pt, x: f32, y: f32) -> Pt {
         let q = self.snap(x, y);
-        let to = ((q.0 + grab.0).clamp(0, self.wf), (q.1 + grab.1).clamp(0, self.wf));
+        let (lo, hi) = self.limits();
+        let to = ((q.0 + grab.0).clamp(lo, hi), (q.1 + grab.1).clamp(lo, hi));
         let at = self.now.pos[i as usize];
         // Points of the circle are off the grid; not moved is not moved.
         if to == snapped(at) { at } else { to }
     }
 
     fn snap(&self, x: f32, y: f32) -> Pt {
-        let s = |v: f32| ((v as f64 * FP as f64) as i64).clamp(0, self.wf);
+        let (lo, hi) = self.limits();
+        let s = |v: f32| ((v as f64 * FP as f64) as i64).clamp(lo, hi);
         snapped((s(x), s(y)))
     }
 
     fn point_at(&self, p: Pt) -> Option<u32> {
-        self.pg.cells[self.pg.of(p)].iter().copied().find(|&i| self.now.pos[i as usize] == p)
+        self.pg.at(p).iter().copied().find(|&i| self.now.pos[i as usize] == p)
     }
 
     /// The nearest point within the grab radius of (x, y).
@@ -713,8 +801,8 @@ impl Tangle {
         let r = (0.6f64.max(14.0 / self.scale.max(1e-5) as f64) * FP as f64) as i64;
         let (px, py) = ((x as f64 * FP as f64) as i64, (y as f64 * FP as f64) as i64);
         let mut best: Option<(i128, u32)> = None;
-        self.pg.rect(px - r, py - r, px + r, py + r, |c| {
-            for &i in &self.pg.cells[c] {
+        self.pg.rect(px - r, py - r, px + r, py + r, |ids| {
+            for &i in ids {
                 let q = self.now.pos[i as usize];
                 let d = ((q.0 - px) as i128).pow(2) + ((q.1 - py) as i128).pow(2);
                 if d <= (r as i128).pow(2) && best.is_none_or(|b| (d, i) < b) {
@@ -737,8 +825,9 @@ impl Tangle {
         let scale = v.scale.max(1e-6) as f64;
         // Squares are fixed on the board, so panning does not move them.
         let side = CELL / scale;
-        let w = (self.wf / FP) as f64;
-        let first = |v: f32| (v.max(0.0) as f64 / side).floor();
+        // An open space has lines anywhere, a box only on the board.
+        let (low, w) = if self.open { (f64::MIN, f64::MAX) } else { (0.0, (self.wf / FP) as f64) };
+        let first = |v: f32| ((v as f64).max(low) / side).floor();
         let (x0, y0) = (first(v.x0), first(v.y0));
         let count = |to: f32, from: f64| (((to as f64).min(w) / side).ceil() - from).clamp(0.0, 1024.0) as usize;
         let (cols, rows) = (count(v.x1, x0), count(v.y1, y0));
@@ -839,6 +928,21 @@ impl Rules for Tangle {
         (w, w)
     }
 
+    /// In an open space: the square and every point outside it, with a unit
+    /// around each.
+    fn extent(&self) -> Option<[f32; 4]> {
+        if !self.open {
+            return None;
+        }
+        let (mut lo, mut hi) = ((0, 0), (self.wf, self.wf));
+        for p in &self.now.pos {
+            lo = (lo.0.min(p.0 - FP), lo.1.min(p.1 - FP));
+            hi = (hi.0.max(p.0 + FP), hi.1.max(p.1 + FP));
+        }
+        let u = |v: i64| (v as f64 / FP as f64) as f32;
+        Some([u(lo.0), u(lo.1), u(hi.0), u(hi.1)])
+    }
+
     fn input(&mut self, input: &Input) -> Act<TMove> {
         match *input {
             Input::Down { x, y, button } if button != Button::Middle => {
@@ -881,7 +985,7 @@ impl Rules for Tangle {
             }
             TMove::All(mut new) => {
                 std::mem::swap(&mut self.now, &mut new);
-                self.pg = Grid::of_points(self.wf, self.pg.b, &self.now.pos);
+                self.pg = Points::new(self.pg.b, &self.now.pos);
                 TMove::All(new)
             }
         }
@@ -913,7 +1017,11 @@ impl Rules for Tangle {
         let s = v.scale.max(1e-6);
         let f = FP as f64;
         let w = (self.wf / FP) as f32;
-        c.rect(0.0, 0.0, w, w, t.cell);
+        if self.open {
+            c.rect(v.x0, v.y0, v.x1 - v.x0, v.y1 - v.y0, t.cell);
+        } else {
+            c.rect(0.0, 0.0, w, w, t.cell);
+        }
         let pad = 0.12f32.max(7.0 / s);
         let to_fp = |v: f32| (v as f64 * f) as i64;
         let (vx0, vy0, vx1, vy1) = (to_fp(v.x0 - pad), to_fp(v.y0 - pad), to_fp(v.x1 + pad), to_fp(v.y1 + pad));
@@ -922,8 +1030,8 @@ impl Rules for Tangle {
         let dragged = self.drag.map(|d| d.0);
 
         let mut pts: Vec<u32> = Vec::new();
-        self.pg.rect(vx0, vy0, vx1, vy1, |k| {
-            let ids = self.pg.cells[k].iter().copied();
+        self.pg.rect(vx0, vy0, vx1, vy1, |ids| {
+            let ids = ids.iter().copied();
             pts.extend(ids.filter(|&i| Some(i) != dragged && in_view(self.now.pos[i as usize])));
         });
 
@@ -987,8 +1095,8 @@ impl Rules for Tangle {
             let most = 7.0 / s as f64 * f;
             let reach = (most / 0.4) as i64;
             let mut near = reach as f64;
-            self.pg.rect(p.0 - reach, p.1 - reach, p.0 + reach, p.1 + reach, |k| {
-                for &j in self.pg.cells[k].iter().filter(|&&j| j != i && Some(j) != dragged) {
+            self.pg.rect(p.0 - reach, p.1 - reach, p.0 + reach, p.1 + reach, |ids| {
+                for &j in ids.iter().filter(|&&j| j != i && Some(j) != dragged) {
                     let q = self.now.pos[j as usize];
                     let (dx, dy) = ((p.0 - q.0) as f64, (p.1 - q.1) as f64);
                     near = near.min((dx * dx + dy * dy).sqrt());
@@ -1095,7 +1203,7 @@ mod tests {
     fn solutions_are_planar_and_starts_tangled() {
         for n in [4, 5, 6, 10, 15, 25, 50, 200, 300] {
             for seed in ["a", "b", "c", "d"] {
-                let (ends, sol, order) = make(n, seed);
+                let (ends, sol, order, _) = make(n, seed);
                 let sol = stretch(&sol);
                 assert!(brute(&ends, &sol).iter().all(|&k| k == 0), "n={n} {seed}: solution has crossings");
                 let start = circle(&order);
@@ -1114,7 +1222,7 @@ mod tests {
                 let sum = count.iter().map(|&k| k as u64).sum::<u64>() / 2;
                 assert!(sum > 0, "n={n} {seed}: starts untangled");
                 let m = ends.len();
-                let g = Tangle::new(ends, &make(n, seed).1, &order);
+                let g = Tangle::new(ends, &make(n, seed).1, &order, true);
                 assert_eq!((&g.now.cross, g.now.total), (&count, sum), "n={n}");
                 if n >= 10 {
                     assert!(m >= n, "n={n}: only {m} edges");
@@ -1126,8 +1234,8 @@ mod tests {
     #[test]
     fn the_start_is_a_circle_in_random_order() {
         for n in [4, 10, 500, 5000, 200_000] {
-            let (ends, sol, order) = make(n, "ring");
-            let g = Tangle::new(ends, &sol, &order);
+            let (ends, sol, order, _) = make(n, "ring");
+            let g = Tangle::new(ends, &sol, &order, true);
             let pos = &g.now.pos;
             let mut places = pos.clone();
             places.sort_unstable();
@@ -1184,7 +1292,7 @@ mod tests {
     /// target is still occupied wait for a later round.
     fn play_to_solution(n: usize, seed: &str) {
         let desc = crate::generate("untangle", &format!("n={n}"), seed).unwrap();
-        let (_, sol, order) = decode(&desc).unwrap();
+        let (_, sol, order, _) = decode(&desc).unwrap();
         let (sol, start) = (stretch(&sol), circle(&order));
         let mut game = crate::load("untangle", &desc).unwrap();
         let mut pos = start.clone();
@@ -1222,8 +1330,8 @@ mod tests {
     #[test]
     fn incremental_count_matches_scratch() {
         for (n, seed) in [(25, 1u64), (120, 2), (300, 3)] {
-            let (ends, sol, order) = make(n, &format!("inc{seed}"));
-            let mut g = Tangle::new(ends.clone(), &sol, &order);
+            let (ends, sol, order, _) = make(n, &format!("inc{seed}"));
+            let mut g = Tangle::new(ends.clone(), &sol, &order, seed != 2);
             for solved in [false, true] {
                 if solved {
                     let mv = g.solve_move();
@@ -1235,7 +1343,7 @@ mod tests {
                 let mut undo = Vec::new();
                 for step in 0..300 {
                     let i = rng.below(n) as u32;
-                    let to = match rng.below(4) {
+                    let to = match rng.below(if g.open { 6 } else { 4 }) {
                         // Next to another point.
                         0 => {
                             let p = g.now.pos[rng.below(n)];
@@ -1248,7 +1356,13 @@ mod tests {
                         }
                         // Onto a coarse lattice, where much is in line.
                         2 => (rng.below(9) as i64 * g.wf / 8, rng.below(9) as i64 * g.wf / 8),
-                        _ => (rng.below(g.wf as usize + 1) as i64, rng.below(g.wf as usize + 1) as i64),
+                        3 => (rng.below(g.wf as usize + 1) as i64, rng.below(g.wf as usize + 1) as i64),
+                        // Anywhere an open space reaches, or just outside the square.
+                        k => {
+                            let (lo, hi) = if k == 4 { g.limits() } else { (-g.wf, 2 * g.wf) };
+                            let mut any = || lo + rng.below((hi - lo) as usize + 1) as i64;
+                            (any(), any())
+                        }
                     };
                     if g.point_at(to).is_some() {
                         continue;
@@ -1277,13 +1391,56 @@ mod tests {
     }
 
     #[test]
+    fn open_lets_points_leave_and_a_box_keeps_them() {
+        for (space, open) in [("open", true), ("box", false)] {
+            let desc = crate::generate("untangle", &format!("n=25,space={space}"), "far").unwrap();
+            let (ends, sol, order, is_open) = decode(&desc).unwrap();
+            assert_eq!(is_open, open);
+            let mut g = Tangle::new(ends.clone(), &sol, &order, open);
+            let start = g.now.clone();
+            let side = (g.wf / FP) as f32;
+            let drag = |g: &mut Tangle, i: u32, x: f32, y: f32| {
+                let p = g.now.pos[i as usize];
+                let button = Button::Left;
+                let (px, py) = ((p.0 as f64 / FP as f64) as f32, (p.1 as f64 / FP as f64) as f32);
+                g.input(&Input::Down { x: px, y: py, button });
+                g.input(&Input::Drag { x, y, button });
+                match g.input(&Input::Up { x, y, button }) {
+                    Act::Move(mv) => g.apply(mv),
+                    _ => panic!("{space}: no move"),
+                }
+            };
+            let far = drag(&mut g, 3, -10.0 * side, 5.0 * side);
+            let at = g.now.pos[3];
+            let past = drag(&mut g, 7, 1e9, 1e9);
+            let edge = g.now.pos[7];
+            if open {
+                // Within a unit of where they were let go (the grab offset).
+                assert!((at.0 + 10 * g.wf).abs() < FP && (at.1 - 5 * g.wf).abs() < FP, "{at:?}");
+                assert_eq!(edge, (g.limits().1, g.limits().1));
+                let e = g.extent().unwrap();
+                assert!(e[0] < -10.0 * side && e[2] > 64.0 * side && e[1] == 0.0, "{e:?}");
+            } else {
+                assert_eq!((at.0, edge), (0, (g.wf, g.wf)));
+                assert_eq!(g.extent(), None);
+            }
+            assert_eq!(g.now.cross, brute(&ends, &g.now.pos), "{space}");
+            // Far points are found again.
+            assert_eq!(g.point_at(at), Some(3));
+            g.apply(past);
+            g.apply(far);
+            assert_eq!((&g.now.pos, &g.now.cross, g.now.total), (&start.pos, &start.cross, start.total));
+        }
+    }
+
+    #[test]
     fn largest_preset_is_quick() {
         let t = std::time::Instant::now();
         let desc = crate::generate("untangle", "n=200000", "big").unwrap();
         let made = t.elapsed();
         let t = std::time::Instant::now();
-        let (ends, sol, order) = decode(&desc).unwrap();
-        let mut g = Tangle::new(ends, &sol, &order);
+        let (ends, sol, order, _) = decode(&desc).unwrap();
+        let mut g = Tangle::new(ends, &sol, &order, true);
         let load = t.elapsed();
         let (m, total) = (g.ends.len(), g.now.total);
         println!("n=200000: generated in {made:.2?}, loaded in {load:.2?}, {m} edges, {total} crossings");
@@ -1366,8 +1523,8 @@ mod tests {
         let shades: Vec<f64> = [1000, 5000, 20000]
             .into_iter()
             .map(|n| {
-                let (ends, sol, order) = make(n, "ink");
-                darkness(&Tangle::new(ends, &sol, &order), 2000)
+                let (ends, sol, order, _) = make(n, "ink");
+                darkness(&Tangle::new(ends, &sol, &order, true), 2000)
             })
             .collect();
         println!("darkness at 1000, 5000, 20000 points: {shades:.3?}");

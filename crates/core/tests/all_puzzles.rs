@@ -35,7 +35,8 @@ fn check_motion(game: &dyn efpc_core::Game, ctx: &str) {
 /// Every (puzzle, parameter string) worth testing: defaults and presets
 /// small enough to run in a test.
 fn cases() -> Vec<(&'static str, String)> {
-    let mut out = Vec::new();
+    // Untangle's other space: its presets all have the default.
+    let mut out = vec![("untangle", "space=box".to_string())];
     for p in puzzles::all() {
         out.push((p.id(), String::new()));
         for (_, preset) in p.presets() {
