@@ -23,6 +23,12 @@
 //! by a search with only the blocks it uses. In `lanes` the number of
 //! blocks standing in the marked block's way bounds the length from below,
 //! as each has to move at least once.
+//!
+//! `free` trays of more than [`SHOVE`] cells ([`shove`]) are not thinned
+//! out, as the blocks taken away left an empty way to read the solution from.
+//! The marked block goes one cell at a time instead, each block in its way
+//! being pushed on, and the next, up to a free cell. The free cells stay as
+//! many as they were, and spread over the start as they were drawn.
 
 use crate::cursor::{Cursor, Keyed};
 use crate::{
@@ -56,6 +62,14 @@ const STAGE_CAP: usize = 15_000;
 /// for nearly every cell of the way.
 const WIDE_STAGE_CAP: usize = 4_000;
 const WIDE_TRIES: usize = 2;
+/// `free` trays of more cells than this (40×40) are made by [`shove`].
+const SHOVE: usize = 1600;
+/// Jams in a row after which [`shove`] gives its tray up.
+const JAMS: usize = 100;
+/// Blocks tried, at most, to make room for one step in [`shove`], and the
+/// longest chain of them.
+const SHOVES: usize = 4_000;
+const CHAIN: [usize; 5] = [2, 4, 8, 16, 32];
 /// Width of the wall round the tray, in cells.
 const WALL: f32 = 0.35;
 /// How long a block takes to slide to its new place.
@@ -112,7 +126,8 @@ impl Puzzle for SlidingBlocks {
         let (w, h, lanes, moves) = (p.usize("w"), p.usize("h"), p.usize("style") == 0, p.usize("moves"));
         let small = w * h <= if lanes { EXACT_LANES } else { EXACT_FREE };
         let exact = if small { climb(w, h, lanes, moves, rng) } else { None };
-        let (tray, path) = exact.unwrap_or_else(|| march(w, h, lanes, moves, rng));
+        let shoved = if !lanes && w * h > SHOVE { shove(w, h, rng) } else { None };
+        let (tray, path) = exact.or(shoved).unwrap_or_else(|| march(w, h, lanes, moves, rng));
         let slides = slides(&tray, &path);
 
         let mut out = Writer::new();
@@ -809,6 +824,178 @@ fn march_once(w: usize, h: usize, lanes: bool, moves: usize, holes: usize, rng: 
     (t, path)
 }
 
+/// A tray being shoved apart, one cell and one block at a time.
+struct Shover {
+    now: Tray,
+    grid: Vec<u32>,
+    /// Cells that are being cleared, which nothing may enter.
+    kept: Vec<bool>,
+    /// Blocks waiting for room to move, which nothing may push.
+    waiting: Vec<bool>,
+    /// The steps made, as (block, where it was, where it went).
+    done: Vec<(u32, u32, u32)>,
+    left: usize,
+}
+
+impl Shover {
+    fn put(&mut self, b: usize, to: u32) {
+        let Shover { now, grid, .. } = self;
+        now.cells(b, now.pos[b]).for_each(|c| grid[c] = FREE);
+        now.cells(b, to).for_each(|c| grid[c] = b as u32 + 1);
+        now.pos[b] = to;
+    }
+
+    fn undo(&mut self, mark: usize) {
+        while self.done.len() > mark {
+            let (b, from, _) = self.done.pop().expect("longer than the mark");
+            self.put(b as usize, from);
+        }
+    }
+
+    /// Move block `b` one cell in direction `d`, first pushing away whatever
+    /// is there, through at most `depth` blocks in a row. On failure nothing
+    /// has moved.
+    fn push(&mut self, b: usize, d: usize, depth: usize, rng: &mut Rng) -> bool {
+        let t = &self.now;
+        let (dx, dy) = DIRS[d];
+        let (bw, bh) = (t.shape[b].0 as isize, t.shape[b].1 as isize);
+        let (x, y) = ((t.pos[b] as usize % t.w) as isize + dx, (t.pos[b] as usize / t.w) as isize + dy);
+        if x < 0 || y < 0 || x + bw > t.w as isize || y + bh > t.h as isize || self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        let to = (y as usize * t.w) + x as usize;
+        // The cells it takes that it does not hold yet: two at most.
+        let mut ahead = [0; 2];
+        let mut n = 0;
+        for c in t.cells(b, to as u32) {
+            if self.grid[c] != b as u32 + 1 {
+                if self.kept[c] {
+                    return false;
+                }
+                ahead[n] = c;
+                n += 1;
+            }
+        }
+        let ahead = &ahead[..n];
+        let mark = self.done.len();
+        ahead.iter().for_each(|&c| self.kept[c] = true);
+        self.waiting[b] = true;
+        let clear = ahead.iter().all(|&c| self.clear(c, ahead, d, depth, rng));
+        ahead.iter().for_each(|&c| self.kept[c] = false);
+        self.waiting[b] = false;
+        if clear {
+            self.done.push((b as u32, self.now.pos[b], to as u32));
+            self.put(b, to as u32);
+        } else {
+            self.undo(mark);
+        }
+        clear
+    }
+
+    /// Push the block on cell `c`, if any, until it is off all of `ahead`:
+    /// onwards if it can, else to a side or back.
+    fn clear(&mut self, c: usize, ahead: &[usize], d: usize, depth: usize, rng: &mut Rng) -> bool {
+        let v = self.grid[c];
+        if v == FREE {
+            return true;
+        }
+        let b = v as usize - 1;
+        if depth == 0 || self.waiting[b] {
+            return false;
+        }
+        let side = 1 + 2 * rng.below(2);
+        for turn in [0, side, 4 - side, 2] {
+            let mark = self.done.len();
+            // A block two cells long may have to go twice.
+            for _ in 0..2 {
+                if !self.push(b, (d + turn) % 4, depth - 1, rng) {
+                    break;
+                }
+                if !ahead.iter().any(|&a| self.grid[a] == v) {
+                    return true;
+                }
+            }
+            self.undo(mark);
+        }
+        false
+    }
+
+    /// One step of the marked block, by the shortest chains that will do.
+    fn step(&mut self, d: usize, rng: &mut Rng) -> bool {
+        CHAIN.iter().any(|&depth| {
+            self.left = SHOVES;
+            self.push(0, d, depth, rng)
+        })
+    }
+}
+
+/// A large `free` tray and a way out of it that leaves every block in; `None`
+/// if it jams, which only a very narrow tray is likely to.
+fn shove(w: usize, h: usize, rng: &mut Rng) -> Option<(Tray, Vec<Hop>)> {
+    let mut t = empty_tray(w, h, false, rng);
+    let (gx, gy) = (t.goal as usize % w, t.goal as usize / w);
+    // Start well away from the target.
+    loop {
+        let (x, y) = (rng.below(w - 1), rng.below(h - 1));
+        if x.abs_diff(gx) + y.abs_diff(gy) >= (w + h) / 2 - 1 {
+            t.pos[0] = (y * w + x) as u32;
+            break;
+        }
+    }
+    let mut grid = t.grid();
+    let wide = w.max(h) > NARROW;
+    t.crowd(&mut grid, w * h / if wide { 8 } else { 10 } + 2, rng);
+    let mut s = Shover {
+        now: t.clone(),
+        grid,
+        kept: vec![false; w * h],
+        waiting: vec![false; t.pos.len()],
+        done: Vec::new(),
+        left: 0,
+    };
+    let mut jams = 0;
+    while s.now.pos[0] != t.goal {
+        let (x, y) = (s.now.pos[0] as usize % w, s.now.pos[0] as usize / w);
+        let (across, down) = (x.abs_diff(gx), y.abs_diff(gy));
+        let mut ways = [if gx > x { 0 } else { 2 }, if gy > y { 1 } else { 3 }];
+        // The longer axis more often, so the way runs aslant.
+        if rng.below(across + down) >= across {
+            ways.swap(0, 1);
+        }
+        let needed = |d: usize| if d.is_multiple_of(2) { across > 0 } else { down > 0 };
+        if ways.iter().any(|&d| needed(d) && s.step(d, rng)) {
+            jams = 0;
+            continue;
+        }
+        jams += 1;
+        if jams > JAMS {
+            return None;
+        }
+        // Jammed: stir the neighbourhood and try again.
+        let near = |c: usize, span: usize, at: usize, rng: &mut Rng| {
+            (at + rng.below(2 * span + 2)).saturating_sub(span).min(c - 1)
+        };
+        for _ in 0..8 {
+            let c = near(h, 4, y, rng) * w + near(w, 4, x, rng);
+            let v = s.grid[c];
+            if v != FREE && v != 1 {
+                s.left = SHOVES;
+                s.push(v as usize - 1, rng.below(4), CHAIN[2], rng);
+            }
+        }
+    }
+    // The steps of one block in a row are one move.
+    let mut path: Vec<Hop> = Vec::with_capacity(s.done.len());
+    for &(b, _, to) in &s.done {
+        match path.last_mut() {
+            Some(last) if last.0 == b => last.1 = to,
+            _ => path.push((b, to)),
+        }
+    }
+    Some((t, path))
+}
+
 /// A tray being played through, with the buffers that takes, so that a
 /// replay costs what its moves cover and not the size of the tray.
 struct Player {
@@ -1401,12 +1588,13 @@ mod tests {
         "w=4,h=5,style=free,moves=20",
         "w=4,h=4,style=lanes,moves=4",
     ];
-    const LARGE: [&str; 5] = [
+    const LARGE: [&str; 6] = [
         "w=12,h=12,style=lanes,moves=20",
         "w=40,h=30,style=lanes,moves=10",
         "w=40,h=4,style=lanes,moves=30",
         "w=10,h=10,style=free,moves=20",
         "w=40,h=40,style=free,moves=20",
+        "w=41,h=41,style=free,moves=20",
     ];
 
     fn make(params: &str, seed: u64) -> (Vec<u8>, Blocks) {
@@ -1562,7 +1750,8 @@ mod tests {
         desc.iter().fold(0xcbf29ce484222325, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
     }
 
-    /// Lengths and hashes of descriptions made when sides stopped at 200.
+    /// Lengths and hashes of descriptions made when sides stopped at 200, but for
+    /// the large `free` tray, which [`shove`] makes now.
     #[test]
     fn descriptions_up_to_200_are_as_they_were() {
         for (params, seed, len, was) in [
@@ -1573,7 +1762,7 @@ mod tests {
             ("w=10,h=10,style=free,moves=20", 5, 240, 0xeae2d6e8851a55f0),
             ("w=40,h=40,style=free,moves=20", 6, 2693, 0xaa2cb4746b3dd9db),
             ("w=200,h=200,style=lanes,moves=10", 7, 30966, 0xd5956eb80b270dbc),
-            ("w=200,h=12,style=free,moves=20", 8, 4115, 0x514dfe289a466c39),
+            ("w=200,h=12,style=free,moves=20", 8, 12884, 0x7e7586ac61709a92),
             ("w=4,h=200,style=lanes,moves=12", 9, 798, 0xe924d710d6e6f2ff),
             ("w=200,h=4,style=lanes,moves=100", 11, 711, 0xc965bfc0935f3c8e),
         ] {
@@ -1761,5 +1950,55 @@ mod tests {
         assert!(g.input(&Input::Drag { x: 1.5 + WALL, y: 3.5 + WALL, button }));
         g.input(&Input::Up { x: 1.5 + WALL, y: 3.5 + WALL, button });
         assert_eq!(g.status(), "0 moves (shortest known 3)");
+    }
+
+    /// The share of empty cells within 2 cells of the marked block's route,
+    /// over the share on the whole tray.
+    fn corridor(desc: &[u8]) -> f64 {
+        let g = Blocks::read(desc).unwrap();
+        let t = &g.tray;
+        let mut at = t.pos[0] as usize;
+        let mut near = vec![false; t.w * t.h];
+        let mut mark = |at: usize| {
+            let (x, y) = (at % t.w, at / t.w);
+            for ny in y.saturating_sub(2)..(y + 4).min(t.h) {
+                for nx in x.saturating_sub(2)..(x + 4).min(t.w) {
+                    near[ny * t.w + nx] = true;
+                }
+            }
+        };
+        mark(at);
+        for (b, d, dist) in stored(desc) {
+            if b == 0 {
+                for _ in 0..dist {
+                    at = (at as isize + DIRS[d].0 + DIRS[d].1 * t.w as isize) as usize;
+                    mark(at);
+                }
+            }
+        }
+        let share = |all: bool| {
+            let cells = (0..t.w * t.h).filter(|&c| all || near[c]);
+            let n = cells.clone().count();
+            cells.filter(|&c| g.grid[c] == FREE).count() as f64 / n as f64
+        };
+        share(false) / share(true)
+    }
+
+    #[test]
+    fn large_free_trays_have_no_empty_way() {
+        for (params, seed) in [
+            ("w=200,h=200,style=free,moves=20", 1),
+            ("w=200,h=200,style=free,moves=20", 2),
+            ("w=200,h=200,style=free,moves=20", 3),
+            ("w=200,h=12,style=free,moves=20", 4),
+            ("w=41,h=41,style=free,moves=20", 5),
+        ] {
+            let (desc, g) = make(params, seed);
+            let ratio = corridor(&desc);
+            eprintln!("{params} {seed}: ratio {ratio:.2}, {} moves", g.best);
+            assert!((0.7..1.3).contains(&ratio), "{params} {seed}: {ratio}");
+            let mut game = crate::load("slidingblocks", &desc).unwrap();
+            assert!(game.solve() && game.solved(), "{params} {seed}");
+        }
     }
 }
