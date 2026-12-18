@@ -28,6 +28,7 @@
 //! World layout: the board is offset by one cell each way, the ring around
 //! it holds the arrows that shift a line.
 
+use super::rowshift::{self, Shifted};
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, TileGrid, Tiles,
@@ -79,7 +80,9 @@ impl Puzzle for SlidePipes {
          its row or column. Pieces never turn. Every connection must meet a connection, none may point off the \
          board (unless wrap is on, when the edges join up), and all pieces must form one network. Any such \
          arrangement wins, not only the one the puzzle was made from. Small red dots mark loose ends; the \
-         square is the source, and pieces wired to it are highlighted (not tracked above about 260 000 cells)."
+         square is the source, and pieces wired to it are highlighted (not tracked above about 260 000 cells). \
+         Solve goes on from where you are, each line it shifts (by any number of cells) being an undo step, or \
+         many to one on larger boards (beyond about 200×150: all at once); the way is not proven shortest."
     }
     fn animated(&self) -> bool {
         true
@@ -341,6 +344,7 @@ fn parse(desc: &[u8]) -> Result<SlideGame, String> {
         moves: 0,
         drag: None,
         slid: None,
+        batch: false,
     };
     game.refresh();
     game.look_all();
@@ -381,6 +385,8 @@ struct SlideGame {
     drag: Option<Drag>,
     /// The line the last move shifted and by how far, for its animation.
     slid: Option<(bool, usize, i32)>,
+    /// Between moves nobody looks at: [`SlideGame::refresh`] waits.
+    batch: bool,
 }
 
 enum SlideMove {
@@ -398,6 +404,9 @@ impl SlideGame {
 
     /// Recompute the powered set and the cached solved flag.
     fn refresh(&mut self) {
+        if self.batch {
+            return;
+        }
         let (w, h, n) = (self.w, self.h, self.w * self.h);
         if self.tracked() {
             self.powered.fill(false);
@@ -475,6 +484,33 @@ impl SlideGame {
             }
         }
         self.look_around(vert, line);
+    }
+}
+
+impl SlideGame {
+    /// A way that gives every piece a cell for one of its look and brings them
+    /// there one by one.
+    fn plain_way(&self) -> Option<Vec<Shifted>> {
+        let mut wanted: [Vec<u32>; 16] = Default::default();
+        for i in (0..self.cm.len()).rev().filter(|&i| self.cm[i] != self.masks[i]) {
+            wanted[self.masks[i] as usize].push(i as u32);
+        }
+        let cell = |(i, (&now, &m)): (usize, (&u8, &u8))| {
+            if now == m { Some(i as u32) } else { wanted[now as usize].pop() }
+        };
+        let mut to: Vec<u32> = self.cm.iter().zip(&self.masks).enumerate().map(cell).collect::<Option<_>>()?;
+        rowshift::way(&to, self.w, self.h).or_else(|| {
+            // On a board of odd sides half the orders cannot be reached: let
+            // two pieces that look alike change places.
+            let mut first = [None; 16];
+            let twins = self.cm.iter().enumerate().find_map(|(i, &m)| {
+                let twin = first[m as usize].replace(i);
+                twin.map(|j| (i, j))
+            });
+            let (i, j) = twins?;
+            to.swap(i, j);
+            rowshift::way(&to, self.w, self.h)
+        })
     }
 }
 
@@ -572,6 +608,20 @@ impl Rules for SlideGame {
 
     fn solve_move(&self) -> SlideMove {
         SlideMove::All((0..(self.w * self.h) as u32).collect(), self.moves)
+    }
+
+    /// To the generator's network; pieces that look alike stand in for each other.
+    fn solve_steps(&self) -> Option<Vec<SlideMove>> {
+        let looks = |masks: &[u8]| masks.iter().map(|&m| m as u32).collect::<Vec<u32>>();
+        let steps =
+            rowshift::short_way(&looks(&self.cm), &looks(&self.masks), self.w, self.h).or_else(|| self.plain_way())?;
+        let shift = |(vert, line, k): Shifted| SlideMove::Shift { vert, line: line as u32, k: k as i32, undo: false };
+        Some(steps.into_iter().map(shift).collect())
+    }
+
+    fn batch(&mut self, on: bool) {
+        self.batch = on;
+        self.refresh();
     }
 
     fn status(&self) -> String {
@@ -1132,6 +1182,28 @@ mod tests {
                     assert_eq!(g.ends[i], g.ends_of(i), "{params} cell {i}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn solve_shifts_back_the_lines_that_are_wrong() {
+        use crate::Input;
+        use crate::puzzles::rowshift::solve_after;
+        let press = [Input::Down { x: 0.5, y: 2.5, button: Button::Left }];
+        for wrap in ["off", "on"] {
+            // Scrambled by two shifts, and a third by the player.
+            let params = format!("w=6,h=5,wrap={wrap},moves=2");
+            for seed in 0..6 {
+                let desc = generate("slidepipes", &params, &seed.to_string()).unwrap();
+                let (entries, moves) = solve_after("slidepipes", &params, &desc, &[]);
+                assert!(entries == moves && moves <= 2, "{params} {seed}: {moves}");
+                let (entries, moves) = solve_after("slidepipes", &params, &desc, &press);
+                assert!(entries == moves && moves <= 3, "{params} {seed}: {moves}");
+            }
+        }
+        for params in ["w=3,h=3", "w=5,h=5", "w=7,h=9", "w=8,h=5,wrap=on", "w=30,h=21"] {
+            let (entries, moves) = solve_after("slidepipes", params, &desc(params, "s"), &press);
+            assert_eq!(entries, moves.div_ceil(moves.div_ceil(crate::SOLVE_ENTRIES)), "{params}");
         }
     }
 }

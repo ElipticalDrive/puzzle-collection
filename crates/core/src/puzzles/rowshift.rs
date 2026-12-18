@@ -9,6 +9,8 @@
 //! Every shift costs O(w) or O(h); the count of misplaced tiles is adjusted
 //! over the shifted line only.
 
+use std::collections::HashMap;
+
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
@@ -46,7 +48,9 @@ impl Puzzle for RowShift {
          shift. Tiles in place are shaded green. With 0 scramble shifts the board is a uniformly \
          random arrangement (when both sides are odd, a random even one: the others cannot be solved); \
          otherwise it is that many random shifts away from solved. Keys: the arrows move a frame over the \
-         tiles; A and D shift its row left and right, W and S its column up and down (Enter does as D, X as S)."
+         tiles; A and D shift its row left and right, W and S its column up and down (Enter does as D, X as S). \
+         Solve goes on from where you are, each line it shifts (by any number of cells) being an undo step, or \
+         many to one on larger boards (beyond about 200×150: all at once); the way is not proven shortest."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -182,6 +186,315 @@ fn make(w: usize, h: usize, moves: usize, rng: &mut Rng, mut log: Option<&mut Ve
         if tiles.iter().enumerate().any(|(i, &t)| t as usize != i) {
             return tiles;
         }
+    }
+}
+
+/// A line shifted: whether it is a column, its index, and how many cells right
+/// or down.
+pub(super) type Shifted = (bool, usize, i64);
+
+/// The longest [`way`] looked for, in cells times the length of two lines.
+const MAX_WAY: usize = 12_000_000;
+
+/// One end of the search in [`meet`]: the positions found, in order, with the
+/// position and the move each was found by.
+struct Side {
+    n: usize,
+    pos: Vec<u32>,
+    from: Vec<(u32, u32)>,
+    seen: HashMap<u64, u32>,
+    /// The positions before this one have been moved on from.
+    head: usize,
+}
+
+impl Side {
+    fn new(start: &[u32]) -> Side {
+        let seen = HashMap::from([(Side::code(start), 0)]);
+        Side { n: start.len(), pos: start.to_vec(), from: vec![(0, 0)], seen, head: 0 }
+    }
+
+    fn code(pos: &[u32]) -> u64 {
+        let mix = pos.iter().fold(0x9E37_79B9_7F4A_7C15u64, |h, &t| {
+            let x = (h ^ t as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^ (x >> 29)
+        });
+        mix ^ (mix >> 32)
+    }
+
+    /// The moves from position `i` back to where this side began.
+    fn back(&self, mut i: u32) -> Vec<usize> {
+        let mut out = Vec::new();
+        while i != 0 {
+            let (up, mv) = self.from[i as usize];
+            out.push(mv as usize);
+            i = up;
+        }
+        out
+    }
+}
+
+/// A shortest way between two positions, searched from both, as numbers of
+/// moves below `moves`; `play(position, move, back)` makes a move or takes it
+/// back. `None` if there is no way, or none with at most `cap` positions seen.
+pub(super) fn meet(
+    from: &[u32],
+    to: &[u32],
+    moves: usize,
+    play: impl Fn(&mut [u32], usize, bool),
+    cap: usize,
+) -> Option<Vec<usize>> {
+    if from == to {
+        return Some(Vec::new());
+    }
+    let mut sides = [Side::new(from), Side::new(to)];
+    let mut next = from.to_vec();
+    loop {
+        let waiting = |s: &Side| s.from.len() - s.head;
+        let k = (waiting(&sides[1]) < waiting(&sides[0])) as usize;
+        let [a, b] = &mut sides;
+        let (here, there) = if k == 0 { (a, b) } else { (b, a) };
+        // A whole step outwards at a time, so that the first meeting is a shortest.
+        let end = here.from.len();
+        if here.head == end {
+            return None;
+        }
+        for i in here.head..end {
+            for mv in 0..moves {
+                crate::work::tick(1);
+                next.copy_from_slice(&here.pos[i * here.n..(i + 1) * here.n]);
+                play(&mut next, mv, k == 1);
+                let code = Side::code(&next);
+                if here.seen.contains_key(&code) {
+                    continue;
+                }
+                if here.from.len() + there.from.len() >= cap {
+                    return None;
+                }
+                let new = here.from.len() as u32;
+                here.seen.insert(code, new);
+                here.from.push((i as u32, mv as u32));
+                here.pos.extend_from_slice(&next);
+                if let Some(&other) = there.seen.get(&code) {
+                    let (s, t) = if k == 0 { (new, other) } else { (other, new) };
+                    let mut way = sides[0].back(s);
+                    way.reverse();
+                    way.extend(sides[1].back(t));
+                    // Two positions of one code would be a chance in billions.
+                    next.copy_from_slice(from);
+                    way.iter().for_each(|&mv| play(&mut next, mv, false));
+                    return (next == to).then_some(way);
+                }
+            }
+        }
+        here.head = end;
+    }
+}
+
+/// How many positions [`meet`] may see on a board of `n` cells.
+pub(super) fn meet_cap(n: usize) -> usize {
+    (5_000_000 / n).min(300_000)
+}
+
+/// Line shift number `mv` of a `w`×`h` board: every line by every number of cells.
+pub(super) fn nth_shift(w: usize, h: usize, mv: usize) -> Shifted {
+    let rows = h * (w - 1);
+    let (col, len, mv) = if mv < rows { (false, w, mv) } else { (true, h, mv - rows) };
+    let amt = (mv % (len - 1) + 1) as i64;
+    (col, mv / (len - 1), if amt * 2 > len as i64 { amt - len as i64 } else { amt })
+}
+
+/// A shortest way from one arrangement to another, if it is short.
+pub(super) fn short_way(from: &[u32], to: &[u32], w: usize, h: usize) -> Option<Vec<Shifted>> {
+    let play = |pos: &mut [u32], mv: usize, back: bool| {
+        let (col, idx, amt) = nth_shift(w, h, mv);
+        let (start, stride, len) = if col { (idx, w, h) } else { (idx * w, 1, w) };
+        turn_line(pos, start, stride, len, if back { -amt } else { amt });
+    };
+    let way = meet(from, to, h * (w - 1) + w * (h - 1), play, meet_cap(w * h))?;
+    Some(way.into_iter().map(|mv| nth_shift(w, h, mv)).collect())
+}
+
+/// Shift the `len` cells from `start`, `stride` apart, by `amt`.
+fn turn_line(a: &mut [u32], start: usize, stride: usize, len: usize, amt: i64) {
+    let k = amt.rem_euclid(len as i64) as usize;
+    if stride == 1 {
+        a[start..start + len].rotate_right(k);
+        return;
+    }
+    let mut flip = |mut i: usize, mut j: usize| {
+        while i + 1 < j {
+            j -= 1;
+            a.swap(start + i * stride, start + j * stride);
+            i += 1;
+        }
+    };
+    flip(0, len);
+    flip(0, k);
+    flip(k, len);
+}
+
+/// A way to bring every tile to the cell it names, on any board that is not
+/// too large: the shorter of going by rows and by columns. `None` if there is
+/// none, which can only be when both sides are odd.
+pub(super) fn way(tiles: &[u32], w: usize, h: usize) -> Option<Vec<Shifted>> {
+    if tiles.len() * (w + h) > MAX_WAY {
+        return None;
+    }
+    let by_rows = Way::find(tiles.to_vec(), w, h);
+    let turned = |i: usize, w: usize, h: usize| i % w * h + i / w;
+    let across = (0..w * h).map(|i| turned(tiles[turned(i, h, w)] as usize, w, h) as u32).collect();
+    let back = |steps: Vec<Shifted>| steps.into_iter().map(|(col, i, k)| (!col, i, k)).collect::<Vec<_>>();
+    let by_columns = Way::find(across, h, w).map(back);
+    match (by_rows, by_columns) {
+        (Some(a), Some(b)) => Some(if b.len() < a.len() { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Puts the tiles in place row by row, then the last row by itself.
+struct Way {
+    w: usize,
+    h: usize,
+    tiles: Vec<u32>,
+    /// Where every tile is.
+    pos: Vec<u32>,
+    steps: Vec<Shifted>,
+}
+
+impl Way {
+    fn find(tiles: Vec<u32>, w: usize, h: usize) -> Option<Vec<Shifted>> {
+        let mut pos = vec![0; tiles.len()];
+        tiles.iter().enumerate().for_each(|(i, &t)| pos[t as usize] = i as u32);
+        let mut way = Way { w, h, tiles, pos, steps: Vec::new() };
+        for r in 0..h - 1 {
+            way.row(r);
+        }
+        way.last_row().then_some(way.steps)
+    }
+
+    /// Shift a line the shorter way round.
+    fn shift(&mut self, col: bool, idx: usize, amt: i64) {
+        let (start, stride, len) = if col { (idx, self.w, self.h) } else { (idx * self.w, 1, self.w) };
+        let short = |amt: i64| {
+            let k = amt.rem_euclid(len as i64);
+            if k * 2 > len as i64 { k - len as i64 } else { k }
+        };
+        if short(amt) == 0 {
+            return;
+        }
+        crate::work::tick(len);
+        turn_line(&mut self.tiles, start, stride, len, amt);
+        for i in (start..).step_by(stride).take(len) {
+            self.pos[self.tiles[i] as usize] = i as u32;
+        }
+        // Two shifts of one line running are one.
+        let before = match self.steps.last() {
+            Some(&(c, i, k)) if (c, i) == (col, idx) => {
+                self.steps.pop();
+                k
+            }
+            _ => 0,
+        };
+        if short(before + amt) != 0 {
+            self.steps.push((col, idx, short(before + amt)));
+        }
+    }
+
+    /// Fill row `r`; the rows above it are done and stay so, as each column
+    /// is put back after use.
+    fn row(&mut self, r: usize) {
+        let w = self.w;
+        // First turn it so that most of its own tiles in it are in place.
+        let mut fits = vec![0u32; w];
+        for x in 0..w {
+            let t = self.tiles[r * w + x] as usize;
+            if t / w == r {
+                fits[(t % w + w - x) % w] += 1;
+            }
+        }
+        let best = (0..w).rev().max_by_key(|&k| fits[k]).unwrap_or(0);
+        self.shift(false, r, best as i64);
+        for c in 0..w {
+            let p = self.pos[r * w + c] as usize;
+            let (y, x) = (p / w, p % w);
+            let over = c as i64 - x as i64;
+            if y == r {
+                if x == c {
+                    continue;
+                }
+                // Out of the row and back into it at the right column.
+                self.shift(true, x, 1);
+                self.shift(true, c, 1);
+                self.shift(false, r + 1, over);
+                self.shift(true, c, -1);
+                self.shift(true, x, -1);
+                continue;
+            }
+            let down = (y - r) as i64;
+            let over = if x == c {
+                self.shift(false, y, 1);
+                -1
+            } else {
+                over
+            };
+            self.shift(true, c, down);
+            self.shift(false, y, over);
+            self.shift(true, c, -down);
+        }
+    }
+
+    /// Order the last row, with all else in place, by way of the first column:
+    /// shifted up it takes a tile out of the row and lends the row the tile at
+    /// its top, and shifted down, with the row turned in between, it puts the
+    /// tile back at another place and takes the one there to its top.
+    fn last_row(&mut self) -> bool {
+        let (w, last) = (self.w, self.h - 1);
+        let ring: Vec<usize> = (0..w).map(|x| self.tiles[last * w + x] as usize - last * w).collect();
+        let Some((turn, ops)) =
+            (0..w).filter_map(|k| Some((k, exchanges(ring.clone(), k)?))).min_by_key(|(k, ops)| (ops.len(), *k != 0))
+        else {
+            return false;
+        };
+        // How far the row is turned; place `p` of it is now at column p + at.
+        let mut at = 0;
+        let mut bring = |way: &mut Way, to: usize| {
+            way.shift(false, last, to as i64 - at as i64);
+            at = to;
+        };
+        for (p, q) in ops {
+            bring(self, (w - p) % w);
+            self.shift(true, 0, -1);
+            bring(self, (w - q) % w);
+            self.shift(true, 0, 1);
+        }
+        bring(self, turn);
+        true
+    }
+}
+
+/// Exchanges that bring tile `(p + turn) % w` to every place `p` of a ring and
+/// keep a spare beside it: `(p, q)` puts the spare at p, the tile from p at q,
+/// and makes the one from q the spare. `None` if that takes an odd permutation.
+fn exchanges(mut ring: Vec<usize>, turn: usize) -> Option<Vec<(usize, usize)>> {
+    let w = ring.len();
+    let home = |t: usize| (t + w - turn) % w;
+    let spare = w;
+    let mut out = spare;
+    let mut ops = Vec::new();
+    // Places before this one hold their own tiles.
+    let mut done = 0;
+    loop {
+        while done < w && ring[done] != spare && home(ring[done]) == done {
+            done += 1;
+        }
+        if done == w {
+            return Some(ops);
+        }
+        let p = if out == spare { done } else { home(out) };
+        let q = if ring[p] == spare { (done..w).find(|&q| q != p && home(ring[q]) != q)? } else { home(ring[p]) };
+        ops.push((p, q));
+        let tile = std::mem::replace(&mut ring[p], out);
+        out = std::mem::replace(&mut ring[q], tile);
     }
 }
 
@@ -453,6 +766,13 @@ impl Rules for RowShiftGame {
         RowShiftMove::All((0..self.tiles.len() as u32).collect(), self.moves)
     }
 
+    /// A shortest way if it is short, else a plain one, line by line.
+    fn solve_steps(&self) -> Option<Vec<RowShiftMove>> {
+        let home: Vec<u32> = (0..self.tiles.len() as u32).collect();
+        let steps = short_way(&self.tiles, &home, self.w, self.h).or_else(|| way(&self.tiles, self.w, self.h))?;
+        Some(steps.into_iter().map(|(col, idx, amt)| RowShiftMove::Shift { col, idx, amt, steps: amt.abs() }).collect())
+    }
+
     fn status(&self) -> String {
         let n = self.tiles.len();
         let m = self.moves;
@@ -476,6 +796,48 @@ impl Rules for RowShiftGame {
     fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
         self.paint(v, th, c, 1.0 - t);
     }
+}
+
+/// For the tests of puzzles that find their way: make these inputs in a fresh
+/// game and solve it. Checks that the solution is undone step by step to the
+/// state solve was pressed in, and that a save made after it comes back the
+/// same; returns the undo entries and the moves that solving took.
+#[cfg(test)]
+pub(super) fn solve_after(id: &str, params: &str, desc: &[u8], inputs: &[crate::Input]) -> (usize, usize) {
+    use crate::{Command, Play, Saved};
+    let face = |play: &Play| {
+        let g = play.game();
+        let (w, h) = g.size();
+        let mut c = Canvas::default();
+        g.draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 30.0 }, &Theme::LIGHT, &mut c);
+        (c.cmds, c.text, g.status(), g.solved())
+    };
+    let mut play = Play::new(id, params, "s", desc).unwrap();
+    inputs.iter().for_each(|input| _ = play.input(input));
+    assert!(!play.game().solved(), "{id} {params}: solved by the player");
+    // What is picked up is no part of a state.
+    if play.game().can_undo() {
+        assert!(play.command(Command::Undo) && play.command(Command::Redo));
+    }
+    let (before, epoch) = (face(&play), play.game().epoch());
+    let mut made = 0;
+    let mut count = Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+    while count.command(Command::Undo) {
+        made += 1;
+    }
+    assert!(play.command(Command::Solve) && play.game().solved(), "{id} {params}");
+    let moves = play.game().epoch() - epoch;
+    let mut back = Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+    assert!(face(&back) == face(&play), "{id} {params}: resumed");
+    let mut all = 0;
+    while back.command(Command::Undo) {
+        all += 1;
+    }
+    for _ in made..all {
+        assert!(play.command(Command::Undo));
+    }
+    assert!(face(&play) == before, "{id} {params}: undone");
+    (all - made, moves as usize)
 }
 
 #[cfg(test)]
@@ -769,5 +1131,46 @@ mod tests {
             let ((), done) = crate::work::counted(|| arrow(&mut *g, k % 2 == 0, k % 1400, 1));
             crate::work::within(done, 1, 2000);
         }
+    }
+
+    fn described(tiles: &[u32], w: usize, h: usize) -> Vec<u8> {
+        let mut out = Writer::new();
+        [w, h, 0].iter().for_each(|&v| out.var(v as u64));
+        tiles.iter().for_each(|&t| out.var(t as u64));
+        out.0
+    }
+
+    #[test]
+    fn solve_shifts_back_the_lines_that_are_wrong() {
+        // Two lines shifted, one of them by two cells: two steps.
+        let (w, h) = (6, 5);
+        let mut tiles: Vec<u32> = (0..30).collect();
+        shift(&mut tiles, w, h, false, 1, 2, &mut Vec::new());
+        shift(&mut tiles, w, h, true, 3, -1, &mut Vec::new());
+        let desc = described(&tiles, w, h);
+        assert_eq!(solve_after("rowshift", "", &desc, &[]), (2, 2));
+        // And a third by the player.
+        let press = [Input::Down { x: 0.5, y: 4.5, button: Button::Left }];
+        assert_eq!(solve_after("rowshift", "", &desc, &press), (3, 3));
+        // A large board takes a few shifts a tile, many to an entry.
+        let desc = crate::generate("rowshift", "w=40,h=31", "s").unwrap();
+        let (entries, moves) = solve_after("rowshift", "", &desc, &press);
+        assert_eq!(entries, moves.div_ceil(moves.div_ceil(crate::SOLVE_ENTRIES)));
+        assert!(moves > 1000 && moves < 4 * 40 * 31, "{moves}");
+    }
+
+    #[test]
+    fn every_order_that_can_be_reached_has_a_way() {
+        for (w, h) in [(2, 2), (2, 3), (3, 2), (3, 3), (2, 7), (7, 2), (4, 5), (5, 4), (5, 5), (9, 13), (12, 8)] {
+            for seed in 0..40 {
+                let mut tiles = make(w, h, 0, &mut Rng::new(seed), None);
+                for (col, idx, amt) in way(&tiles, w, h).expect("a way") {
+                    shift(&mut tiles, w, h, col, idx, amt, &mut Vec::new());
+                }
+                assert!(tiles.iter().enumerate().all(|(i, &t)| i == t as usize), "{w}x{h} seed {seed}");
+            }
+        }
+        // Two tiles exchanged on a board of odd sides: none, and no way of shifts is tried.
+        assert!(way(&[1, 0, 2, 3, 4, 5, 6, 7, 8], 3, 3).is_none());
     }
 }

@@ -68,7 +68,10 @@ impl Puzzle for SameGame {
          Clear the whole board. With 'soluble' on, the board is built backwards from a sequence of clicks, \
          so it can always be cleared (a few columns may start a little short); \
          with it off the tiles are random and may not clear. \
-         Keys: the arrows move a frame, Enter clicks its cell."
+         Keys: the arrows move a frame, Enter clicks its cell. \
+         Solve goes on from where you are, a group to an undo step (or several on larger boards), if it finds a way \
+         to clear the board from there, and else goes back to the start first. A board of random tiles for which \
+         it finds no way is cleared in one step."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -155,6 +158,7 @@ impl Puzzle for SameGame {
         Ok(Session::boxed(Board {
             w,
             h,
+            start: cols.clone(),
             cols,
             left: total,
             moves: 0,
@@ -366,8 +370,9 @@ struct Board {
     cols: Vec<Vec<u8>>,
     left: usize,
     moves: usize,
+    /// The columns at the start.
+    start: Vec<Vec<u8>>,
     /// A clearing sequence from the start (empty when not soluble).
-    #[cfg_attr(not(test), allow(dead_code))]
     clicks: Vec<(u32, u32)>,
     /// Whether a legal move exists: 0 unknown, 1 stuck, 2 not stuck.
     stuck: Cell<u8>,
@@ -393,7 +398,169 @@ enum SgMove {
     All(Vec<Vec<u8>>, usize),
 }
 
+/// The most tiles looked at in [`clearing`], and positions kept at each move.
+const BEAM_WORK: usize = 100_000_000;
+const BEAM: usize = 100;
+
+/// A position of [`clearing`]: columns of `h` cells from the bottom up, 0
+/// above the tiles.
+struct Heap {
+    cells: Vec<u8>,
+    /// The number of the group each tile belongs to, from 1.
+    group: Vec<u16>,
+    /// The first tile and the size of every group.
+    groups: Vec<(u32, u32)>,
+    /// The click that led here, and the position it was made in.
+    from: (u32, usize),
+}
+
+impl Heap {
+    fn new(cells: Vec<u8>, h: usize, from: (u32, usize)) -> Heap {
+        let mut group = vec![0u16; cells.len()];
+        let mut groups = Vec::new();
+        let mut stack = Vec::new();
+        for i in 0..cells.len() {
+            if cells[i] == 0 || group[i] != 0 {
+                continue;
+            }
+            let name = groups.len() as u16 + 1;
+            let mut size = 0;
+            group[i] = name;
+            stack.push(i);
+            while let Some(i) = stack.pop() {
+                size += 1;
+                let mut look = |j: usize| {
+                    if cells[j] == cells[i] && group[j] == 0 {
+                        group[j] = name;
+                        stack.push(j);
+                    }
+                };
+                if i % h > 0 {
+                    look(i - 1);
+                }
+                if i % h + 1 < h {
+                    look(i + 1);
+                }
+                if i >= h {
+                    look(i - h);
+                }
+                if i + h < cells.len() {
+                    look(i + h);
+                }
+            }
+            groups.push((i as u32, size));
+        }
+        Heap { cells, group, groups, from }
+    }
+
+    /// The cells once group number `name` is gone.
+    fn without(&self, name: u16, h: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.cells.len());
+        for (col, group) in self.cells.chunks(h).zip(self.group.chunks(h)) {
+            let at = out.len();
+            out.extend(col.iter().zip(group).filter(|&(&q, &g)| q != 0 && g != name).map(|(&q, _)| q));
+            if out.len() > at {
+                out.resize(at + h, 0);
+            }
+        }
+        out
+    }
+
+    /// How far from clear it looks: a group takes a click of its own unless it
+    /// meets another, and a colour with one tile left can never go.
+    fn cost(&self) -> usize {
+        let mut count = [0u32; MAX_COLOURS + 1];
+        let mut single = 0;
+        for &(i, size) in &self.groups {
+            count[self.cells[i as usize] as usize] += size;
+            single += (size == 1) as usize;
+        }
+        if count.contains(&1) { usize::MAX } else { self.groups.len() + single }
+    }
+}
+
+/// Clicks that clear the board, if going on at every move from the few most
+/// promising positions finds any.
+fn clearing(cols: &[Vec<u8>], h: usize) -> Option<Vec<(u32, u32)>> {
+    let tiles: usize = cols.iter().map(Vec::len).sum();
+    let width = (BEAM_WORK / tiles.saturating_pow(3).max(1)).min(BEAM);
+    if width == 0 {
+        return None;
+    }
+    let mut cells = Vec::new();
+    for col in cols {
+        cells.extend(col.iter().copied().chain(std::iter::repeat_n(0, h - col.len())));
+    }
+    let mut rounds = vec![vec![Heap::new(cells, h, (0, 0))]];
+    loop {
+        let mut next: Vec<(usize, Heap)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (k, heap) in rounds[rounds.len() - 1].iter().enumerate() {
+            for (g, &(i, size)) in heap.groups.iter().enumerate().filter(|(_, g)| g.1 > 1) {
+                let cells = heap.without(g as u16 + 1, h);
+                if cells.is_empty() {
+                    let mut way = vec![i];
+                    let mut k = k;
+                    for round in rounds[1..].iter().rev() {
+                        let (click, before) = round[k].from;
+                        way.push(click);
+                        k = before;
+                    }
+                    let place = |i: u32| (i / h as u32, i % h as u32);
+                    return Some(way.into_iter().rev().map(place).collect());
+                }
+                debug_assert!(size > 1);
+                if !seen.contains(&cells) {
+                    seen.insert(cells.clone());
+                    let heap = Heap::new(cells, h, (i, k));
+                    let cost = heap.cost();
+                    if cost < usize::MAX {
+                        next.push((cost, heap));
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        next.sort_by_key(|(cost, _)| *cost);
+        next.truncate(width);
+        rounds.push(next.into_iter().map(|(_, heap)| heap).collect());
+    }
+}
+
 impl Board {
+    /// A board at its start, with no clicks known to clear it.
+    fn bare(w: usize, h: usize, cols: Vec<Vec<u8>>) -> Board {
+        Board {
+            w,
+            h,
+            left: cols.iter().map(Vec::len).sum(),
+            moves: 0,
+            start: cols.clone(),
+            cols,
+            clicks: Vec::new(),
+            stuck: Cell::new(0),
+            last: None,
+            cursor: Cursor::new(w, h),
+        }
+    }
+
+    /// Make the clicks that clear the board; the moves they are.
+    fn play(&mut self, clicks: &[(u32, u32)]) -> Option<Vec<SgMove>> {
+        let mut moves = Vec::with_capacity(clicks.len());
+        for &(x, j) in clicks {
+            let (x, j) = (x as usize, j as usize);
+            let (q, group) = (self.at(x, j), if self.at(x, j) == 0 { Vec::new() } else { self.group(x, j) });
+            if group.len() < 2 {
+                return None;
+            }
+            moves.push(SgMove::Remove(q, group.clone()));
+            self.apply(SgMove::Remove(q, group));
+        }
+        self.solved().then_some(moves)
+    }
+
     fn at(&self, x: usize, j: usize) -> u8 {
         self.cols.get(x).and_then(|c| c.get(j)).copied().unwrap_or(0)
     }
@@ -544,6 +711,34 @@ impl Rules for Board {
 
     fn solve_move(&self) -> SgMove {
         SgMove::All(Vec::new(), self.moves)
+    }
+
+    /// The rest of the stored clicks if the player is on their way, else any
+    /// way found on a small board, else back to the start.
+    fn solve_steps(&self) -> Option<Vec<SgMove>> {
+        let mut g = Board::bare(self.w, self.h, self.start.clone());
+        let mut moves = Vec::new();
+        for (k, &click) in self.clicks.iter().enumerate() {
+            if g.left <= self.left {
+                if g.left == self.left && g.cols == self.cols {
+                    return g.play(&self.clicks[k..]);
+                }
+                break;
+            }
+            let (x, j) = (click.0 as usize, click.1 as usize);
+            if g.at(x, j) == 0 {
+                return None;
+            }
+            let mv = || SgMove::Remove(g.at(x, j), g.group(x, j));
+            moves.push(mv());
+            let mv = mv();
+            g.apply(mv);
+        }
+        if let Some(clicks) = clearing(&self.cols, self.h) {
+            return Board::bare(self.w, self.h, self.cols.clone()).play(&clicks);
+        }
+        let rest = g.play(&self.clicks[moves.len()..]).filter(|_| !self.clicks.is_empty())?;
+        Some([SgMove::All(self.start.clone(), 0)].into_iter().chain(moves).chain(rest).collect())
     }
 
     fn status(&self) -> String {
@@ -703,7 +898,7 @@ mod tests {
             .collect();
         let k = r.var().unwrap() as usize;
         let clicks = (0..k).map(|_| (r.var().unwrap() as u32, r.var().unwrap() as u32)).collect();
-        Board { w, h, cols, left: total, moves: 0, clicks, stuck: Cell::new(0), last: None, cursor: Cursor::new(w, h) }
+        Board { clicks, ..Board::bare(w, h, cols) }
     }
 
     fn gen_desc(params: &str, seed: &str) -> Vec<u8> {
@@ -743,18 +938,7 @@ mod tests {
     }
 
     fn handmade(cols: Vec<Vec<u8>>) -> Board {
-        let left = cols.iter().map(Vec::len).sum();
-        Board {
-            w: 4,
-            h: 3,
-            cols,
-            left,
-            moves: 0,
-            clicks: Vec::new(),
-            stuck: Cell::new(0),
-            last: None,
-            cursor: Cursor::new(4, 3),
-        }
+        Board::bare(4, 3, cols)
     }
 
     fn snapshot(game: &dyn Game) -> Vec<u32> {
@@ -885,5 +1069,46 @@ mod tests {
             b.apply(SgMove::Remove(b.at(x as usize, j as usize), group));
         }
         assert!(b.solved() && b.cols.is_empty());
+    }
+
+    #[test]
+    fn solve_goes_on_from_here_or_from_the_start() {
+        use crate::puzzles::rowshift::solve_after;
+        let press = |h: usize, (x, j): (u32, u32)| {
+            let (x, y) = (x as f32 + 0.5, (h - 1 - j as usize) as f32 + 0.5);
+            Input::Down { x, y, button: Button::Left }
+        };
+        for params in ["w=6,h=5,c=3", "w=10,h=8,c=3", "w=40,h=30,c=5"] {
+            for seed in 0..6 {
+                let desc = gen_desc(params, &seed.to_string());
+                let b = board(&desc);
+                let all: Vec<Input> = b.clicks.iter().map(|&c| press(b.h, c)).collect();
+                // On the stored way its rest is what is left.
+                let half = &all[..all.len() / 2];
+                assert_eq!(solve_after("samegame", params, &desc, half).0, all.len() - half.len());
+            }
+        }
+        // A wrong click: what is left can no longer be cleared.
+        let stuck = handmade(vec![vec![1, 2, 2], vec![1, 1], vec![2, 2, 1]]);
+        let mut g = Board { clicks: vec![(0, 1), (2, 0), (0, 0)], ..stuck };
+        let Act::Move(mv) = g.click(8, Button::Left) else { panic!("no group") };
+        g.apply(mv);
+        let steps = g.solve_steps();
+        assert_eq!(clearing(&g.cols, 3).is_none(), matches!(steps.unwrap()[0], SgMove::All(..)));
+        // Random tiles with no way known: one move.
+        assert!(handmade(vec![vec![1, 2], vec![2, 1]]).solve_steps().is_none());
+    }
+
+    #[test]
+    fn clicks_found_clear_the_board() {
+        for (params, least) in [("w=5,h=5,c=3", 18), ("w=10,h=8,c=3", 15)] {
+            let found = (0..20).filter(|seed| {
+                let b = board(&gen_desc(params, &seed.to_string()));
+                let way = clearing(&b.cols, b.h);
+                way.is_some_and(|way| Board::bare(b.w, b.h, b.cols).play(&way).is_some())
+            });
+            let n = found.count();
+            assert!(n >= least, "{params}: {n} of 20");
+        }
     }
 }

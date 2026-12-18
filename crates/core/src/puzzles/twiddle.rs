@@ -8,6 +8,9 @@
 //! tiles in order wins (with `rows`, any order within each row; with
 //! `orient`, every tile also upright).
 
+use std::collections::{HashMap, VecDeque};
+
+use super::rowshift::{meet, meet_cap};
 use crate::cursor;
 use crate::game::cell_at;
 use crate::{
@@ -52,7 +55,10 @@ impl Puzzle for Twiddle {
          within a row wins; with orientation on, a mark on each tile's edge shows which way is up and every \
          tile must also end upright. Every puzzle is scrambled by random turns, so it can always be solved; \
          any arrangement that meets the goal wins. \
-         Keys: the arrows move a frame around a block, Enter turns it as a left click does, X as a right click."
+         Keys: the arrows move a frame around a block, Enter turns it as a left click does, X as a right click. \
+         Solve goes on from where you are, a turn to an undo step or several to one on larger boards; the way is \
+         not proven shortest. Where none is found (tiles with orientation more than a few turns away, 2x2 blocks on \
+         more than 2500 tiles, larger blocks on more than 49 tiles) it is all one step."
     }
     fn animated(&self) -> bool {
         true
@@ -197,6 +203,364 @@ fn scramble(
         log(x, y, cw);
         done += 1;
     }
+}
+
+/// A turn: the block's top-left cell, and whether it is clockwise.
+type Turn = (usize, usize, bool);
+
+/// The most tiles of a board whose way is looked for tile by tile.
+const MAX_WAY: usize = 2500;
+
+/// Puts a board in order tile by tile with turns of 2×2 blocks: the first row
+/// of what is left while more than three are, then the first column, and what
+/// remains is small enough to search.
+struct Way {
+    w: usize,
+    tiles: Vec<u32>,
+    /// What every cell has to hold.
+    want: Vec<u32>,
+    /// The cells not done yet: columns and rows `x0..x1`, `y0..y1` but for `fixed`.
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    fixed: Vec<bool>,
+    steps: Vec<Turn>,
+}
+
+impl Way {
+    fn find(tiles: &[u32], want: Vec<u32>, w: usize, h: usize) -> Option<Vec<Turn>> {
+        let fixed = vec![false; tiles.len()];
+        let mut way = Way { w, tiles: tiles.to_vec(), want, x0: 0, y0: 0, x1: w, y1: h, fixed, steps: Vec::new() };
+        // Two rows need four columns to reach every order.
+        let least = |other: usize| if other == 2 { 4 } else { 3 };
+        while way.y1 - way.y0 > least(w) {
+            let line: Vec<usize> = (0..w).map(|x| way.y0 * w + x).collect();
+            way.line(&line)?;
+            way.y0 += 1;
+        }
+        while way.x1 - way.x0 > least(way.y1 - way.y0) {
+            let line: Vec<usize> = (way.y0..way.y1).map(|y| y * w + way.x0).collect();
+            way.line(&line)?;
+            way.x0 += 1;
+        }
+        way.rest()?;
+        Some(way.steps)
+    }
+
+    fn turn(&mut self, (x, y, cw): Turn) {
+        turn(&mut self.tiles, self.w, 2, x, y, cw, false);
+        // A turn taken back at once is none.
+        if self.steps.last() == Some(&(x, y, !cw)) {
+            self.steps.pop();
+        } else {
+            self.steps.push((x, y, cw));
+        }
+    }
+
+    /// The turns that move the tile at `i` and no fixed one, and where each takes it.
+    fn turns(&self, i: usize) -> impl Iterator<Item = (Turn, usize)> + '_ {
+        let (w, cx, cy) = (self.w, i % self.w, i / self.w);
+        let xs = cx.saturating_sub(1).max(self.x0)..(cx + 1).min(self.x1 - 1);
+        let ys = cy.saturating_sub(1).max(self.y0)..(cy + 1).min(self.y1 - 1);
+        let blocks = ys.flat_map(move |y| xs.clone().map(move |x| (x, y)));
+        let free = move |&(x, y): &(usize, usize)| [0, 1, w, w + 1].iter().all(|d| !self.fixed[y * w + x + d]);
+        blocks.filter(free).flat_map(move |(x, y)| [true, false].map(|cw| ((x, y, cw), moved(w, (x, y, cw), i))))
+    }
+
+    /// Bring the nearest tile like the one cell `to` wants to a cell that
+    /// `fits`; returns where it then is.
+    fn fetch(&mut self, to: usize, fits: impl Fn(usize) -> bool) -> Option<usize> {
+        let label = self.want[to];
+        // Outwards from `to`, so that each way found reads forwards.
+        let mut on: Vec<Option<(Turn, usize)>> = vec![None; self.tiles.len()];
+        let mut queue = VecDeque::from([to]);
+        let mut seen = vec![false; self.tiles.len()];
+        seen[to] = true;
+        let mut at = loop {
+            let i = queue.pop_front()?;
+            if self.tiles[i] == label && !self.fixed[i] {
+                break i;
+            }
+            crate::work::tick(1);
+            for ((x, y, cw), j) in self.turns(i) {
+                if !std::mem::replace(&mut seen[j], true) {
+                    on[j] = Some(((x, y, !cw), i));
+                    queue.push_back(j);
+                }
+            }
+        };
+        while !fits(at) {
+            let (turn, next) = on[at]?;
+            self.turn(turn);
+            at = next;
+        }
+        Some(at)
+    }
+
+    /// Fill a line of cells; the last two at once, as one alone has no block.
+    fn line(&mut self, line: &[usize]) -> Option<()> {
+        let (single, pair) = line.split_at(line.len() - 2);
+        for &i in single {
+            self.fetch(i, |at| at == i)?;
+            self.fixed[i] = true;
+        }
+        let (a, b, w) = (pair[0], pair[1], self.w);
+        // The first to its place, where it is in nobody's way, and the second
+        // into the 3×3 cells at the line's end.
+        let (bx, by) = (b % w, b / w);
+        let (left, top) = if b == a + 1 {
+            ((bx + 1).saturating_sub(3).max(self.x0), by)
+        } else {
+            (bx, (by + 1).saturating_sub(3).max(self.y0))
+        };
+        let (right, under) = ((left + 3).min(self.x1), (top + 3).min(self.y1));
+        let near = |i: usize| (left..right).contains(&(i % w)) && (top..under).contains(&(i / w));
+        let p = self.fetch(a, |at| at == a)?;
+        self.fixed[p] = true;
+        let q = self.approach(b, near);
+        self.fixed[p] = false;
+        let q = q?;
+        // Then search where the two go.
+        let mut from = HashMap::from([((p, q), None)]);
+        let mut queue = VecDeque::from([(p, q)]);
+        while !from.contains_key(&(a, b)) {
+            let (p, q) = queue.pop_front()?;
+            crate::work::tick(1);
+            let turns: Vec<Turn> = self.turns(p).chain(self.turns(q)).map(|(t, _)| t).collect();
+            for t in turns {
+                let next = (moved(w, t, p), moved(w, t, q));
+                let inside = near(t.1 * w + t.0) && near((t.1 + 1) * w + t.0 + 1);
+                if inside && !from.contains_key(&next) {
+                    from.insert(next, Some((t, (p, q))));
+                    queue.push_back(next);
+                }
+            }
+        }
+        let mut turns = Vec::new();
+        let mut at = (a, b);
+        while let Some(&Some((t, before))) = from.get(&at) {
+            turns.push(t);
+            at = before;
+        }
+        turns.into_iter().rev().for_each(|t| self.turn(t));
+        line.iter().for_each(|&i| self.fixed[i] = true);
+        Some(())
+    }
+
+    /// Bring the tile cell `to` wants from the nearest place it has near `to`
+    /// to some cell that is `near`.
+    fn approach(&mut self, to: usize, near: impl Fn(usize) -> bool) -> Option<usize> {
+        let label = self.want[to];
+        let mut on: Vec<Option<(Turn, usize)>> = vec![None; self.tiles.len()];
+        let mut seen: Vec<bool> = (0..self.tiles.len()).map(&near).collect();
+        let mut queue: VecDeque<usize> = (0..self.tiles.len()).filter(|&i| near(i) && !self.fixed[i]).collect();
+        let mut at = loop {
+            let i = queue.pop_front()?;
+            if self.tiles[i] == label {
+                break i;
+            }
+            for ((x, y, cw), j) in self.turns(i) {
+                if !std::mem::replace(&mut seen[j], true) {
+                    on[j] = Some(((x, y, !cw), i));
+                    queue.push_back(j);
+                }
+            }
+        };
+        while let Some((turn, next)) = on[at] {
+            self.turn(turn);
+            at = next;
+        }
+        Some(at)
+    }
+
+    /// Search the way for what is left.
+    fn rest(&mut self) -> Option<()> {
+        let (w, x0, y0, x1, y1) = (self.w, self.x0, self.y0, self.x1, self.y1);
+        let part = |all: &[u32]| (y0..y1).flat_map(|y| all[y * w + x0..y * w + x1].to_vec()).collect::<Vec<u32>>();
+        let found = turns_between(&part(&self.tiles), &part(&self.want), (x1 - x0, y1 - y0), 2, false)?;
+        found.into_iter().for_each(|(x, y, cw)| self.turn((x + x0, y + y0, cw)));
+        Some(())
+    }
+}
+
+/// The most cells of a board on which [`cycles`] are used.
+const MAX_CYCLES: usize = 49;
+
+/// A way with blocks of any size on a board that has room for two that share
+/// only a corner cell: a turn of one, of the other, and both back again moves
+/// just three tiles round. Turns made before that and taken back after it
+/// bring any three cells there.
+fn cycles(tiles: &[u32], want: &[u32], w: usize, h: usize, k: usize) -> Option<Vec<Turn>> {
+    let n = w * h;
+    if w.min(h) < 2 * k - 1 || n > MAX_CYCLES {
+        return None;
+    }
+    let turns: Vec<Turn> =
+        (0..=h - k).flat_map(|y| (0..=w - k).flat_map(move |x| [(x, y, false), (x, y, true)])).collect();
+    // Where each turn takes the tile of each cell.
+    let to: Vec<Vec<usize>> = turns
+        .iter()
+        .map(|&(x, y, cw)| {
+            let mut now: Vec<u32> = (0..n as u32).collect();
+            turn(&mut now, w, k, x, y, cw, false);
+            let mut to = vec![0; n];
+            now.iter().enumerate().for_each(|(i, &from)| to[from as usize] = i);
+            to
+        })
+        .collect();
+    // With odd blocks a tile never leaves the cells of its colour, as on a
+    // chessboard, and the corner may always be of the first colour. Two blocks
+    // that share two cells, one of each, move three tiles of both.
+    let class = |i: usize| if k % 2 == 1 { (i % w + i / w) % 2 } else { 0 };
+    // For every three cells the turn that brings them nearer to a place that
+    // works, breadth first from those: cells a, b, c stand for the tiles of a
+    // going to b, of b to c and of c to a.
+    let code = |[a, b, c]: [usize; 3]| (a * n + b) * n + c;
+    let mut on: Vec<Option<(u32, u16)>> = vec![None; n * n * n];
+    let mut queue = VecDeque::new();
+    let mut corners: Vec<[usize; 4]> = Vec::new();
+    for shared in 1..=1 + k % 2 {
+        for (i, &(ax, ay, _)) in turns.iter().enumerate() {
+            for (j, &(bx, by, _)) in turns.iter().enumerate() {
+                let (dx, dy) = (ax.abs_diff(bx), ay.abs_diff(by));
+                if (dx.max(dy), dx.min(dy)) != (k - 1, k - shared) {
+                    continue;
+                }
+                let four = [i, j, i ^ 1, j ^ 1];
+                let end = |c: usize| four.iter().fold(c, |c, &t| to[t][c]);
+                for start in (0..n).filter(|&c| end(c) != c && class(c) + 1 >= shared) {
+                    let three = [start, end(start), end(end(start))];
+                    if on[code(three)].is_none() {
+                        on[code(three)] = Some((0, corners.len() as u16));
+                        queue.push_back(three);
+                    }
+                }
+                corners.push(four);
+            }
+        }
+        while let Some(three) = queue.pop_front() {
+            let (far, _) = on[code(three)].expect("it is in the queue");
+            for (t, to) in to.iter().enumerate() {
+                let next = three.map(|c| to[c]);
+                if on[code(next)].is_none() {
+                    on[code(next)] = Some((far + 1, (t ^ 1) as u16));
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    // Where every tile goes.
+    let homes = |now: &[u32]| -> Option<Vec<usize>> {
+        let mut home: Vec<usize> = (0..n).map(|i| if now[i] == want[i] { i } else { n }).collect();
+        let mut taken: Vec<bool> = home.iter().map(|&t| t < n).collect();
+        for i in 0..n {
+            if home[i] == n {
+                let to = (0..n).find(|&c| !taken[c] && want[c] == now[i] && class(c) == class(i))?;
+                (home[i], taken[to]) = (to, true);
+            }
+        }
+        // Threes can make only even permutations: tiles that look alike may
+        // change places for that.
+        for side in 0..2 {
+            let mine = || (0..n).filter(|&i| class(i) == side);
+            let mut seen = vec![false; n];
+            let mut odd = false;
+            for i in mine() {
+                let mut c = i;
+                let mut first = true;
+                while !std::mem::replace(&mut seen[c], true) {
+                    odd ^= !first;
+                    first = false;
+                    c = home[c];
+                }
+            }
+            if odd {
+                let (i, j) = mine().find_map(|i| mine().find(|&j| j < i && now[i] == now[j]).map(|j| (i, j)))?;
+                home.swap(i, j);
+            }
+        }
+        Some(home)
+    };
+    let mut way = Vec::new();
+    let mut home = homes(tiles).or_else(|| {
+        // A turn changes what is odd.
+        let mut now = tiles.to_vec();
+        let (x, y, cw) = turns[0];
+        turn(&mut now, w, k, x, y, cw, false);
+        way.push(0);
+        homes(&now)
+    })?;
+    // The second colour first, as that may move tiles of the first.
+    for side in [1, 0] {
+        loop {
+            let wrong: Vec<usize> = (0..n).filter(|&i| home[i] != i && class(i) == side).collect();
+            if wrong.is_empty() {
+                break;
+            }
+            // The three that put the most in place for the fewest turns.
+            let mut best: Option<(u32, [usize; 3])> = None;
+            for &a in &wrong {
+                for &c in &wrong {
+                    let b = home[a];
+                    let Some((far, _)) = on[code([a, b, c])].filter(|_| c != a && c != b) else { continue };
+                    let right = 1 + (home[b] == c) as u32 + (home[c] == a) as u32;
+                    let cost = (2 * far + 4) * 6 / right;
+                    if best.is_none_or(|(least, _)| cost < least) {
+                        best = Some((cost, [a, b, c]));
+                    }
+                }
+            }
+            let (_, mut at) = best?;
+            let mut there = Vec::new();
+            let four = loop {
+                let (far, t) = on[code(at)].expect("it was reached");
+                if far == 0 {
+                    break corners[t as usize];
+                }
+                there.push(t as usize);
+                at = at.map(|c| to[t as usize][c]);
+            };
+            let back: Vec<usize> = there.iter().rev().map(|t| t ^ 1).collect();
+            for t in there.into_iter().chain(four).chain(back) {
+                way.push(t);
+                let mut next = home.clone();
+                (0..n).for_each(|c| next[to[t][c]] = home[c]);
+                home = next;
+            }
+        }
+    }
+    // A turn and its opposite running are none.
+    let mut out: Vec<usize> = Vec::new();
+    for t in way {
+        if out.last() == Some(&(t ^ 1)) {
+            out.pop();
+        } else {
+            out.push(t);
+        }
+    }
+    Some(out.into_iter().map(|t| turns[t]).collect())
+}
+
+/// Where a turn of a 2×2 block takes the tile at `i`.
+fn moved(w: usize, (x, y, cw): Turn, i: usize) -> usize {
+    let a = y * w + x;
+    let ring = [a, a + 1, a + w + 1, a + w];
+    match ring.iter().position(|&c| c == i) {
+        Some(k) => ring[(k + if cw { 1 } else { 3 }) % 4],
+        None => i,
+    }
+}
+
+/// A shortest way of turns from one board to another, if it is short.
+fn turns_between(from: &[u32], to: &[u32], (w, h): (usize, usize), k: usize, orient: bool) -> Option<Vec<Turn>> {
+    let (nx, ny) = (w - k + 1, h - k + 1);
+    let nth = |mv: usize| (mv / 2 % nx, mv / 2 / nx, mv % 2 == 1);
+    let play = |pos: &mut [u32], mv: usize, back: bool| {
+        let (x, y, cw) = nth(mv);
+        turn(pos, w, k, x, y, cw != back, orient);
+    };
+    Some(meet(from, to, 2 * nx * ny, play, meet_cap(w * h))?.into_iter().map(nth).collect())
 }
 
 enum Move {
@@ -402,6 +766,19 @@ impl Rules for TwiddleGame {
     fn solve_move(&self) -> Move {
         let tiles = (0..self.w * self.h).map(|i| target(self.rows, self.w, i)).collect();
         Move::All { tiles, moves: self.moves + 1 }
+    }
+
+    /// A shortest way if it is short, else a plain one if there is a method.
+    fn solve_steps(&self) -> Option<Vec<Move>> {
+        let (w, h) = (self.w, self.h);
+        let want: Vec<u32> = (0..w * h).map(|i| target(self.rows, w, i)).collect();
+        let turns = turns_between(&self.tiles, &want, (w, h), self.k, self.orient).or_else(|| match self.k {
+            _ if self.orient => None,
+            2 if w * h <= MAX_WAY => Way::find(&self.tiles, want, w, h),
+            k => cycles(&self.tiles, &want, w, h, k),
+        })?;
+        let step = |(x, y, cw): Turn| Move::Turn { x: x as u32, y: y as u32, cw, undo: false };
+        Some(turns.into_iter().map(step).collect())
     }
 
     fn status(&self) -> String {
@@ -610,5 +987,41 @@ mod tests {
         assert!(!g.solved());
         assert!(g.solve() && g.solved());
         assert!(g.status().contains("1500000 of 1500000"));
+    }
+
+    #[test]
+    fn solve_turns_back_what_is_wrong() {
+        use crate::puzzles::rowshift::solve_after;
+        let press = |x, button| Input::Down { x, y: 1.0, button };
+        for (params, most) in [
+            ("w=5,h=5,k=2,moves=2", 2),
+            ("w=5,h=5,k=2,orient=on,moves=2", 2),
+            ("w=6,h=5,k=4,moves=2", 2),
+            ("w=4,h=4,k=2,rows=on,moves=2", 2),
+        ] {
+            let desc = crate::generate("twiddle", params, "s").unwrap();
+            let (entries, moves) = solve_after("twiddle", params, &desc, &[]);
+            assert!(entries == moves && moves <= most, "{params}: {moves}");
+            let wrong = [press(1.0, Button::Left), press(3.0, Button::Right)];
+            let (entries, moves) = solve_after("twiddle", params, &desc, &wrong);
+            assert!(entries == moves && moves <= most + 2, "{params}: {moves}");
+        }
+        // Far from done, tile by tile.
+        for params in
+            ["w=6,h=5,k=2", "w=2,h=9,k=2", "w=8,h=2,k=2", "w=5,h=7,k=2,rows=on", "w=5,h=5,k=3", "w=6,h=5,k=3,rows=on"]
+        {
+            for seed in 0..12 {
+                let desc = crate::generate("twiddle", params, &seed.to_string()).unwrap();
+                let (entries, moves) = solve_after("twiddle", params, &desc, &[press(1.0, Button::Left)]);
+                assert!(entries == moves && (2..400).contains(&moves), "{params} {seed}: {moves}");
+            }
+        }
+        let desc = crate::generate("twiddle", "w=30,h=20,k=2", "s").unwrap();
+        let (entries, moves) = solve_after("twiddle", "", &desc, &[]);
+        assert_eq!(entries, moves.div_ceil(moves.div_ceil(crate::SOLVE_ENTRIES)));
+        assert!(moves > 1000);
+        // Too far for a search and no method: one move.
+        let desc = crate::generate("twiddle", "w=6,h=6,k=2,orient=on", "s").unwrap();
+        assert_eq!(solve_after("twiddle", "", &desc, &[]), (1, 1));
     }
 }

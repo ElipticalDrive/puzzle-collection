@@ -131,11 +131,14 @@ const STEPWISE: &[&str] = &[
     "arrowpath",
     "battleships",
     "binairo",
+    "boxpusher",
     "bridges",
     "calcudoku",
+    "cube",
     "dominosa",
     "fillomino",
     "fivecells",
+    "flood",
     "futoshiki",
     "galaxies",
     "gems",
@@ -161,12 +164,17 @@ const STEPWISE: &[&str] = &[
     "numberlink",
     "numberpath",
     "nurikabe",
+    "pegs",
     "pipes",
     "ripple",
+    "rowshift",
+    "samegame",
     "shikaku",
     "skyscrapers",
     "slants",
+    "slidepipes",
     "sliding",
+    "slidingblocks",
     "slither",
     "starbattle",
     "sudoku",
@@ -174,6 +182,8 @@ const STEPWISE: &[&str] = &[
     "tents",
     "thermometers",
     "tracks",
+    "tubesort",
+    "twiddle",
     "yajilin",
 ];
 
@@ -209,7 +219,21 @@ fn solving_is_a_step_for_each_thing_wrong() {
         for _ in 0..all / 2 {
             play.command(Command::Undo);
         }
-        let moving = ["sliding", "hanoi"].contains(&id);
+        let moving = [
+            "sliding",
+            "hanoi",
+            "flood",
+            "samegame",
+            "tubesort",
+            "pegs",
+            "rowshift",
+            "slidepipes",
+            "twiddle",
+            "cube",
+            "boxpusher",
+            "slidingblocks",
+        ]
+        .contains(&id);
         assert!(play.command(Command::Solve), "{id}");
         assert!(moving || entries(&play, &desc) == all, "{id}: {} and not {all}", entries(&play, &desc));
         assert!(moving || snapshot(play.game()) == solved, "{id}: another solution");

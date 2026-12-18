@@ -11,6 +11,8 @@
 //! grid and the pegs are whatever the process leaves. On `random` the board is
 //! the set of cells the process touched.
 
+use std::collections::HashSet;
+
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
@@ -64,7 +66,9 @@ impl Puzzle for Pegs {
          and octagon boards it is a solvable position on the classic board, not the classic start. \
          Any way of ending with one peg wins. \
          Keys: the arrows move a frame, Enter picks up the peg in it or puts it down; with a peg picked up, an arrow \
-         jumps it that way and it stays picked up for the next jump; an arrow with no jump puts it down and moves on."
+         jumps it that way and it stays picked up for the next jump; an arrow with no jump puts it down and moves on. \
+         Solve goes on from where you are, a jump to an undo step (or several on larger boards), if it finds a way \
+         to one peg from there, and else goes back to the start first."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -112,7 +116,7 @@ impl Puzzle for Pegs {
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
         let d = parse(desc)?;
-        Ok(Session::boxed(PegGame::new(d.w, d.h, d.st, d.last)))
+        Ok(Session::boxed(PegGame { sol: d.sol, ..PegGame::new(d.w, d.h, d.st, d.last) }))
     }
 }
 
@@ -230,8 +234,7 @@ struct Desc {
     w: usize,
     h: usize,
     st: Vec<u8>,
-    /// The stored solution (read by the tests; play only needs where it ends).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The stored solution, as (from cell, direction) jumps.
     sol: Vec<(u32, u8)>,
     /// Where the last peg lands when the stored solution is played.
     last: usize,
@@ -293,11 +296,96 @@ enum PegMove {
     Set(Vec<u8>),
 }
 
+/// Boards of at most this many cells are searched for a way from anywhere.
+const SEARCH_CELLS: usize = 128;
+/// The most positions that search visits.
+const SEARCH_CAP: usize = 100_000;
+
+/// A position that jumps are tried on.
+struct Trial<'a> {
+    g: &'a PegGame,
+    st: Vec<u8>,
+    pegs: usize,
+}
+
+impl Trial<'_> {
+    /// The three cells of a jump.
+    fn cells(&self, from: usize, dir: usize) -> Option<[usize; 3]> {
+        let (w, h) = (self.g.w, self.g.h);
+        Some([from, step(w, h, from, dir, 1)?, step(w, h, from, dir, 2)?])
+    }
+
+    /// Make the jump if it is legal.
+    fn jump(&mut self, from: usize, dir: usize) -> bool {
+        let Some([a, b, c]) = self.cells(from, dir) else { return false };
+        let legal = self.st[a] == PEG && self.st[b] == PEG && self.st[c] == HOLE;
+        if legal {
+            (self.st[a], self.st[b], self.st[c]) = (HOLE, HOLE, PEG);
+            self.pegs -= 1;
+        }
+        legal
+    }
+
+    fn unjump(&mut self, from: usize, dir: usize) {
+        let [a, b, c] = self.cells(from, dir).expect("a jump made");
+        (self.st[a], self.st[b], self.st[c]) = (PEG, PEG, HOLE);
+        self.pegs += 1;
+    }
+
+    /// Search depth first for a way to one peg, never from a position twice.
+    fn search(&mut self) -> Option<Vec<(u32, u8)>> {
+        let cells: Vec<usize> = (0..self.st.len()).filter(|&i| self.st[i] != NONE).collect();
+        let bit = |i: usize| 1u128 << i;
+        let mut now = cells.iter().filter(|&&i| self.st[i] == PEG).fold(0, |s, &i| s | bit(i));
+        // Every jump of the board, with the cells it changes.
+        let jumps: Vec<(u32, u8, u128)> = cells
+            .iter()
+            .flat_map(|&i| (0..4).map(move |d| (i, d)))
+            .filter_map(|(i, d)| {
+                let at = self.cells(i, d)?;
+                at.iter()
+                    .all(|&c| self.st[c] != NONE)
+                    .then(|| (i as u32, d as u8, at.iter().fold(0, |s, &c| s | bit(c))))
+            })
+            .collect();
+        let mut seen = HashSet::from([now]);
+        // The jumps made, and for each position the next to try.
+        let mut way: Vec<usize> = Vec::new();
+        let mut next = vec![0];
+        while self.pegs > 1 {
+            let k = next.last_mut()?;
+            let Some(&(from, dir, cells)) = jumps.get(*k) else {
+                next.pop();
+                let (from, dir, cells) = jumps[way.pop()?];
+                self.unjump(from as usize, dir as usize);
+                now ^= cells;
+                continue;
+            };
+            *k += 1;
+            let tried = *k - 1;
+            // A jump turns over all three of its cells.
+            if !seen.contains(&(now ^ cells)) && self.jump(from as usize, dir as usize) {
+                now ^= cells;
+                seen.insert(now);
+                way.push(tried);
+                next.push(0);
+                if seen.len() > SEARCH_CAP {
+                    return None;
+                }
+            }
+        }
+        Some(way.into_iter().map(|k| (jumps[k].0, jumps[k].1)).collect())
+    }
+}
+
 struct PegGame {
     w: usize,
     h: usize,
     st: Vec<u8>,
     last: usize,
+    /// The start, and the stored solution from there.
+    start: Vec<u8>,
+    sol: Vec<(u32, u8)>,
     pegs: usize,
     /// Number of jumps available now.
     legal: usize,
@@ -317,6 +405,8 @@ impl PegGame {
         let mut g = PegGame {
             w,
             h,
+            start: st.clone(),
+            sol: Vec::new(),
             st,
             last,
             pegs: 0,
@@ -617,6 +707,37 @@ impl Rules for PegGame {
         PegMove::Set(st)
     }
 
+    /// What is left of the stored solution if the player is on it, or has only
+    /// made its jumps in another order; on a small board any way found; else
+    /// back to the start.
+    fn solve_steps(&self) -> Option<Vec<PegMove>> {
+        let jumps = |way: &[(u32, u8)]| -> Vec<PegMove> {
+            way.iter().map(|&(from, dir)| PegMove::Jump { from: from as usize, dir: dir as usize }).collect()
+        };
+        let count = |st: &[u8]| st.iter().filter(|&&s| s == PEG).count();
+        let all = count(&self.start);
+        if let Some(done) = all.checked_sub(self.pegs).filter(|&d| d < self.sol.len()) {
+            let mut t = Trial { g: self, st: self.start.clone(), pegs: all };
+            self.sol[..done].iter().for_each(|&(from, dir)| _ = t.jump(from as usize, dir as usize));
+            if t.st == self.st {
+                return Some(jumps(&self.sol[done..]));
+            }
+            let mut t = Trial { g: self, st: self.st.clone(), pegs: self.pegs };
+            let way: Vec<(u32, u8)> =
+                self.sol.iter().copied().filter(|&(from, dir)| t.jump(from as usize, dir as usize)).collect();
+            if t.pegs == 1 {
+                return Some(jumps(&way));
+            }
+        }
+        if self.st.len() <= SEARCH_CELLS
+            && let Some(way) = (Trial { g: self, st: self.st.clone(), pegs: self.pegs }).search()
+        {
+            return Some(jumps(&way));
+        }
+        let back = [PegMove::Set(self.start.clone())];
+        (!self.sol.is_empty()).then(|| back.into_iter().chain(jumps(&self.sol)).collect())
+    }
+
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
         self.paint(v, t, c, 1.0);
     }
@@ -888,5 +1009,38 @@ mod tests {
         crate::work::within(done, 3, 1000 * 700);
         let d = parse(&desc).unwrap();
         assert!(d.sol.len() > 1000);
+    }
+
+    #[test]
+    fn solve_goes_on_from_here_or_from_the_start() {
+        use crate::puzzles::rowshift::solve_after;
+        let strokes = |w: usize, h: usize, way: &[(u32, u8)]| -> Vec<Input> {
+            let each = |&(from, dir): &(u32, u8)| {
+                let (x, y) = centre(w, from as usize);
+                let (tx, ty) = centre(w, target(w, h, from as usize, dir as usize));
+                let button = Button::Left;
+                [Input::Down { x, y, button }, Input::Up { x: tx, y: ty, button }]
+            };
+            way.iter().flat_map(each).collect()
+        };
+        for params in ["w=7,h=7,board=cross", "w=9,h=9,board=random", "w=60,h=40,board=random"] {
+            let desc = crate::generate("pegs", params, "s").unwrap();
+            let d = parse(&desc).unwrap();
+            let half = d.sol.len() / 2;
+            let made = strokes(d.w, d.h, &d.sol[..half]);
+            assert_eq!(solve_after("pegs", params, &desc, &made).0, d.sol.len() - half, "{params}");
+            // Wrong jumps until none is left: back to the start first.
+            let mut g = PegGame::new(d.w, d.h, d.st.clone(), d.last);
+            let mut way = Vec::new();
+            while let Some((from, dir)) =
+                (0..g.st.len()).flat_map(|i| (0..4).map(move |k| (i, k))).find(|&(i, k)| g.can_jump(i, k))
+            {
+                g.apply(PegMove::Jump { from, dir });
+                way.push((from as u32, dir as u8));
+            }
+            assert!(g.pegs > 1);
+            let made = strokes(d.w, d.h, &way);
+            assert_eq!(solve_after("pegs", params, &desc, &made).0, 1 + d.sol.len(), "{params}");
+        }
     }
 }

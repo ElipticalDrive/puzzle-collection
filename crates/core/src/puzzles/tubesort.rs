@@ -37,6 +37,8 @@ const DIRECT_BUDGET: usize = 1_200_000;
 /// Positions one group's search may visit, and all group searches together.
 const BLOCK_CAP: usize = 20_000;
 const BLOCK_BUDGET: usize = 1_500_000;
+/// Positions visited to solve from where the player is.
+const PLAY_CAP: usize = 50_000;
 /// Colours per group to start with.
 const BLOCK: usize = 8;
 const MAX_SOLUTION: usize = 1 << 20;
@@ -73,7 +75,9 @@ impl Puzzle for TubeSort {
          sorted at every size, and any sorted arrangement wins. With many colours the start is built from \
          groups of colours that can each be sorted alone; with one empty tube and deep tubes some tubes may \
          start partly filled. Keys: the arrows move a frame from tube to tube, Enter clicks its tube (lift, \
-         then drop; Enter on the same tube puts the ball back), X on another tube puts it back too."
+         then drop; Enter on the same tube puts the ball back), X on another tube puts it back too. \
+         Solve goes on from where you are, a ball to an undo step (or several with many balls), if it finds a way \
+         from there (not proven shortest), and else goes back to the start first."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -113,7 +117,9 @@ impl Puzzle for TubeSort {
     }
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
-        Ok(Session::boxed(parse(desc)?.0))
+        let (mut game, solution) = parse(desc)?;
+        game.solution = solution;
+        Ok(Session::boxed(game))
     }
 }
 
@@ -320,6 +326,59 @@ fn search(start: &Tubes, cap: usize) -> (Option<Vec<(u8, u8)>>, usize) {
     (None, nodes)
 }
 
+/// A way to sort any position under rule `any`, colour by colour.
+fn any_way(start: &Tubes, colours: usize) -> Vec<(u8, u8)> {
+    let mut t = start.clone();
+    let mut way = Vec::new();
+    let mut go = |t: &mut Tubes, from: usize, to: usize, count: usize| {
+        for _ in 0..count {
+            t.shift(from, to);
+            way.push((from as u8, to as u8));
+        }
+    };
+    let cap = t.cap;
+    loop {
+        // Fill tubes from each other until none is partly filled: the room
+        // left is always that of some whole tubes.
+        loop {
+            let partly = |&i: &usize| t.len[i] > 0 && t.len_of(i) < cap;
+            let Some(from) = (0..t.len()).filter(partly).min_by_key(|&i| t.len[i]) else { break };
+            let Some(to) = (0..t.len()).filter(partly).filter(|&i| i != from).max_by_key(|&i| t.len[i]) else { break };
+            go(&mut t, from, to, 1);
+        }
+        let open: Vec<usize> = (0..t.len()).filter(|&i| t.len[i] > 0 && !t.full(i)).collect();
+        let Some(empty) = (0..t.len()).find(|&i| t.len[i] == 0).filter(|_| open.len() > 1) else { return way };
+        let count = |t: &Tubes, i: usize, c: u8| t.tube(i).iter().filter(|&&b| b == c).count();
+        let on_top = |t: &Tubes, i: usize, c: u8| if t.top(i) == Some(c) { t.run(i) } else { 0 };
+        let buried = |t: &Tubes, i: usize, c: u8| count(t, i, c) > on_top(t, i, c);
+        // The colour with the fewest tubes to dig in.
+        let c = (1..=colours as u8)
+            .filter(|&c| open.iter().any(|&i| count(&t, i, c) > 0))
+            .min_by_key(|&c| open.iter().filter(|&&i| buried(&t, i, c)).count())
+            .expect("an open tube holds balls");
+        for &i in &open {
+            if !buried(&t, i, c) {
+                continue;
+            }
+            // Bring its balls of colour c on top, by way of the empty tube and
+            // another that lends the room its top balls take.
+            let k = count(&t, i, c);
+            let by = *open.iter().find(|&&j| j != i).expect("two open tubes");
+            go(&mut t, by, empty, k);
+            while let Some(ball) = t.top(i) {
+                go(&mut t, i, if ball == c { by } else { empty }, 1);
+            }
+            go(&mut t, empty, i, cap - k);
+            go(&mut t, by, i, k);
+            go(&mut t, empty, by, k);
+        }
+        for &i in &open {
+            let k = on_top(&t, i, c);
+            go(&mut t, i, empty, k);
+        }
+    }
+}
+
 /// The balls of `colours` colours shuffled into as many full tubes, plus
 /// `spare` empty ones; never already sorted.
 fn deal(colours: usize, cap: usize, spare: usize, rng: &mut Rng) -> Tubes {
@@ -502,6 +561,9 @@ struct TubeGame {
     colours: usize,
     any: bool,
     tubes: Tubes,
+    /// The start, and the stored solution from there.
+    start: Tubes,
+    solution: Solution,
     layout: Layout,
     /// Tubes full of one colour.
     done: usize,
@@ -572,7 +634,20 @@ fn parse(desc: &[u8]) -> Result<(TubeGame, Solution), String> {
     let done = (0..n).filter(|&i| tubes.full(i)).count();
     let layout = Layout::new(n, cap);
     let cursor = Cursor::new(layout.cols, layout.rows);
-    let game = TubeGame { colours, any, tubes, layout, done, moves: 0, lifted: None, drag: None, moved: None, cursor };
+    let game = TubeGame {
+        colours,
+        any,
+        start: tubes.clone(),
+        solution: Vec::new(),
+        tubes,
+        layout,
+        done,
+        moves: 0,
+        lifted: None,
+        drag: None,
+        moved: None,
+        cursor,
+    };
     Ok((game, solution))
 }
 
@@ -797,6 +872,36 @@ impl Rules for TubeGame {
         TubeMove::All(Tubes::sorted(self.colours, self.tubes.cap, spare), self.moves)
     }
 
+    /// What is left of the stored solution if the player is on it, else any way
+    /// found from here, else back to the start.
+    fn solve_steps(&self) -> Option<Vec<TubeMove>> {
+        let steps = |way: &[(u8, u8)]| -> Vec<TubeMove> {
+            way.iter().map(|&(from, to)| TubeMove::One { from, to, back: false }).collect()
+        };
+        let mut t = self.start.clone();
+        let mut on_it = None;
+        for (k, &(from, to)) in self.solution.iter().enumerate() {
+            if t.len == self.tubes.len && t.balls == self.tubes.balls {
+                on_it = Some(k);
+            }
+            if !t.legal(from as usize, to as usize, self.any) {
+                return None;
+            }
+            t.shift(from as usize, to as usize);
+        }
+        if let Some(k) = on_it.filter(|_| t.is_sorted()) {
+            return Some(steps(&self.solution[k..]));
+        }
+        if let Some(way) = search(&self.tubes, PLAY_CAP).0 {
+            return Some(steps(&way));
+        }
+        if self.any {
+            return Some(steps(&any_way(&self.tubes, self.colours)));
+        }
+        let back = [TubeMove::All(self.start.clone(), 0)];
+        (t.is_sorted() && !self.solution.is_empty()).then(|| back.into_iter().chain(steps(&self.solution)).collect())
+    }
+
     fn status(&self) -> String {
         format!(
             "{} of {} tubes sorted, {} move{}.",
@@ -996,5 +1101,67 @@ mod tests {
         t.shift(0, 4);
         assert!((1..4).all(|i| !t.legal(i, 0, false) || t.top(i) == t.top(0)));
         assert!((1..4).all(|i| t.legal(i, 0, true)));
+    }
+
+    #[test]
+    fn solve_goes_on_from_here_or_from_the_start() {
+        use crate::puzzles::rowshift::solve_after;
+        for (text, seed) in [("colours=6,cap=4", "a"), ("colours=10,cap=5", "b"), ("colours=60,cap=8", "c")] {
+            let desc = crate::generate("tubesort", text, seed).unwrap();
+            let (model, solution) = parse(&desc).unwrap();
+            let press = |i: u8| {
+                let (x, y) = model.layout.origin(i as usize);
+                Input::Down { x, y: y + 2.0, button: Button::Left }
+            };
+            let half = solution.len() / 2;
+            let made: Vec<Input> = solution[..half].iter().flat_map(|&(a, b)| [press(a), press(b)]).collect();
+            let left = solution.len() - half;
+            let (entries, moves) = solve_after("tubesort", text, &desc, &made);
+            assert_eq!((entries, moves), (left.div_ceil(left.div_ceil(crate::SOLVE_ENTRIES)), left));
+        }
+        // Played into a dead end: from the start again.
+        let mut ends = 0;
+        for seed in 0..60 {
+            let desc = crate::generate("tubesort", "colours=5,cap=5,spare=1", &seed.to_string()).unwrap();
+            let (mut g, solution) = parse(&desc).unwrap();
+            g.solution = solution;
+            let mut rng = Rng::new(seed);
+            for _ in 0..200 {
+                let (from, to) = (rng.below(6), rng.below(6));
+                if g.tubes.legal(from, to, false) {
+                    g.apply(TubeMove::One { from: from as u8, to: to as u8, back: false });
+                }
+            }
+            if g.solved() || search(&g.tubes, PLAY_CAP).0.is_some() {
+                continue;
+            }
+            ends += 1;
+            let steps = g.solve_steps().unwrap();
+            assert!(steps.len() == 1 + g.solution.len() && matches!(steps[0], TubeMove::All(..)));
+            steps.into_iter().for_each(|mv| _ = g.apply(mv));
+            assert!(g.solved());
+        }
+        assert!(ends > 5, "{ends} dead ends");
+    }
+
+    #[test]
+    fn any_position_is_sorted_under_rule_any() {
+        for (colours, cap, spare) in [(2, 2, 1), (3, 4, 1), (6, 4, 2), (9, 12, 1), (20, 5, 3)] {
+            for seed in 0..20 {
+                let mut rng = Rng::new(seed);
+                let mut t = deal(colours, cap, spare, &mut rng);
+                for _ in 0..50 {
+                    let (a, b) = (rng.below(t.len()), rng.below(t.len()));
+                    if t.legal(a, b, true) {
+                        t.shift(a, b);
+                    }
+                }
+                for (a, b) in any_way(&t, colours) {
+                    assert!(t.legal(a as usize, b as usize, true));
+                    t.shift(a as usize, b as usize);
+                }
+                assert!(t.is_sorted(), "{colours} {cap} {spare} {seed}");
+            }
+        }
     }
 }

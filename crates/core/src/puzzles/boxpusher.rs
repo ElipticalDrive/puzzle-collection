@@ -16,6 +16,10 @@
 //! in. Several plays are made while a work budget lasts, and the one whose
 //! boxes end farthest from any target is kept.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
+use std::rc::Rc;
+
 use crate::game::{cell_at, key};
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
@@ -64,7 +68,9 @@ impl Puzzle for BoxPusher {
         "Use the arrow keys to walk and to push the box in front of you, or click a square beside the keeper. \
          Click any floor square the keeper can reach to walk there, and drag to lead the keeper along. \
          Only one box moves at a time, and a box in a corner is stuck: undo when that happens. \
-         Any box may go on any target. Every level can be solved; small boards hold fewer boxes than you may ask for."
+         Any box may go on any target. Every level can be solved; small boards hold fewer boxes than you may ask for. \
+         Solve goes on from where you are, a walk or a push to an undo step (or several with many boxes), if it \
+         finds a way from there (not proven shortest), and else goes back to the start first."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -99,6 +105,8 @@ impl Puzzle for BoxPusher {
         }
         game.answer = game.state();
         game.set_state(&start);
+        game.start = start;
+        game.solution = level.solution.into();
         Ok(Session::boxed(game))
     }
 }
@@ -509,7 +517,7 @@ impl Play {
         }
         let len = game.replay(&level.solution)?;
         level.solution.truncate(len);
-        let pushes = push_distances(&level);
+        let pushes = push_distances(level.w, &level.walls, &level.targets);
         let away = level.boxes.iter().filter(|&&b| pushes[b as usize] > 0).count();
         let total = level.boxes.iter().map(|&b| pushes[b as usize] as usize).sum();
         Some(((away, total), level))
@@ -518,9 +526,9 @@ impl Play {
 
 /// For each cell, the fewest pushes that bring a box from there to a target
 /// when nothing else is in the way (`u32::MAX` if none do).
-fn push_distances(level: &Level) -> Vec<u32> {
-    let mut dist = vec![u32::MAX; level.walls.len()];
-    let mut queue = level.targets.clone();
+fn push_distances(w: usize, cells: &[u8], targets: &[u32]) -> Vec<u32> {
+    let mut dist = vec![u32::MAX; cells.len()];
+    let mut queue = targets.to_vec();
     for &t in &queue {
         dist[t as usize] = 0;
     }
@@ -529,9 +537,9 @@ fn push_distances(level: &Level) -> Vec<u32> {
         let i = queue[head] as usize;
         head += 1;
         crate::work::tick(1);
-        for d in deltas(level.w) {
+        for d in deltas(w) {
             let j = at(i, d);
-            if level.walls[j] == 0 && dist[j] == u32::MAX && level.walls[at(j, d)] == 0 {
+            if cells[j] & WALL == 0 && dist[j] == u32::MAX && cells[at(j, d)] & WALL == 0 {
                 dist[j] = dist[i] + 1;
                 queue.push(j as u32);
             }
@@ -549,6 +557,11 @@ struct State {
     moves: usize,
 }
 
+/// What solving from where the player is may cost, in cells looked at.
+const PLAY_WORK: usize = 8_000_000;
+const PLAY_CAP: usize = 40_000;
+
+#[derive(Clone)]
 struct BoxGame {
     w: usize,
     h: usize,
@@ -563,6 +576,9 @@ struct BoxGame {
     moves: usize,
     /// Where the stored solution ends.
     answer: State,
+    /// Where it begins, and its steps.
+    start: State,
+    solution: Rc<[u8]>,
     /// What the last move moved, for its animation.
     slid: Option<Slid>,
 }
@@ -601,6 +617,8 @@ impl BoxGame {
             keeper: 0,
             moves: 0,
             answer: State::default(),
+            start: State::default(),
+            solution: Rc::new([]),
             slid: None,
         };
         game.set_state(&State { boxes: level.boxes.clone(), keeper: level.keeper as usize, moves: 0 });
@@ -657,6 +675,171 @@ impl BoxGame {
         self.home += (self.cells[to] & TARGET != 0) as usize;
         self.cells[from] &= !BOX;
         self.cells[to] |= BOX;
+    }
+
+    /// The moves that make the `steps` from here, each walk in one.
+    fn tour(mut self, steps: &[u8]) -> Vec<Move> {
+        let mut out = Vec::new();
+        let mut walked = false;
+        for &dir in steps {
+            let push = self.cells[at(self.keeper, self.delta[dir as usize])] & BOX != 0;
+            self.apply(Move::Step(dir));
+            if push {
+                out.push(Move::Step(dir));
+            } else {
+                if walked {
+                    out.pop();
+                }
+                out.push(Move::Walk(self.keeper as u32, self.moves));
+            }
+            walked = !push;
+            if self.solved() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// What is left of the stored solution from the last push in it before
+    /// which the boxes stand as they do now.
+    fn rest(&self) -> Option<Vec<Move>> {
+        let mut g = self.clone();
+        g.set_state(&self.start);
+        let mut off = (0..self.cells.len()).filter(|&i| (g.cells[i] ^ self.cells[i]) & BOX != 0).count();
+        let mut found = None;
+        for (k, &dir) in self.solution.iter().enumerate() {
+            let d = self.delta[dir as usize];
+            let from = at(g.keeper, d);
+            if g.cells[from] & BOX != 0 {
+                if off == 0 {
+                    found = Some((k, g.keeper));
+                }
+                let differ = |g: &BoxGame| {
+                    [from, at(from, d)].iter().filter(|&&i| (g.cells[i] ^ self.cells[i]) & BOX != 0).count()
+                };
+                off -= differ(&g);
+                g.apply(Move::Step(dir));
+                off += differ(&g);
+            } else {
+                g.apply(Move::Step(dir));
+            }
+        }
+        let (k, keeper) = found?;
+        let walk = self.walk_length(keeper)?;
+        let mut here = self.clone();
+        let first = (walk > 0).then(|| Move::Walk(keeper as u32, self.moves + walk));
+        here.keeper = keeper;
+        here.moves += walk;
+        Some(first.into_iter().chain(here.tour(&self.solution[k..])).collect())
+    }
+
+    /// Search a way push by push, those first that leave the boxes the least
+    /// far from the targets.
+    fn search(&self) -> Option<Vec<Move>> {
+        struct Node {
+            from: u32,
+            /// The box pushed, by where it was, and which way.
+            push: (u32, u8),
+            pushes: u32,
+        }
+        let n = self.cells.len();
+        let cap = (PLAY_WORK / n).min(PLAY_CAP);
+        let targets: Vec<u32> = (0..n as u32).filter(|&i| self.cells[i as usize] & TARGET != 0).collect();
+        let far = push_distances(self.w, &self.cells, &targets);
+        let boxes = self.state().boxes;
+        let many = boxes.len();
+        let sum = |boxes: &[u32]| boxes.iter().try_fold(0u32, |s, &b| s.checked_add(far[b as usize]));
+        let mut heap = BinaryHeap::from([Reverse((sum(&boxes)?, 0u32, self.keeper as u32))]);
+        let mut places = boxes;
+        let mut nodes = vec![Node { from: 0, push: (0, 0), pushes: 0 }];
+        let mut seen = HashSet::new();
+        let mut g = self.clone();
+        let mut reach = vec![0u32; n];
+        let mut stamp = 0;
+        while let Some(Reverse((_, k, keeper))) = heap.pop() {
+            let here = places[k as usize * many..(k as usize + 1) * many].to_vec();
+            g.set_state(&State { boxes: here.clone(), keeper: keeper as usize, moves: 0 });
+            if g.solved() {
+                let mut pushes = Vec::new();
+                let mut k = k;
+                while k != 0 {
+                    pushes.push(nodes[k as usize].push);
+                    k = nodes[k as usize].from;
+                }
+                return self.clone().push_all(pushes.into_iter().rev());
+            }
+            // Where the keeper can walk; the first of those cells names them all.
+            stamp += 1;
+            let mut stack = vec![keeper as usize];
+            reach[keeper as usize] = stamp;
+            let mut first = keeper;
+            while let Some(i) = stack.pop() {
+                first = first.min(i as u32);
+                for d in g.delta {
+                    let j = at(i, d);
+                    if g.free(j) && reach[j] != stamp {
+                        reach[j] = stamp;
+                        stack.push(j);
+                    }
+                }
+            }
+            if !seen.insert((here.clone(), first)) {
+                continue;
+            }
+            if seen.len() > cap {
+                return None;
+            }
+            for (b, &i) in here.iter().enumerate() {
+                for (dir, d) in g.delta.into_iter().enumerate() {
+                    let to = at(i as usize, d);
+                    if reach[at(i as usize, -d)] != stamp || !g.free(to) || far[to] == u32::MAX {
+                        continue;
+                    }
+                    g.shift_box(i as usize, to);
+                    let stuck = g.jammed(to);
+                    g.shift_box(to, i as usize);
+                    if stuck {
+                        continue;
+                    }
+                    let start = places.len();
+                    places.extend_from_slice(&here);
+                    places[start + b] = to as u32;
+                    places[start..].sort_unstable();
+                    let pushes = nodes[k as usize].pushes + 1;
+                    let cost = pushes + 3 * sum(&places[start..]).expect("no box is lost");
+                    heap.push(Reverse((cost, nodes.len() as u32, i)));
+                    nodes.push(Node { from: k, push: (i, dir as u8), pushes });
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the box at `i` is part of a square of walls and boxes that can
+    /// never move, with a box of it off its target.
+    fn jammed(&self, i: usize) -> bool {
+        let w = self.w as isize;
+        [(-1, -w), (1, -w), (-1, w), (1, w)].into_iter().any(|(a, b)| {
+            let square = [i, at(i, a), at(i, b), at(i, a + b)];
+            square.iter().all(|&c| !self.free(c)) && square.iter().any(|&c| self.cells[c] & (BOX | TARGET) == BOX)
+        })
+    }
+
+    /// The moves that push boxes from these cells in these directions, with
+    /// the walks between.
+    fn push_all(mut self, pushes: impl Iterator<Item = (u32, u8)>) -> Option<Vec<Move>> {
+        let mut out = Vec::new();
+        for (i, dir) in pushes {
+            let beside = at(i as usize, -self.delta[dir as usize]);
+            let walk = self.walk_length(beside)?;
+            if walk > 0 {
+                out.push(Move::Walk(beside as u32, self.moves + walk));
+                self.apply(Move::Walk(beside as u32, self.moves + walk));
+            }
+            out.push(Move::Step(dir));
+            self.apply(Move::Step(dir));
+        }
+        Some(out)
     }
 
     /// The length of the shortest walk to `to`, if there is one.
@@ -758,6 +941,17 @@ impl Rules for BoxGame {
 
     fn solve_move(&self) -> Move {
         Move::All(Box::new(self.answer.clone()))
+    }
+
+    /// What is left of the stored solution if the boxes stand as somewhere in
+    /// it, else any way found from here, else back to the start.
+    fn solve_steps(&self) -> Option<Vec<Move>> {
+        if let Some(way) = self.rest().or_else(|| self.search()) {
+            return Some(way);
+        }
+        let mut g = self.clone();
+        g.set_state(&self.start);
+        Some([Move::All(Box::new(self.start.clone()))].into_iter().chain(g.tour(&self.solution)).collect())
     }
 
     fn status(&self) -> String {
@@ -1055,8 +1249,9 @@ mod tests {
         check(&*game);
         assert!(game.undo() && game.solve());
         assert_eq!(game.anim_ms(), 0);
+        // Undoing a solve takes back its last push alone.
         assert!(game.undo());
-        assert_eq!(game.anim_ms(), 0);
+        check(&*game);
     }
 
     #[test]
@@ -1078,5 +1273,35 @@ mod tests {
         crate::work::within(done, 400, 200 * 150);
         let mut game = BoxGame::new(&l);
         assert_eq!(game.replay(&l.solution), Some(l.solution.len()));
+    }
+
+    #[test]
+    fn solve_goes_on_from_here_or_from_the_start() {
+        use crate::puzzles::rowshift::solve_after;
+        for (w, h, boxes) in [(8, 8, 3), (20, 15, 8), (60, 40, 30)] {
+            let l = level(w, h, boxes, 20, 3);
+            let desc = l.encode();
+            let keys = |steps: &[u8]| steps.iter().map(|&d| Input::Key(d as u32 + key::LEFT)).collect::<Vec<_>>();
+            // A walk or a push each, from the start and from halfway.
+            let pushes = |steps: &[u8]| BoxGame { start: State::default(), ..BoxGame::new(&l) }.tour(steps).len();
+            let (entries, moves) = solve_after("boxpusher", "", &desc, &[]);
+            // Fewer where the stored way comes back to boxes as they were.
+            assert!(moves <= pushes(&l.solution));
+            assert_eq!(entries, moves.div_ceil(moves.div_ceil(crate::SOLVE_ENTRIES)));
+            let half = l.solution.len() / 2;
+            let (_, rest) = solve_after("boxpusher", "", &desc, &keys(&l.solution[..half]));
+            assert!((2..moves).contains(&rest), "{rest} of {moves}");
+        }
+        // Off the stored way, but nothing lost: straight on from here.
+        let rows = ["#######", "#@    #", "# $ . #", "#     #", "#######"];
+        let l = drawn(&rows, &[3, 2, 2]);
+        let desc = l.encode();
+        assert_eq!(solve_after("boxpusher", "", &desc, &[]), (3, 3));
+        // Pushed down against the wall it is lost: the start, the walk and two pushes.
+        let down = [2, 3, 3].map(|d| Input::Key(key::LEFT + d));
+        assert!(solve_after("boxpusher", "", &desc, &down).0 == 4);
+        // Walked away: a walk back and two pushes.
+        let away = [2, 2, 2].map(|d| Input::Key(key::LEFT + d));
+        assert_eq!(solve_after("boxpusher", "", &desc, &away), (3, 3));
     }
 }

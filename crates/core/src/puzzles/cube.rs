@@ -34,6 +34,13 @@ const MAXF: usize = 20;
 const SEARCH_AREA: usize = 36;
 /// States the search may visit before a layout is re-rolled.
 const SEARCH_CAP: usize = 200_000;
+/// States searched to solve from where the player is: first for a short way,
+/// then for any.
+const PLAY_CAPS: [(u32, usize); 2] = [(3, 60_000), (1 << 16, 150_000)];
+/// The sides of the part of a larger board that the paint is carried to.
+const YARD: usize = 8;
+/// States looked at for one trip there.
+const TRIP_CAP: usize = 100_000;
 /// Layouts tried on a small board before its narrower side is widened.
 const TRIES: usize = 10;
 /// Height of a row of triangles (their sides are 1).
@@ -73,7 +80,10 @@ impl Puzzle for Cube {
          paint; a painted face landing on a clean square leaves it there. The solid shows its count of painted \
          faces, with a filled disc when the face it stands on is painted. Boards of up to 36 squares are \
          checked solvable by a search; on larger ones every face can reach a painted square of its own, which \
-         makes them solvable in practice."
+         makes them solvable in practice. \
+         Solve goes on from where you are, a roll to an undo step (or several on larger boards); on boards of more \
+         than 64 squares it first carries the paint together. The way is not proven shortest, and if none is found \
+         all faces are painted in one step."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -321,6 +331,7 @@ fn face_edges(vs: &[V], face: &[usize]) -> Vec<(usize, usize)> {
 }
 
 /// A solid's roll tables.
+#[derive(Clone)]
 struct Solid {
     /// Rolls on the triangular grid (two configurations), not the square one.
     tri: bool,
@@ -540,8 +551,24 @@ fn matchable(masks: &[u32]) -> bool {
 /// board of at most 64 cells. Returns the directions, or `None` if the
 /// layout is unsolvable or the search visits more than `cap` states.
 fn search(s: &Solid, w: usize, h: usize, start: usize, grid: &[bool], cap: usize) -> Option<Vec<u8>> {
+    search_from(s, (w, h), (start, 0), grid, true, 1 << 16, cap)
+}
+
+/// The same from any state: `painted` has the bits of the painted faces, by
+/// the slots they are in. With `fill` off the way is one that leaves all paint
+/// on the board. A missing face counts as `weight` rolls.
+fn search_from(
+    s: &Solid,
+    (w, h): (usize, usize),
+    (start, painted): (usize, u32),
+    grid: &[bool],
+    fill: bool,
+    weight: u32,
+    cap: usize,
+) -> Option<Vec<u8>> {
     let n = w * h;
     assert!(n <= 64);
+    let missing = |faces: u32| if fill { s.nf as u32 - faces.count_ones() } else { faces.count_ones() };
     let (list, next) = orientations(s, s.config(w, start));
     let full = (1u32 << s.nf) - 1;
     let pack = |pos: usize, k: usize, faces: u32, g: u64| {
@@ -550,14 +577,14 @@ fn search(s: &Solid, w: usize, h: usize, start: usize, grid: &[bool], cap: usize
     let unpack =
         |st: u128| ((st & 0xFF) as usize, (st >> 8 & 0xFF) as usize, (st >> 16) as u32 & full, (st >> 40) as u64);
     let g0 = grid.iter().enumerate().filter(|(_, b)| **b).fold(0u64, |m, (i, _)| m | 1 << i);
-    let root = pack(start, 0, 0, g0);
+    let root = pack(start, 0, painted, g0);
     let mut seen: HashMap<u128, (u128, u8)> = HashMap::new();
     seen.insert(root, (root, u8::MAX));
     let mut heap = BinaryHeap::new();
-    heap.push(Reverse((s.nf as u32, 0u32, root)));
+    heap.push(Reverse((missing(painted) * weight, 0u32, root)));
     while let Some(Reverse((_, depth, st))) = heap.pop() {
         let (pos, k, faces, g) = unpack(st);
-        if faces == full {
+        if missing(faces) == 0 {
             let mut path = Vec::new();
             let mut cur = st;
             while cur != root {
@@ -583,7 +610,7 @@ fn search(s: &Solid, w: usize, h: usize, start: usize, grid: &[bool], cap: usize
             let st2 = pack(nb, k2, faces2, g2);
             if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(st2) {
                 e.insert((st, d as u8));
-                heap.push(Reverse((s.nf as u32 - faces2.count_ones(), depth + 1, st2)));
+                heap.push(Reverse((missing(faces2) * weight + depth + 1, depth + 1, st2)));
                 if seen.len() > cap {
                     return None;
                 }
@@ -596,6 +623,7 @@ fn search(s: &Solid, w: usize, h: usize, start: usize, grid: &[bool], cap: usize
 // ---------------------------------------------------------------------------
 // The game.
 
+#[derive(Clone)]
 struct CubeGame {
     s: Solid,
     w: usize,
@@ -652,6 +680,102 @@ impl CubeGame {
             paint = fp;
         }
         Act::Move(CubeMove::Roll { pos: nb as u32, ori, faces, cell: nb as u32, paint, moves: self.moves + 1 })
+    }
+
+    /// Roll that way, and add the move to `way`.
+    fn go(&mut self, d: u8, way: &mut Vec<CubeMove>) {
+        for add in [true, false] {
+            let Act::Move(mv) = self.roll(d as usize) else { return };
+            if add {
+                way.push(mv);
+            } else {
+                self.apply(mv);
+            }
+        }
+    }
+
+    /// Roll within `yard` (left, top, width, height; at most 64 cells, all
+    /// the paint of the board that matters in it) until every face is painted,
+    /// or with `fill` off none.
+    fn finish(&mut self, yard: [usize; 4], fill: bool, way: &mut Vec<CubeMove>) -> Option<()> {
+        let [x0, y0, w, h] = yard;
+        let pos = self.pos as usize;
+        let start = (pos / self.w - y0) * w + pos % self.w - x0;
+        let slots = (0..self.s.nf).filter(|&i| self.faces >> self.ori[i] & 1 != 0).fold(0, |m, i| m | 1 << i);
+        let grid: Vec<bool> = (0..w * h).map(|i| self.grid[(y0 + i / w) * self.w + x0 + i % w]).collect();
+        let found = PLAY_CAPS
+            .iter()
+            .find_map(|&(weight, cap)| search_from(&self.s, (w, h), (start, slots), &grid, fill, weight, cap))?;
+        found.into_iter().for_each(|d| self.go(d, way));
+        Some(())
+    }
+
+    /// Roll to a cell of `to` (left, top, width, height) with no change of
+    /// paint before: to a painted cell there with `pick`, else to a clean one,
+    /// with the painted face down if there is one.
+    fn trip(&mut self, to: [usize; 4], pick: bool, way: &mut Vec<CubeMove>) -> Option<()> {
+        let (w, h, s) = (self.w, self.h, &self.s);
+        let off = |v: usize, from: usize, len: usize| from.saturating_sub(v) + v.saturating_sub(from + len - 1);
+        // Counted double, so that the search keeps going ahead.
+        let far = |c: usize| 2 * (off(c % w, to[0], to[2]) + off(c / w, to[1], to[3])) as u32;
+        let (list, next) = orientations(s, s.config(w, self.pos as usize));
+        // With no paint on the solid its orientation is all the same.
+        let same = self.faces == 0;
+        let start = (self.pos, 0u8);
+        let mut seen: HashMap<(u32, u8), ((u32, u8), u8)> = HashMap::from([(start, (start, 0))]);
+        // Of states that promise as much, the one nearer the end goes first.
+        let mut heap = BinaryHeap::from([Reverse((far(start.0 as usize), Reverse(0u32), start))]);
+        while let Some(Reverse((_, Reverse(depth), (pos, k)))) = heap.pop() {
+            let rolls = if same { [0; 4] } else { next[k as usize] };
+            for d in 0..s.dirs {
+                let Some(nb) = s.step(w, h, pos as usize, d) else { continue };
+                let (p, ori) = &list[rolls[d] as usize];
+                let carried = !same && self.faces >> self.ori[ori[s.bottom[*p] as usize] as usize] & 1 != 0;
+                let there = far(nb) == 0;
+                let done = there && if pick { self.grid[nb] } else { !self.grid[nb] && (same || carried) };
+                if !done && (self.grid[nb] || carried) {
+                    continue;
+                }
+                let state = (nb as u32, rolls[d]);
+                if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(state) {
+                    e.insert(((pos, k), d as u8));
+                    if done {
+                        let mut dirs = Vec::new();
+                        let mut at = state;
+                        while at != start {
+                            let (before, d) = seen[&at];
+                            dirs.push(d);
+                            at = before;
+                        }
+                        dirs.into_iter().rev().for_each(|d| self.go(d, way));
+                        return Some(());
+                    }
+                    if seen.len() > TRIP_CAP {
+                        return None;
+                    }
+                    heap.push(Reverse((far(nb) + depth + 1, Reverse(depth + 1), state)));
+                }
+            }
+        }
+        None
+    }
+
+    /// A part of the board of at most 64 cells, with the given cell about its middle.
+    fn yard(&self, cell: usize) -> [usize; 4] {
+        let side = |a: usize, b: usize| if b < YARD { (YARD * YARD / b).min(a) } else { a.min(YARD) };
+        let (yw, yh) = (side(self.w, self.h), side(self.h, self.w));
+        let from = |v: usize, len: usize, all: usize| v.saturating_sub(len / 2).min(all - len);
+        let (x, y) = (from(cell % self.w, yw, self.w), from(cell / self.w, yh, self.h));
+        // Which way a triangle points has to stay.
+        if !self.s.tri || (x + y).is_multiple_of(2) {
+            [x, y, yw, yh]
+        } else if x > 0 {
+            [x - 1, y, yw, yh]
+        } else if y > 0 {
+            [x, y - 1, yw, yh]
+        } else {
+            [x, y, yw, yh]
+        }
     }
 
     fn set_cell(&mut self, cell: u32, paint: bool) {
@@ -1080,6 +1204,38 @@ impl Rules for CubeGame {
         CubeMove::All { faces: self.full(), painted: Vec::new() }
     }
 
+    /// Within 64 cells a search; on a larger board all paint is first put down
+    /// in one part of it, carried there a face at a time.
+    fn solve_steps(&self) -> Option<Vec<CubeMove>> {
+        let mut g = self.clone();
+        let mut way = Vec::new();
+        let (w, pos) = (self.w, self.pos as usize);
+        let holds = |yard: [usize; 4], c: usize| {
+            (yard[0]..yard[0] + yard[2]).contains(&(c % w)) && (yard[1]..yard[1] + yard[3]).contains(&(c / w))
+        };
+        let outside = |g: &CubeGame, yard| g.painted.iter().filter(|&&c| !holds(yard, c as usize)).count();
+        let here = [pos].into_iter();
+        // What paint the solid has goes down where it is.
+        let middles: Vec<usize> =
+            if g.faces != 0 { here.collect() } else { here.chain(g.painted.iter().map(|&c| c as usize)).collect() };
+        let yard = middles.into_iter().map(|c| self.yard(c)).min_by_key(|&yard| outside(&g, yard))?;
+        if g.faces != 0 && outside(&g, yard) > 0 {
+            g.finish(yard, false, &mut way)?;
+        }
+        while outside(&g, yard) > 0 {
+            let at = g.pos as usize;
+            let far = |c: usize| (c % w).abs_diff(at % w) + (c / w).abs_diff(at / w);
+            let next = g.painted.iter().map(|&c| c as usize).filter(|&c| !holds(yard, c)).min_by_key(|&c| far(c))?;
+            g.trip([next % w, next / w, 1, 1], true, &mut way)?;
+            g.trip(yard, false, &mut way)?;
+        }
+        if !holds(yard, g.pos as usize) {
+            g.trip(yard, false, &mut way)?;
+        }
+        g.finish(yard, true, &mut way)?;
+        Some(way)
+    }
+
     fn status(&self) -> String {
         format!(
             "{} of {} faces painted, {} move{}.",
@@ -1324,6 +1480,34 @@ mod tests {
             }
             assert!(game.solve());
             assert_eq!(game.anim_ms(), 0, "{params}");
+        }
+    }
+
+    #[test]
+    fn solve_rolls_on_from_here() {
+        use crate::puzzles::rowshift::solve_after;
+        let keys: Vec<Input> = [key::LEFT, key::UP, key::RIGHT, key::DOWN, key::RIGHT, key::RIGHT, key::DOWN]
+            .iter()
+            .cycle()
+            .take(40)
+            .map(|&k| Input::Key(k))
+            .collect();
+        for (params, most) in [
+            ("solid=cube,w=4,h=4", 60),
+            ("solid=tetrahedron,w=4,h=4", 40),
+            ("solid=octahedron,w=4,h=4", 80),
+            ("solid=icosahedron,w=5,h=5", 600),
+            ("solid=cube,w=20,h=15", 400),
+            ("solid=octahedron,w=30,h=20", 800),
+            ("solid=cube,w=3,h=70", 700),
+        ] {
+            for seed in 0..10 {
+                let desc = crate::generate("cube", params, &seed.to_string()).unwrap();
+                for n in [0, 7, 40] {
+                    let (entries, moves) = solve_after("cube", params, &desc, &keys[..n]);
+                    assert!(entries == moves && (2..most).contains(&moves), "{params} {seed} {n}: {moves}");
+                }
+            }
         }
     }
 }

@@ -47,6 +47,8 @@ const EXACT_LANES: usize = 100;
 const EXACT_FREE: usize = 30;
 /// Most positions listed for one tray.
 const CAP: usize = 15_000;
+/// Positions searched to solve from where the player is, times the blocks in them.
+const PLAY_WORK: usize = 400_000;
 /// Positions [`climb`] may list in all before it settles for its best tray.
 const BUDGET: usize = 2_500_000;
 /// Free cells in a fresh `lanes` tray. Few of them keep the list of positions
@@ -101,7 +103,9 @@ impl Puzzle for SlidingBlocks {
          unless that is more than the generator can find; on larger ones it is the shortest known, and a shorter \
          one may exist. Keys: the arrows move a frame; Enter picks up the block under it, each arrow then \
          slides that block one cell (one pick-up counts as one move), and Enter or X puts it down. Where the \
-         block's only possible move is a single cell, Enter makes that move, as a click does."
+         block's only possible move is a single cell, Enter makes that move, as a click does. \
+         Solve goes on from where you are, a move to an undo step, by a shortest way on small trays; on larger ones \
+         it is not proven shortest, and where none is found it goes back to the start first."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -648,6 +652,13 @@ fn improve(t: &Tray, path: Vec<Hop>) -> Vec<Hop> {
     if !wide && let Some(short) = search(t, vec![FREE; t.w * t.h], (6_000_000 / t.pos.len()).min(20_000), done) {
         return short;
     }
+    let cap = |n: usize| if wide { (2_000_000 / n).min(20_000) } else { 150_000 };
+    with_blocks_of(t, &path, cap).unwrap_or(path)
+}
+
+/// A shortest solution that moves only the blocks `path` does, looking at no
+/// more than `cap(number of blocks)` positions.
+fn with_blocks_of(t: &Tray, path: &[Hop], cap: impl Fn(usize) -> usize) -> Option<Vec<Hop>> {
     let mut used: Vec<usize> = path.iter().map(|hop| hop.0 as usize).chain([0]).collect();
     used.sort_unstable();
     used.dedup();
@@ -661,11 +672,8 @@ fn improve(t: &Tray, path: Vec<Hop>) -> Vec<Hop> {
         t.cells(b, t.pos[b]).for_each(|c| base[c] = FREE);
     }
     base.iter_mut().filter(|c| **c != FREE).for_each(|c| *c = FIXED);
-    let cap = if wide { (2_000_000 / used.len()).min(20_000) } else { 150_000 };
-    match search(&sub, base, cap, done) {
-        Some(hops) => hops.into_iter().map(|(b, to)| (used[b as usize] as u32, to)).collect(),
-        None => path,
-    }
+    let hops = search(&sub, base, cap(used.len()), |pos| pos[0] == t.goal)?;
+    Some(hops.into_iter().map(|(b, to)| (used[b as usize] as u32, to)).collect())
 }
 
 fn march_once(w: usize, h: usize, lanes: bool, moves: usize, holes: usize, rng: &mut Rng) -> (Tray, Vec<Hop>) {
@@ -1135,8 +1143,9 @@ struct Blocks {
     grid: Vec<u32>,
     /// Where the stored solution leaves every block.
     end: Vec<u32>,
-    /// Moves in the stored solution.
-    best: usize,
+    /// The start, and the moves of the stored solution from there.
+    start: Vec<u32>,
+    path: Vec<Hop>,
     moves: i64,
     grip: Option<Grip>,
     /// The block picked up with the keyboard.
@@ -1157,7 +1166,8 @@ enum BlockMove {
         /// is already where the player put it.
         slide: bool,
     },
-    All(Vec<u32>),
+    /// Replace every block's place, and the move count.
+    All(Vec<u32>, i64),
 }
 
 impl Blocks {
@@ -1198,7 +1208,7 @@ impl Blocks {
         // Play the solution through; it has to be legal and end at the goal.
         let mut end = tray.pos.clone();
         let mut moving = grid.clone();
-        let (mut best, mut last) = (0, usize::MAX);
+        let mut path: Vec<Hop> = Vec::new();
         for _ in 0..r.range(1, desc.len())? {
             let b = r.range(0, n - 1)?;
             let s = r.u8()?;
@@ -1211,14 +1221,17 @@ impl Blocks {
                 end[b] = tray.step(&moving, b, end[b], (s >> 6) as usize).ok_or_else(corrupt)?;
             }
             tray.cells(b, end[b]).for_each(|c| moving[c] = b as u32 + 1);
-            best += (b != last) as usize;
-            last = b;
+            match path.last_mut() {
+                Some(hop) if hop.0 as usize == b => hop.1 = end[b],
+                _ => path.push((b as u32, end[b])),
+            }
         }
         if end[0] != tray.goal {
             return Err(corrupt());
         }
         let cursor = Cursor::new(w, h).corner(WALL, WALL);
-        Ok(Blocks { tray, grid, end, best, moves: 0, grip: None, held: None, cursor, slid: None })
+        let start = tray.pos.clone();
+        Ok(Blocks { tray, grid, end, start, path, moves: 0, grip: None, held: None, cursor, slid: None })
     }
 
     /// Let the held block follow the pointer as far as it is free.
@@ -1402,11 +1415,11 @@ impl Rules for Blocks {
                 self.moves += count;
                 BlockMove::Put { block, to: from, count: -count, slide: true }
             }
-            BlockMove::All(pos) => {
+            BlockMove::All(pos, moves) => {
                 let old = std::mem::replace(&mut self.tray.pos, pos);
                 self.grid = self.tray.grid();
                 self.slid = None;
-                BlockMove::All(old)
+                BlockMove::All(old, std::mem::replace(&mut self.moves, moves))
             }
         }
     }
@@ -1416,12 +1429,48 @@ impl Rules for Blocks {
     }
 
     fn solve_move(&self) -> BlockMove {
-        BlockMove::All(self.end.clone())
+        BlockMove::All(self.end.clone(), self.moves)
+    }
+
+    /// A shortest way if the tray is small or the way short; else what is left
+    /// of the stored solution if the player is on it, or a way with the blocks
+    /// that one moves, or back to the start.
+    fn solve_steps(&self) -> Option<Vec<BlockMove>> {
+        let t = &self.tray;
+        let steps = |path: &[Hop]| -> Vec<BlockMove> {
+            path.iter().map(|&(b, to)| BlockMove::Put { block: b as usize, to, count: 1, slide: true }).collect()
+        };
+        // Listing all moves of a wide tray costs too much to be worth it.
+        let wide = t.w.max(t.h) > NARROW;
+        let cap = (PLAY_WORK / t.pos.len()).min(CAP);
+        let short = if wide { None } else { search(t, vec![FREE; t.w * t.h], cap, |pos| pos[0] == t.goal) };
+        if let Some(path) = short {
+            return Some(steps(&path));
+        }
+        let mut pos = self.start.clone();
+        let mut off = pos.iter().zip(&t.pos).filter(|(a, b)| a != b).count();
+        let mut rest = None;
+        for (k, &(b, to)) in self.path.iter().enumerate() {
+            if off == 0 {
+                rest = Some(k);
+            }
+            let b = b as usize;
+            off -= (pos[b] != t.pos[b]) as usize;
+            pos[b] = to;
+            off += (pos[b] != t.pos[b]) as usize;
+        }
+        if let Some(k) = rest {
+            return Some(steps(&self.path[k..]));
+        }
+        if let Some(path) = with_blocks_of(t, &self.path, |n| (PLAY_WORK / n).min(CAP)) {
+            return Some(steps(&path));
+        }
+        Some([BlockMove::All(self.start.clone(), 0)].into_iter().chain(steps(&self.path)).collect())
     }
 
     fn status(&self) -> String {
         let s = if self.moves == 1 { "" } else { "s" };
-        format!("{} move{s} (shortest known {})", self.moves, self.best)
+        format!("{} move{s} (shortest known {})", self.moves, self.path.len())
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
@@ -1692,8 +1741,8 @@ mod tests {
         for (params, want) in SMALL.iter().zip([8, 16, 12, 20, 4]) {
             for seed in 0..2 {
                 let (_, g) = make(params, seed);
-                assert_eq!(g.best, want, "{params} {seed}");
-                assert_eq!(plain_shortest(&g), g.best, "{params} {seed}");
+                assert_eq!(g.path.len(), want, "{params} {seed}");
+                assert_eq!(plain_shortest(&g), g.path.len(), "{params} {seed}");
             }
         }
     }
@@ -1706,7 +1755,7 @@ mod tests {
             let ahead = &g.grid[row * g.tray.w + g.tray.pos[0] as usize % g.tray.w + 2..(row + 1) * g.tray.w];
             // One move for each block across the way, one for the marked block.
             assert!(ahead.iter().filter(|&&c| c != FREE).count() + 1 >= 10);
-            assert!(g.best >= 10);
+            assert!(g.path.len() >= 10);
         }
     }
 
@@ -1736,9 +1785,9 @@ mod tests {
                     }
                 }
                 assert!(game.solved(), "{params} {seed}");
-                assert_eq!(game.status(), format!("{0} moves (shortest known {0})", g.best));
+                assert_eq!(game.status(), format!("{0} moves (shortest known {0})", g.path.len()));
                 // Each drag is one undo.
-                for _ in 0..g.best {
+                for _ in 0..g.path.len() {
                     assert!(game.undo());
                 }
                 assert!(!game.can_undo());
@@ -1865,7 +1914,7 @@ mod tests {
             }
         }
         assert!(game.solved(), "{}", game.status());
-        assert_eq!(game.status(), format!("{0} moves (shortest known {0})", g.best));
+        assert_eq!(game.status(), format!("{0} moves (shortest known {0})", g.path.len()));
     }
 
     #[test]
@@ -1995,10 +2044,41 @@ mod tests {
         ] {
             let (desc, g) = make(params, seed);
             let ratio = corridor(&desc);
-            eprintln!("{params} {seed}: ratio {ratio:.2}, {} moves", g.best);
+            eprintln!("{params} {seed}: ratio {ratio:.2}, {} moves", g.path.len());
             assert!((0.7..1.3).contains(&ratio), "{params} {seed}: {ratio}");
             let mut game = crate::load("slidingblocks", &desc).unwrap();
             assert!(game.solve() && game.solved(), "{params} {seed}");
         }
+    }
+
+    #[test]
+    fn solve_goes_on_by_a_shortest_way() {
+        use crate::puzzles::rowshift::solve_after;
+        for params in ["w=6,h=6,style=lanes,moves=12", "w=4,h=5,style=free,moves=12", "w=12,h=12,moves=12"] {
+            for seed in 0..3 {
+                let (desc, g) = make(params, seed);
+                let (entries, moves) = solve_after("slidingblocks", params, &desc, &[]);
+                assert!(entries == moves && moves <= g.path.len(), "{params} {seed}");
+                // Halfway by the keyboard: no more than what is left.
+                let mut h = Blocks::read(&desc).unwrap();
+                let half = g.path.len() / 2;
+                for &(b, to) in &g.path[..half] {
+                    h.apply(BlockMove::Put { block: b as usize, to, count: 1, slide: true });
+                }
+                assert!(h.solve_steps().unwrap().len() <= g.path.len() - half, "{params} {seed}");
+                // A move off the way and back takes one more at most.
+                let wrong = (0..h.tray.pos.len()).find_map(|b| Some((b, h.only_step(b)?)));
+                if let Some((block, to)) = wrong {
+                    h.apply(BlockMove::Put { block, to, count: 1, slide: true });
+                    for mv in h.solve_steps().unwrap() {
+                        h.apply(mv);
+                    }
+                    assert!(h.solved());
+                }
+            }
+        }
+        // A wide tray is not searched as a whole: the rest of the stored way.
+        let (desc, g) = make("w=210,h=12,style=lanes,moves=8", 1);
+        assert_eq!(solve_after("slidingblocks", "", &desc, &[]).1, g.path.len());
     }
 }

@@ -66,7 +66,8 @@ impl Puzzle for Flood {
         "You own the area of one colour around the top-left cell (marked with a ring). Click any cell, or press a \
          digit key (1-9, 0 for 10), to turn your area into that colour; it also absorbs every neighbouring area of \
          that colour. Own the whole board in no more moves than the limit. Going over the limit is not final: undo \
-         or restart."
+         or restart. Solve goes on from where you are, a colour to an undo step, if it finds a way within the limit \
+         (not proven shortest), and else goes back to the start first."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -101,18 +102,9 @@ impl Puzzle for Flood {
         }
         let mut seq: Vec<u8> = Vec::new();
         while game.owned < n {
-            let mut count = [0usize; 10];
-            for &i in &game.frontier {
-                count[game.grid[i as usize] as usize] += 1;
-            }
-            let mut best = 0;
-            for k in 1..c {
-                if count[k] > count[best] {
-                    best = k;
-                }
-            }
-            game.fill(best as u8);
-            seq.push(best as u8);
+            let best = game.greedy();
+            game.fill(best);
+            seq.push(best);
         }
         let mut out = Writer::new();
         out.var(w as u64);
@@ -172,7 +164,13 @@ fn nbrs(i: usize, w: usize, h: usize) -> ([usize; 4], usize) {
     (out, m)
 }
 
+/// The most positions kept at each move in [`Board::wide_way`], and the most
+/// cells they may have together.
+const BEAM: usize = 64;
+const BEAM_CELLS: usize = 80_000;
+
 /// The mutable position: cells, who owns what, and the frontier.
+#[derive(Clone)]
 struct Board {
     w: usize,
     h: usize,
@@ -238,6 +236,69 @@ impl Board {
         absorbed
     }
 
+    /// The colour that the most frontier cells wear.
+    fn greedy(&self) -> u8 {
+        let mut count = [0usize; 10];
+        for &i in &self.frontier {
+            count[self.grid[i as usize] as usize] += 1;
+        }
+        let mut best = 0;
+        for k in 1..self.c {
+            if count[k] > count[best] {
+                best = k;
+            }
+        }
+        best as u8
+    }
+
+    /// The colours that own the board taken greedily, if at most `most`.
+    fn greedy_way(&self, most: usize) -> Option<Vec<u8>> {
+        let mut b = self.clone();
+        let mut way = Vec::new();
+        while b.owned < b.grid.len() {
+            if way.len() == most {
+                return None;
+            }
+            way.push(b.greedy());
+            b.fill(way[way.len() - 1]);
+        }
+        Some(way)
+    }
+
+    /// The same, going on at every move from the few positions that own the
+    /// most. For boards that are not too large.
+    fn wide_way(&self, most: usize) -> Option<Vec<u8>> {
+        let n = self.grid.len();
+        let width = (BEAM_CELLS / n).min(BEAM);
+        if width < 2 {
+            return None;
+        }
+        let mut beam = vec![(self.clone(), Vec::new())];
+        for _ in 0..most {
+            let mut next: Vec<(Board, Vec<u8>)> = Vec::new();
+            for (b, way) in &beam {
+                let mut near = [false; 10];
+                b.frontier.iter().for_each(|&i| near[b.grid[i as usize] as usize] = true);
+                for k in (0..self.c as u8).filter(|&k| near[k as usize]) {
+                    let mut to = b.clone();
+                    to.fill(k);
+                    let way = [way.as_slice(), &[k]].concat();
+                    if to.owned == n {
+                        return Some(way);
+                    }
+                    next.push((to, way));
+                }
+            }
+            // The same colours in another order often come to the same.
+            let key = |b: &Board| (n - b.owned, usize::MAX - b.frontier.len(), b.cur);
+            next.sort_by_key(|(b, _)| key(b));
+            next.dedup_by_key(|(b, _)| key(b));
+            next.truncate(width);
+            beam = next;
+        }
+        None
+    }
+
     fn touches_owned(&self, i: usize) -> bool {
         let (list, m) = nbrs(i, self.w, self.h);
         list[..m].iter().any(|&nb| self.flag[nb] == OWNED)
@@ -280,6 +341,8 @@ struct FloodGame {
     far: usize,
     /// The last move's fill or its undoing, for showing it; `None` after Solve.
     spread: Option<Spread>,
+    /// Between moves nobody looks at, which need no `spread`.
+    batch: bool,
 }
 
 struct Spread {
@@ -314,7 +377,7 @@ impl FloodGame {
         let w = board.w;
         // Only here, at loading, is the whole board looked at.
         let far = (0..board.flag.len()).filter(|&i| board.flag[i] == OWNED).map(|i| i % w + i / w).max();
-        FloodGame { far: far.unwrap_or(0), board, limit, seq, spread: None }
+        FloodGame { far: far.unwrap_or(0), board, limit, seq, spread: None, batch: false }
     }
 
     /// The colour a cell shows right now.
@@ -356,7 +419,7 @@ impl Rules for FloodGame {
                 let absorbed = self.board.fill(k);
                 let w = self.board.w;
                 self.far = absorbed.iter().map(|&i| i as usize % w + i as usize / w).fold(far, usize::max);
-                self.spread = Some(Spread { from, far, fresh: absorbed.iter().copied().collect() });
+                self.spread = (!self.batch).then(|| Spread { from, far, fresh: absorbed.iter().copied().collect() });
                 FloodMove::Revert(from, far, absorbed)
             }
             FloodMove::Revert(prev, far, absorbed) => {
@@ -397,6 +460,33 @@ impl Rules for FloodGame {
             moves: self.seq.len(),
             far: self.board.w + self.board.h - 2,
         }))
+    }
+
+    /// The shortest way found within the limit, else back to the start and the
+    /// stored one from there.
+    fn solve_steps(&self) -> Option<Vec<FloodMove>> {
+        let b = &self.board;
+        // Owning it all too late leaves nothing to go on with.
+        let left = if b.owned < b.grid.len() { self.limit.saturating_sub(b.moves) } else { 0 };
+        let plain = b.greedy_way(left).filter(|way| !way.is_empty());
+        let most = plain.as_ref().map_or(left, |way| way.len() - 1);
+        if let Some(way) = b.wide_way(most).or(plain) {
+            return Some(way.into_iter().map(FloodMove::Fill).collect());
+        }
+        let start = FloodGame::new(Board::new(b.w, b.h, b.c, b.grid.clone()), self.limit, Vec::new());
+        let FloodGame { board, far, .. } = start;
+        let mut end = board.clone();
+        self.seq.iter().for_each(|&k| drop(end.fill(k)));
+        if end.owned < end.grid.len() {
+            return None;
+        }
+        let Board { flag, frontier, cur, owned, moves, .. } = board;
+        let back = FloodMove::Restore(Box::new(Snap { flag, frontier, cur, owned, moves, far }));
+        Some([back].into_iter().chain(self.seq.iter().map(|&k| FloodMove::Fill(k))).collect())
+    }
+
+    fn batch(&mut self, on: bool) {
+        self.batch = on;
     }
 
     fn status(&self) -> String {
@@ -708,5 +798,31 @@ mod tests {
         *bad.last_mut().unwrap() = 9;
         assert!(parse(&bad).is_err());
         assert!(cell_at(-1.0, 0.0, 8, 8).is_none());
+    }
+
+    #[test]
+    fn solve_goes_on_within_the_limit_or_from_the_start() {
+        use crate::puzzles::rowshift::solve_after;
+        let key = |k: u8| Input::Key((b'1' + k) as u32);
+        for seed in 0..8 {
+            let (desc, g) = make("w=14,h=12,c=6,slack=0", &seed.to_string());
+            let (entries, moves) = solve_after("flood", "", &desc, &[]);
+            assert!(entries == moves && moves <= g.limit);
+            // On the stored way there is at most the rest of it to go.
+            let half: Vec<Input> = g.seq[..g.seq.len() / 2].iter().map(|&k| key(k)).collect();
+            assert!(solve_after("flood", "", &desc, &half).0 <= g.seq.len() - half.len());
+            // Colours wasted until no way is left: back to the start, and the stored way.
+            let wasted: Vec<Input> =
+                (0..g.limit).map(|i| key([g.board.cur, (g.board.cur + 1) % 6][(i + 1) % 2])).collect();
+            assert_eq!(solve_after("flood", "", &desc, &wasted).0, 1 + g.seq.len());
+        }
+    }
+
+    #[test]
+    fn solve_from_a_board_owned_too_late_starts_again() {
+        use crate::puzzles::rowshift::solve_after;
+        let (desc, g) = make("w=6,h=6,c=3,slack=0", "late");
+        let wasted = (0..40).map(|i| Input::Key(b'1' as u32 + i % 3));
+        assert_eq!(solve_after("flood", "", &desc, &wasted.collect::<Vec<_>>()).0, 1 + g.seq.len());
     }
 }
