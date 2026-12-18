@@ -44,8 +44,9 @@
 //! gives the length of line in every small square of the view, and the square
 //! is shaded as dark as drawing all of them there would make it.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 
 use crate::{
     Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, SOLVE_ENTRIES, Session, Theme,
@@ -95,9 +96,17 @@ const CELL: f64 = 4.0;
 /// pixel of the view.
 const TEXTURE: usize = 1500;
 const TEXTURE_COVER: f64 = 0.15;
+/// A line over more squares of the shading than this is long: where lines are
+/// few it shows as it runs, not as a staircase of squares.
+const LONG: f64 = 16.0;
+/// The fewest such squares that are drawn as lines.
+const LONE_LEAST: usize = 64;
 /// With more edges than this, a view of a small part of the world finds the
 /// edges crossing it by [`Edges`] rather than looking at all.
 const INDEX_FROM: usize = 20_000;
+/// The most edges a frame puts into that index, or sorts in it: a larger one
+/// is made over several frames.
+const INDEX_PART: usize = 100_000;
 /// Side of the buckets of short edges, in point buckets: longer than the edges
 /// of a solution.
 const SHORT: i64 = 4;
@@ -463,16 +472,23 @@ struct Edges {
 }
 
 impl Edges {
+    /// The whole index at once, to compare with one made in parts.
+    #[cfg(test)]
     fn new(b: i64, origin: i64, ends: &[(u32, u32)], pos: &[Pt]) -> Edges {
         let mut edges = Edges { b, origin, groups: BTreeMap::new() };
         for (e, &(u, v)) in ends.iter().enumerate() {
-            let (group, key) = edges.place(pos[u as usize], pos[v as usize]);
-            edges.groups.entry(group).or_default().push((key, e as u32));
+            edges.put(e as u32, pos[u as usize], pos[v as usize]);
         }
         for row in edges.groups.values_mut() {
             row.sort_unstable();
         }
         edges
+    }
+
+    /// Put an edge at the end of its row, which is then to be sorted.
+    fn put(&mut self, e: u32, a: Pt, b: Pt) {
+        let (group, key) = self.place(a, b);
+        self.groups.entry(group).or_default().push((key, e));
     }
 
     fn directions(&self, class: u32) -> i64 {
@@ -563,6 +579,57 @@ impl Edges {
             }
         }
         Some(out)
+    }
+}
+
+/// How many squares of a grid are filled, in any block of them.
+struct Filled {
+    cols: usize,
+    rows: usize,
+    /// Filled squares above and left of each corner.
+    sums: Vec<u32>,
+}
+
+impl Filled {
+    fn new(len: &[[f32; 2]], cols: usize) -> Filled {
+        let rows = len.len() / cols;
+        let mut sums = vec![0; (cols + 1) * (rows + 1)];
+        for y in 0..rows {
+            let mut row = 0;
+            for x in 0..cols {
+                let l = len[y * cols + x];
+                row += (l[0] + l[1] > 0.0) as u32;
+                sums[(y + 1) * (cols + 1) + x + 1] = sums[y * (cols + 1) + x + 1] + row;
+            }
+        }
+        Filled { cols, rows, sums }
+    }
+
+    /// The filled squares and all squares at most `r` from square `k` each way.
+    fn around(&self, k: usize, r: usize) -> (u32, usize) {
+        let (x, y) = (k % self.cols, k / self.cols);
+        let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(self.cols));
+        let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(self.rows));
+        let at = |x: usize, y: usize| self.sums[y * (self.cols + 1) + x];
+        (at(x1, y1) + at(x0, y0) - at(x0, y1) - at(x1, y0), (x1 - x0) * (y1 - y0))
+    }
+
+    /// Whether any square of the block from `p` to `q` is filled.
+    fn any_between(&self, p: usize, q: usize) -> bool {
+        let at = |x: usize, y: usize| self.sums[y * (self.cols + 1) + x];
+        let (x0, y0) = (p % self.cols, p / self.cols);
+        let (x1, y1) = (q % self.cols + 1, q / self.cols + 1);
+        at(x1, y1) + at(x0, y0) > at(x0, y1) + at(x1, y0)
+    }
+
+    /// A filled square where lines are few: of the squares near it at most
+    /// four in five are filled, and of those farther around at most half.
+    fn lone(&self, k: usize) -> bool {
+        let few = |r: usize, one_in: usize, of: usize| {
+            let (filled, all) = self.around(k, r);
+            filled as usize * of <= all * one_in
+        };
+        few(2, 4, 5) && few(7, 1, 2)
     }
 }
 
@@ -804,6 +871,8 @@ struct Tangle {
     /// Edges by place, for the boards [`INDEX_FROM`] is about: made when a
     /// view first needs it, then kept up to date.
     edges: OnceCell<Edges>,
+    /// That index while it is being made. A move starts it over.
+    building: RefCell<Option<Building>>,
     /// The point being dragged, its preview position and the grab offset.
     drag: Option<(u32, Pt, Pt)>,
     /// The point the keys are at, and whether its ring is shown.
@@ -813,6 +882,15 @@ struct Tangle {
     held: Option<(u32, Pt, Pt)>,
     /// The scale it is drawn at, for the grab radius.
     scale: f32,
+}
+
+/// An edge index part made.
+struct Building {
+    edges: Edges,
+    /// The first edge not yet in it.
+    next: usize,
+    /// The last row sorted.
+    sorted: Option<(u32, i64)>,
 }
 
 /// `p` on the grid moved points land on.
@@ -859,6 +937,7 @@ impl Tangle {
             late: None,
             pg,
             edges: OnceCell::new(),
+            building: RefCell::new(None),
             drag: None,
             chosen: 0,
             ring: false,
@@ -887,16 +966,49 @@ impl Tangle {
         (self.now.pos[a as usize], self.now.pos[b as usize])
     }
 
-    fn index(&self) -> &Edges {
-        self.edges.get_or_init(|| {
-            crate::work::tick(self.ends.len());
-            Edges::new(SHORT * self.pg.b, self.wf / 2, &self.ends, &self.now.pos)
-        })
+    /// The edge index, after at most `most` more edges have been put into it
+    /// or sorted: `None` while it is not yet whole.
+    fn index(&self, most: usize) -> Option<&Edges> {
+        if self.edges.get().is_none() {
+            let mut building = self.building.borrow_mut();
+            let b = building.get_or_insert_with(|| Building {
+                edges: Edges { b: SHORT * self.pg.b, origin: self.wf / 2, groups: BTreeMap::new() },
+                next: 0,
+                sorted: None,
+            });
+            let end = self.ends.len().min(b.next.saturating_add(most));
+            let mut left = most - (end - b.next);
+            crate::work::tick(end - b.next);
+            for e in b.next..end {
+                let (a, c) = self.end_pts(e as u32);
+                b.edges.put(e as u32, a, c);
+            }
+            b.next = end;
+            if end < self.ends.len() {
+                return None;
+            }
+            let from = b.sorted.map_or(Bound::Unbounded, Bound::Excluded);
+            for (&group, row) in b.edges.groups.range_mut((from, Bound::Unbounded)) {
+                if left == 0 {
+                    return None;
+                }
+                crate::work::tick(row.len());
+                row.sort_unstable();
+                left = left.saturating_sub(row.len());
+                b.sorted = Some(group);
+            }
+            let whole = building.take()?.edges;
+            return Some(self.edges.get_or_init(|| whole));
+        }
+        self.edges.get()
     }
 
     /// Take the edges at point `i` out of the index, or put them back.
     fn index_point(&mut self, i: u32, add: bool) {
-        let Some(edges) = self.edges.get_mut() else { return };
+        let Some(edges) = self.edges.get_mut() else {
+            *self.building.get_mut() = None;
+            return;
+        };
         for &e in &self.inc[self.off[i as usize] as usize..self.off[i as usize + 1] as usize] {
             let (a, b) = self.ends[e as usize];
             let (a, b) = (self.now.pos[a as usize], self.now.pos[b as usize]);
@@ -911,7 +1023,7 @@ impl Tangle {
         if self.ends.len() <= INDEX_FROM || !small {
             return None;
         }
-        let mut ids = self.index().near(lo, hi, self.ends.len() / 16)?;
+        let mut ids = self.index(INDEX_PART)?.near(lo, hi, self.ends.len() / 16)?;
         ids.sort_unstable();
         Some(ids)
     }
@@ -1025,6 +1137,7 @@ impl Tangle {
         // Many points are indexed anew, when next needed.
         if base.1.is_some() || late.len() > 1000 {
             self.edges.take();
+            *self.building.get_mut() = None;
         }
         self.now.pos = base.0;
         if let Some(cross) = base.1 {
@@ -1249,7 +1362,8 @@ impl Tangle {
 
         // Pixels of line in each square: crossed lines and others.
         let mut len = vec![[0f32; 2]; cols * rows];
-        // And which quarters of it lines have been in.
+        // And which quarters of it lines have been in, and (16, 32) whether
+        // long ones and others.
         let mut quarters = vec![0u8; cols * rows];
         let mut add = |a: Pt, b: Pt, red: usize, by: f64| {
             let Some((t0, t1)) = clip(a, b, lo, hi) else { return 0.0 };
@@ -1264,11 +1378,12 @@ impl Tangle {
             let (dx, dy) = ((bx - ax) / steps, (by_ - ay) / steps);
             let each = (squares / steps * CELL * by) as f32;
             let (mut x, mut y) = (ax + dx / 2.0, ay + dy / 2.0);
+            let long = if squares > LONG { 16 } else { 32 };
             for _ in 0..steps as usize {
                 crate::work::tick(1);
                 let k = (y as usize).min(rows - 1) * cols + (x as usize).min(cols - 1);
                 len[k][red] += each;
-                quarters[k] |= 1 << ((x.fract() >= 0.5) as u8 + 2 * (y.fract() >= 0.5) as u8);
+                quarters[k] |= long | 1 << ((x.fract() >= 0.5) as u8 + 2 * (y.fract() >= 0.5) as u8);
                 x += dx;
                 y += dy;
             }
@@ -1309,7 +1424,16 @@ impl Tangle {
         };
         // The squares at the rim of where the lines are, drawn in quarters of
         // a side where the points there show where the rim runs.
-        let rim = self.rim(&len, cols, dragged, (x0 * fp, y0 * fp), fp);
+        let filled = Filled::new(&len, cols);
+        let rim = self.rim(&len, &filled, dragged, (x0 * fp, y0 * fp), fp);
+        // A line by itself would be a staircase of squares: where lines are
+        // few, the squares of long lines alone are left out here and the lines
+        // drawn as they run.
+        let mut lone: Vec<bool> = quarters.iter().enumerate().map(|(k, &q)| q & 48 == 16 && filled.lone(k)).collect();
+        // A few squares alone are no stair, and not worth going through the lines.
+        if lone.iter().filter(|&&l| l).count() < LONE_LEAST {
+            lone.fill(false);
+        }
         let side = side as f32;
         // Sizes as differences of edges, so that neighbours meet.
         let edge = |from: f64, k: usize, of: f32| (from + k as f64) as f32 * of;
@@ -1321,7 +1445,11 @@ impl Tangle {
                 .enumerate()
                 .map(|(x, l)| {
                     let k = y * cols + x;
-                    let Some((_, inside)) = rim.next_if(|r| r.0 == k) else {
+                    let cut = rim.next_if(|r| r.0 == k);
+                    if lone[k] {
+                        return (0, 0);
+                    }
+                    let Some((_, inside)) = cut else {
                         return (shade(l[1], 1.0), shade(l[0], 1.0));
                     };
                     // A quarter with lines in it cannot be all well outside (a sliver
@@ -1368,22 +1496,84 @@ impl Tangle {
                 }
             }
         }
+        // The stretches of the sampled lines through those squares, those not
+        // drawn singly anyway. Most lines pass no such square.
+        if lone.iter().any(|&l| l) {
+            let lones: Vec<[f32; 2]> = lone.iter().map(|&l| [l as u8 as f32, 0.0]).collect();
+            let lones = Filled::new(&lones, cols);
+            let mut singly: Vec<u32> = red.iter().chain(&ink).copied().collect();
+            singly.sort_unstable();
+            for crossed in [false, true] {
+                let colour = if crossed { t.err } else { t.ink };
+                for &e in sample {
+                    if (self.now.cross[e as usize] > 0) != crossed || singly.binary_search(&e).is_ok() {
+                        continue;
+                    }
+                    let (a, b) = self.end_pts(e);
+                    let Some((t0, t1)) = clip(a, b, lo, hi) else { continue };
+                    let at = |t: f64| {
+                        let x = (a.0 as f64 + t * (b.0 - a.0) as f64) / fp - x0;
+                        let y = (a.1 as f64 + t * (b.1 - a.1) as f64) / fp - y0;
+                        (x, y)
+                    };
+                    let ((ax, ay), (bx, by_)) = (at(t0), at(t1));
+                    if (bx - ax).hypot(by_ - ay) <= LONG {
+                        continue;
+                    }
+                    let square = |x: f64, y: f64| (y as usize).min(rows - 1) * cols + (x as usize).min(cols - 1);
+                    let steps = (bx - ax).hypot(by_ - ay).ceil().max(1.0) as usize;
+                    let along = |s: usize| {
+                        let part = s as f64 / steps as f64;
+                        (ax + (bx - ax) * part, ay + (by_ - ay) * part)
+                    };
+                    // Whether the box of the stretch of steps holding `s` has
+                    // one of them: most have none and are passed over.
+                    let mut near = false;
+                    let mut run = None;
+                    for s in 0..=steps {
+                        if s % 16 == 0 {
+                            let ((px, py), (qx, qy)) = (along(s), along((s + 16).min(steps)));
+                            near = lones.any_between(square(px.min(qx), py.min(qy)), square(px.max(qx), py.max(qy)));
+                        }
+                        let is = near && s < steps && {
+                            crate::work::tick(1);
+                            let part = (s as f64 + 0.5) / steps as f64;
+                            lone[square(ax + (bx - ax) * part, ay + (by_ - ay) * part)]
+                        };
+                        match (run, is) {
+                            (None, true) => run = Some(s),
+                            (Some(from), false) => {
+                                let end = |s: usize| {
+                                    let part = s as f64 / steps as f64;
+                                    let x = (x0 + ax + (bx - ax) * part) as f32 * side;
+                                    (x, (y0 + ay + (by_ - ay) * part) as f32 * side)
+                                };
+                                let ((x1, y1), (x2, y2)) = (end(from), end(s));
+                                c.line(x1, y1, x2, y2, 0.0, colour);
+                                run = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         (red, ink)
     }
 
-    /// For the squares of `len` at the outer edge of the filled ones: how far each of the
+    /// For the squares of `len` at the edge of the filled ones: how far each of the
     /// 4 by 4 parts is inside the rim there, in pixels, the rim taken as the line through the
     /// points of the square and those around it. `at` is the first square's
     /// corner and `fp` a square's side, both in fixed-point steps.
     fn rim(
         &self,
         len: &[[f32; 2]],
-        cols: usize,
+        filled: &Filled,
         dragged: Option<u32>,
         at: (f64, f64),
         fp: f64,
     ) -> Vec<(usize, [f32; 16])> {
-        let rows = len.len() / cols;
+        let (cols, rows) = (filled.cols, filled.rows);
         let empty = |k: usize| len[k][0] + len[k][1] == 0.0;
         let around = move |k: usize, r: usize| {
             let (x, y) = (k % cols, k / cols);
@@ -1391,8 +1581,10 @@ impl Tangle {
                 .flat_map(move |j| (x.saturating_sub(r)..(x + r + 1).min(cols)).map(move |i| j * cols + i))
         };
         // The outermost filled square of each row and column, and those around
-        // them that touch an empty one: the gaps between lines further in are
-        // not a rim, and there are far too many of them.
+        // them that touch an empty one. Further in, those a few squares
+        // from a block of 9 by 9 empty ones, as in a bay of the rim: the
+        // narrow gaps between lines are not a rim, and there are far too many
+        // of them.
         let mut outer = Vec::new();
         for y in 0..rows {
             let row = y * cols..(y + 1) * cols;
@@ -1406,6 +1598,28 @@ impl Tangle {
         }
         let mut rim: Vec<usize> =
             outer.into_iter().flat_map(|k| around(k, 1)).filter(|&k| !empty(k) && around(k, 1).any(empty)).collect();
+        // Empty blocks of 9 by 9, looked for at every third square each way.
+        let across = cols.div_ceil(3);
+        let open: Vec<[f32; 2]> = (0..across * rows.div_ceil(3))
+            .map(|c| {
+                let (x, y) = ((c % across * 3 + 1).min(cols - 1), (c / across * 3 + 1).min(rows - 1));
+                [(filled.around(y * cols + x, 4).0 == 0) as u8 as f32, 0.0]
+            })
+            .collect();
+        let open = Filled::new(&open, across);
+        let bay: Vec<bool> = (0..across * rows.div_ceil(3)).map(|c| open.around(c, 2).0 > 0).collect();
+        for y in 0..rows {
+            let near = &bay[y / 3 * across..][..across];
+            for x in (0..cols).filter(|&x| near[x / 3]) {
+                let k = y * cols + x;
+                if !empty(k) && {
+                    let (some, all) = filled.around(k, 1);
+                    (some as usize) < all
+                } {
+                    rim.push(k);
+                }
+            }
+        }
         rim.sort_unstable();
         rim.dedup();
         if rim.is_empty() {
@@ -1578,6 +1792,7 @@ impl Rules for Tangle {
                 std::mem::swap(&mut self.now, &mut new);
                 self.pg = Points::new(self.pg.b, &self.now.pos);
                 self.edges.take();
+                *self.building.get_mut() = None;
                 TMove::All(new)
             }
         }
@@ -2290,6 +2505,8 @@ mod tests {
             let w = g.size().0;
             let scale = if solved { 1920.0 / (8.0 * w / 447.0) } else { 24.0 };
             let (hw, hh) = (960.0 / scale, 540.0 / scale);
+            // The index is made over several frames.
+            g.index(usize::MAX);
             for k in [0, 28_571, 66_666] {
                 let p = g.now.pos[k];
                 let (x, y) = ((p.0 as f64 / FP as f64) as f32, (p.1 as f64 / FP as f64) as f32);
@@ -2318,7 +2535,7 @@ mod tests {
                 let mv = g.solve_move();
                 g.apply(mv);
             }
-            g.index();
+            g.index(usize::MAX);
             let mut undo = Vec::new();
             for round in 0..3 {
                 for step in 0..40 {
@@ -2359,8 +2576,82 @@ mod tests {
             g.apply(TMove::Point(i, (i as i64 * FP, -FP)));
         }
         g.batch(false);
-        let kept = g.index();
+        let kept = g.index(usize::MAX).unwrap();
         assert_eq!(kept.groups, Edges::new(kept.b, kept.origin, &g.ends, &g.now.pos).groups);
+    }
+
+    #[test]
+    fn the_edge_index_is_made_in_parts() {
+        let (ends, sol, order, _) = make(12_000, "parts");
+        let mut g = Tangle::new(ends, &sol, &order, true);
+        let part = g.ends.len() / 3;
+        assert!(g.index(part).is_none() && g.index(part).is_none());
+        // A move starts it over.
+        g.apply(TMove::Point(0, (FP, FP)));
+        assert!(g.building.borrow().is_none());
+        let mut parts = 1;
+        while g.index(part).is_none() {
+            parts += 1;
+        }
+        assert!(parts > 3, "{parts}");
+        let kept = g.edges.get().unwrap();
+        assert_eq!(kept.groups, Edges::new(kept.b, kept.origin, &g.ends, &g.now.pos).groups);
+    }
+
+    #[test]
+    fn the_rim_is_cut_in_a_bay_too() {
+        // Squares filled but for a bay in the middle, open to the top, with
+        // points to fit the rim by in every filled square.
+        let (cols, rows) = (40, 30);
+        let bay = |k: usize| (15..25).contains(&(k % cols)) && k / cols < 20;
+        let len: Vec<[f32; 2]> = (0..cols * rows).map(|k| [if bay(k) { 0.0 } else { 1.0 }, 0.0]).collect();
+        let (ends, sol, order, _) = make(2000, "bay");
+        let mut g = Tangle::new(ends, &sol, &order, true);
+        let fp = g.wf as f64 / 50.0;
+        let filled: Vec<usize> = (0..cols * rows).filter(|&k| !bay(k)).collect();
+        for (i, p) in g.now.pos.iter_mut().enumerate() {
+            let k = filled[i % filled.len()];
+            let part = |n: usize| (n as f64 + 0.5) / 2.0;
+            let place = |v: usize, q: usize| ((v as f64 + part(q)) * fp) as i64;
+            *p = (place(k % cols, i / filled.len() % 2), place(k / cols, i / filled.len() / 2 % 2));
+        }
+        g.pg = Points::new(g.pg.b, &g.now.pos);
+        let rim = g.rim(&len, &Filled::new(&len, cols), None, (0.0, 0.0), fp);
+        let cut = |x: usize, y: usize| rim.iter().any(|r| r.0 == y * cols + x);
+        // Its sides and floor are neither first nor last in a row or column.
+        assert!(cut(14, 10) && cut(25, 10) && cut(20, 20));
+        assert!(!cut(8, 10) && !cut(20, 25));
+    }
+
+    #[test]
+    fn a_line_alone_in_the_shading_runs_as_it_is() {
+        let (ends, sol, order, _) = make(5000, "lone");
+        let mut g = Tangle::new(ends, &sol, &order, true);
+        let mv = g.solve_move();
+        g.apply(mv);
+        // One point far to the right: its lines cross empty space.
+        let w = g.size().0;
+        g.apply(TMove::Point(0, (2 * g.wf, g.wf / 2)));
+        let v = View { x0: 0.0, y0: 0.0, x1: 2.1 * w, y1: w, scale: 1600.0 / (2.1 * w) };
+        let mut c = Canvas::default();
+        g.draw(&v, &Theme::LIGHT, &mut c);
+        let (mut i, mut through, mut squares) = (0, 0, 0);
+        while i < c.cmds.len() {
+            let f = &c.cmds[i..];
+            i += match f[0] as u32 {
+                1 => {
+                    squares += (f[1] > 1.2 * w && f[1] + f[3] < 1.8 * w) as usize;
+                    6
+                }
+                2 => {
+                    through += (f[1].min(f[3]) < 1.2 * w && f[1].max(f[3]) > 1.8 * w) as usize;
+                    7
+                }
+                3 => 5,
+                op => panic!("command {op}"),
+            };
+        }
+        assert!(through > 0 && squares == 0, "{through} lines, {squares} squares");
     }
 
     /// Frame times of a 1920x1080 window: fitted, and zoomed in on points at
