@@ -55,8 +55,9 @@ impl Puzzle for Map {
         "Colour every region so that no two regions sharing a border have the same colour."
     }
     fn help(&self) -> &'static str {
-        "Pick a colour from the toolbar (or press 1-9), then click or drag across regions to paint them. \
-         Click a region again, or right-click it, to clear it. Dotted regions are given and cannot change. \
+        "Pick a colour from the toolbar (or press 1-9), then click a region to paint it. \
+         Click it again, or right-click it, to clear it. Drag from a coloured region to copy its colour onto \
+         the regions you pass; drag from an empty one to clear them. Dotted regions are given and cannot change. \
          With 3 or 4 colours there is exactly one solution; with more, any proper colouring wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -133,7 +134,8 @@ impl Puzzle for Map {
             }
         }
         let col: Vec<u8> = sol.iter().zip(&clue).map(|(&s, &given)| if given { s } else { 0 }).collect();
-        let mut game = MapGame { w, h, c, cells, adj, clue, sol, col, rep, conflicts: 0, blank: 0, tool: 0, stroke: 0 };
+        let mut game =
+            MapGame { w, h, c, cells, adj, clue, sol, col, rep, conflicts: 0, blank: 0, tool: 0, press: None };
         game.recount();
         Ok(Session::boxed(game))
     }
@@ -453,12 +455,25 @@ struct MapGame {
     blank: usize,
     /// Selected colour, or `c` for the eraser.
     tool: usize,
-    /// The colour the current drag paints.
-    stroke: u8,
+    /// The button held on the board.
+    press: Option<Press>,
+}
+
+struct Press {
+    button: Button,
+    region: u32,
+    /// The colour a drag from here paints, 0 to clear.
+    colour: u8,
+    /// Where the pointer was last.
+    last: (f32, f32),
+    /// Left button only: no other region entered yet, so a release here is a click.
+    click: bool,
 }
 
 enum MapMove {
     Set(u32, u8),
+    /// Several regions set at once, in this order.
+    Paint(Vec<(u32, u8)>),
     All(Vec<u8>),
 }
 
@@ -474,13 +489,78 @@ impl MapGame {
         self.conflicts = twice / 2;
     }
 
-    fn paint(&self, x: f32, y: f32) -> Act<MapMove> {
-        let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-        let r = self.cells[i];
-        if self.clue[r as usize] || self.col[r as usize] == self.stroke {
-            return Act::None;
+    fn region_at(&self, x: f32, y: f32) -> Option<u32> {
+        cell_at(x, y, self.w, self.h).map(|i| self.cells[i])
+    }
+
+    fn takes(&self, r: u32, colour: u8) -> bool {
+        !self.clue[r as usize] && self.col[r as usize] != colour
+    }
+
+    fn set(&self, r: u32, colour: u8) -> Act<MapMove> {
+        if self.takes(r, colour) { Act::Move(MapMove::Set(r, colour)) } else { Act::None }
+    }
+
+    /// Paint every region on the straight way of the pointer from where it was
+    /// to (x, y): a fast drag reports points that lie regions apart.
+    fn drag_to(&mut self, x: f32, y: f32) -> Act<MapMove> {
+        let Some(mut p) = self.press.take() else { return Act::None };
+        let (fx, fy) = std::mem::replace(&mut p.last, (x, y));
+        let (dx, dy) = (x - fx, y - fy);
+        let (mut cx, mut cy) = (fx.floor() as i64, fy.floor() as i64);
+        let (tx, ty) = (x.floor() as i64, y.floor() as i64);
+        let (sx, sy) = ((tx - cx).signum(), (ty - cy).signum());
+        // How far along the way, 0 to 1, the next column and the next row begin.
+        let mut at_x = ((cx + (sx > 0) as i64) as f32 - fx) / dx;
+        let mut at_y = ((cy + (sy > 0) as i64) as f32 - fy) / dy;
+        // Bounded, for points far outside the board.
+        let steps = ((tx - cx).abs() + (ty - cy).abs()).min(4 * (self.w + self.h) as i64);
+        let mut painted: Vec<(u32, u8)> = Vec::new();
+        for step in 0..=steps {
+            if step > 0 {
+                if cx != tx && (cy == ty || at_x <= at_y) {
+                    cx += sx;
+                    at_x += 1.0 / dx.abs();
+                } else {
+                    cy += sy;
+                    at_y += 1.0 / dy.abs();
+                }
+            }
+            let Some(r) = self.region_at(cx as f32, cy as f32) else { continue };
+            p.click &= r == p.region;
+            if self.takes(r, p.colour) && painted.last().is_none_or(|&(last, _)| last != r) {
+                painted.push((r, p.colour));
+            }
         }
-        Act::Move(MapMove::Set(r, self.stroke))
+        self.press = Some(p);
+        if painted.is_empty() { Act::None } else { Act::Move(MapMove::Paint(painted)) }
+    }
+
+    /// What a press and release on region `r` does: paint it with the chosen
+    /// colour, or clear it if it has that colour or the eraser is chosen.
+    fn click(&self, r: u32) -> Act<MapMove> {
+        let chosen = self.tool as u8 + 1;
+        let clear = self.tool >= self.c || self.col[r as usize] == chosen;
+        self.set(r, if clear { 0 } else { chosen })
+    }
+
+    /// Colour one region, keeping the counts; returns the colour it had.
+    fn recolour(&mut self, r: u32, k: u8) -> u8 {
+        let old = self.col[r as usize];
+        for &nb in self.adj.of(r as usize) {
+            let other = self.col[nb as usize];
+            if other != 0 {
+                if other == old {
+                    self.conflicts -= 1;
+                }
+                if other == k {
+                    self.conflicts += 1;
+                }
+            }
+        }
+        self.blank = self.blank + (k == 0) as usize - (old == 0) as usize;
+        self.col[r as usize] = k;
+        old
     }
 
     fn fill(&self, region: u32, t: &Theme) -> u32 {
@@ -501,16 +581,25 @@ impl Rules for MapGame {
     fn input(&mut self, input: &Input) -> Act<MapMove> {
         match *input {
             Input::Down { x, y, button } => {
-                let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                let here = self.col[self.cells[i] as usize];
-                self.stroke = match button {
-                    Button::Left if self.tool < self.c && here != self.tool as u8 + 1 => self.tool as u8 + 1,
-                    Button::Middle => return Act::None,
-                    _ => 0,
-                };
-                self.paint(x, y)
+                self.press = None;
+                let Some(r) = self.region_at(x, y) else { return Act::None };
+                if button == Button::Middle {
+                    return Act::None;
+                }
+                let left = button == Button::Left;
+                let colour = if left { self.col[r as usize] } else { 0 };
+                self.press = Some(Press { button, region: r, colour, last: (x, y), click: left });
+                // The right button clears at once; the left one waits to see
+                // whether this is a click or a drag.
+                if left { Act::None } else { self.set(r, 0) }
             }
-            Input::Drag { x, y, button } if button != Button::Middle => self.paint(x, y),
+            Input::Drag { x, y, button } if self.press.as_ref().is_some_and(|p| p.button == button) => {
+                self.drag_to(x, y)
+            }
+            Input::Up { x, y, .. } => match self.press.take() {
+                Some(p) if p.click && self.region_at(x, y) == Some(p.region) => self.click(p.region),
+                _ => Act::None,
+            },
             Input::Key(k) => {
                 let tool = match char::from_u32(k).and_then(|ch| ch.to_digit(10)) {
                     Some(0) => self.c,
@@ -526,22 +615,11 @@ impl Rules for MapGame {
 
     fn apply(&mut self, mv: MapMove) -> MapMove {
         match mv {
-            MapMove::Set(r, k) => {
-                let old = self.col[r as usize];
-                for &nb in self.adj.of(r as usize) {
-                    let other = self.col[nb as usize];
-                    if other != 0 {
-                        if other == old {
-                            self.conflicts -= 1;
-                        }
-                        if other == k {
-                            self.conflicts += 1;
-                        }
-                    }
-                }
-                self.blank = self.blank + (k == 0) as usize - (old == 0) as usize;
-                self.col[r as usize] = k;
-                MapMove::Set(r, old)
+            MapMove::Set(r, k) => MapMove::Set(r, self.recolour(r, k)),
+            MapMove::Paint(list) => {
+                let mut old: Vec<(u32, u8)> = list.into_iter().map(|(r, k)| (r, self.recolour(r, k))).collect();
+                old.reverse();
+                MapMove::Paint(old)
             }
             MapMove::All(new) => {
                 let old = std::mem::replace(&mut self.col, new);
@@ -661,6 +739,7 @@ impl Rules for MapGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Play, Saved};
 
     fn make(w: usize, h: usize, n: usize, c: usize, seed: u64) -> (Adj, Vec<u8>, Vec<bool>, usize) {
         let mut rng = Rng::new(seed);
@@ -713,5 +792,131 @@ mod tests {
     fn three_colours_keep_most_regions() {
         let (_, sol, _, asked) = make(100, 100, 1000, 3, 3);
         assert!(sol.len() * 10 >= asked * 7, "{} of {asked} regions survived", sol.len());
+    }
+
+    /// Regions side by side as columns one cell wide, one row high: given in
+    /// colour 1, then four empty ones.
+    fn strip() -> Vec<u8> {
+        let mut out = Writer::new();
+        for v in [5, 2, 4, 5] {
+            out.var(v);
+        }
+        // Two rows of the same five columns.
+        for r in (0..5).chain(0..5) {
+            out.var(r);
+            out.var(1);
+        }
+        for b in [0x81, 2, 1, 2, 1] {
+            out.u8(b);
+        }
+        out.0
+    }
+
+    fn pointer(x: f32, kind: u8, button: Button) -> Input {
+        let y = 0.5;
+        match kind {
+            0 => Input::Down { x, y, button },
+            1 => Input::Drag { x, y, button },
+            _ => Input::Up { x, y, button },
+        }
+    }
+
+    /// Press at the first column, drag through the others, release at the last.
+    fn stroke(game: &mut dyn Game, path: &[usize], button: Button) {
+        let x = |c: usize| c as f32 + 0.5;
+        game.input(&pointer(x(path[0]), 0, button));
+        for &c in &path[1..] {
+            game.input(&pointer(x(c), 1, button));
+        }
+        game.input(&pointer(x(path[path.len() - 1]), 2, button));
+    }
+
+    fn click(game: &mut dyn Game, column: usize) {
+        stroke(game, &[column], Button::Left);
+    }
+
+    /// The colour of each column (0 for empty), read from the fills drawn.
+    fn colours(game: &dyn Game) -> [usize; 5] {
+        let mut c = Canvas::default();
+        game.draw(&View { x0: 0.0, y0: 0.0, x1: 5.0, y1: 2.0, scale: 3.0 }, &Theme::LIGHT, &mut c);
+        let mut out = [0; 5];
+        for r in c.cmds.chunks(6).take_while(|r| r[0] == 1.0).filter(|r| r[2] == 0.0) {
+            let k = PALETTE.iter().position(|&p| p as f32 == r[5]).map_or(0, |k| k + 1);
+            out[r[1] as usize..(r[1] + r[3]) as usize].fill(k);
+        }
+        out
+    }
+
+    #[test]
+    fn a_drag_copies_the_colour_it_starts_on() {
+        let mut game = Map.load(&strip()).unwrap();
+        stroke(game.as_mut(), &[0, 1, 2], Button::Left);
+        assert_eq!(colours(game.as_ref()), [1, 1, 1, 0, 0]);
+        // From a region that is not given, past the given one, which stays.
+        assert!(game.undo());
+        click(game.as_mut(), 4);
+        game.set_tool(1);
+        click(game.as_mut(), 3);
+        stroke(game.as_mut(), &[3, 2, 1, 0], Button::Left);
+        assert_eq!(colours(game.as_ref()), [1, 2, 2, 2, 1]);
+        // One Undo takes back the whole drag.
+        assert!(game.undo());
+        assert_eq!(colours(game.as_ref()), [1, 0, 0, 2, 1]);
+        assert!(game.redo());
+        assert_eq!(colours(game.as_ref()), [1, 2, 2, 2, 1]);
+    }
+
+    #[test]
+    fn a_fast_drag_misses_no_region_and_one_from_an_empty_region_clears() {
+        let mut game = Map.load(&strip()).unwrap();
+        stroke(game.as_mut(), &[0, 4], Button::Left);
+        assert_eq!(colours(game.as_ref()), [1; 5]);
+        assert!(game.undo());
+        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
+        assert!(game.redo());
+        click(game.as_mut(), 1);
+        stroke(game.as_mut(), &[1, 4, 0], Button::Left);
+        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
+        assert!(game.undo());
+        assert_eq!(colours(game.as_ref()), [1, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_click_paints_on_release_and_clears_its_own_colour() {
+        let mut game = Map.load(&strip()).unwrap();
+        game.input(&pointer(1.5, 0, Button::Left));
+        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
+        game.input(&pointer(1.9, 1, Button::Left));
+        game.input(&pointer(1.9, 2, Button::Left));
+        assert_eq!(colours(game.as_ref()), [1, 1, 0, 0, 0]);
+        game.set_tool(1);
+        click(game.as_mut(), 1);
+        assert_eq!(colours(game.as_ref()), [1, 2, 0, 0, 0]);
+        click(game.as_mut(), 1);
+        click(game.as_mut(), 0);
+        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
+        click(game.as_mut(), 2);
+        game.set_tool(4);
+        click(game.as_mut(), 2);
+        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
+        game.set_tool(0);
+        click(game.as_mut(), 3);
+        stroke(game.as_mut(), &[3], Button::Right);
+        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
+        // Leaving and coming back is a drag, not a click.
+        stroke(game.as_mut(), &[1, 2, 1], Button::Left);
+        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_saved_game_with_drags_replays() {
+        let desc = strip();
+        let mut play = Play::new("map", "", "", &desc).unwrap();
+        for (x, kind) in [(0.5, 0), (2.5, 1), (2.5, 2), (4.5, 0), (4.5, 2)] {
+            play.input(&pointer(x, kind, Button::Left));
+        }
+        let saved = play.save();
+        let again = Saved::parse(&saved).unwrap().resume(&desc).unwrap();
+        assert_eq!(colours(again.game()), [1, 1, 1, 0, 1]);
     }
 }

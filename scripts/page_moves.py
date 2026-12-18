@@ -143,6 +143,31 @@ async def masyu_drag(board):
     return "a Masyu drag draws lines, the same drag removes them, each is one Undo"
 
 
+async def map_drag(board):
+    await board.open("map", "w=8,h=8,n=10,c=4")
+    await board.fitted(8, 8)
+    start = await board.status()
+    count = lambda status: int(status.split()[0])
+    # A region that is not given: the first cell where a click colours something.
+    for cell in [(x + 0.5, y + 0.5) for y in range(8) for x in range(8)]:
+        await board.click(*cell)
+        if await board.status() != start:
+            break
+    one, painted = await board.status(), await board.picture()
+    check(one != start, "no click coloured a region")
+    # From there along every row.
+    path = [await board.at(*cell)]
+    for y in range(8):
+        for x in (0.5, 7.5) if y % 2 == 0 else (7.5, 0.5):
+            path.append(await board.at(x, y + 0.5))
+    await board.drag(path)
+    after = await board.status()
+    check(count(after) >= count(one) + 2, f"a drag from a coloured region coloured fewer than two more: {after}")
+    await board.button("undo")
+    check(await board.status() == one and await board.picture() == painted, "one Undo did not take the drag back")
+    return f"a Map Coloring drag copies a colour over {count(after) - count(one)} regions, one Undo restores them"
+
+
 async def open_space(board):
     # Six points on a circle of radius 5 about (6, 6), the first at (11, 6); the square is 12 wide.
     await board.open("untangle", "n=6,space=open")
@@ -219,4 +244,5 @@ async def leaving(board):
     return "a move made just before leaving the page or reloading it is there again (10 times each)"
 
 
-PARTS = [("Masyu drag", masyu_drag), ("open space", open_space), ("pan and zoom", pan_and_zoom), ("leaving", leaving)]
+PARTS = [("Masyu drag", masyu_drag), ("Map drag", map_drag),
+         ("open space", open_space), ("pan and zoom", pan_and_zoom), ("leaving", leaving)]
