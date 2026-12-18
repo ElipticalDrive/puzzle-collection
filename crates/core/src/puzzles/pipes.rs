@@ -24,8 +24,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, TileGrid, Tiles,
-    View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    TileGrid, Tiles, View, Writer,
 };
 
 pub struct Pipes;
@@ -61,7 +61,8 @@ impl Puzzle for Pipes {
          on (dashed frame) a pipe leaving the board comes in at the opposite side instead. Any such \
          arrangement wins, not only the one the puzzle was made from. Pieces wired to the centre square are \
          highlighted; on boards of more than about a million cells that is not tracked and every pipe has the \
-         plain colour."
+         plain colour. Keys: the arrows move a frame, Enter turns its piece \
+         counter-clockwise, X clockwise."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -267,7 +268,20 @@ fn parse(desc: &[u8]) -> Result<PipesGame, String> {
     }
     let mism = count_mismatches(w, h, wrap, &cur);
     let powered = if n <= TRACK_LIMIT { vec![false; n] } else { Vec::new() };
-    let mut game = PipesGame { w, h, wrap, cur, sol, mism, powered, lit: 0, solved: false, source, turned: None };
+    let mut game = PipesGame {
+        w,
+        h,
+        wrap,
+        cur,
+        sol,
+        mism,
+        powered,
+        lit: 0,
+        solved: false,
+        source,
+        turned: None,
+        cursor: Cursor::new(w, h).wrapping(wrap),
+    };
     game.refresh();
     Ok(game)
 }
@@ -291,6 +305,7 @@ struct PipesGame {
     /// The cell last turned and its quarter turns, clockwise positive, for
     /// the animation.
     turned: Option<(u32, i8)>,
+    cursor: Cursor,
 }
 
 enum PipesMove {
@@ -301,6 +316,14 @@ enum PipesMove {
 }
 
 impl PipesGame {
+    fn click(&self, i: usize, button: Button) -> Act<PipesMove> {
+        match button {
+            Button::Left => Act::Move(PipesMove::Turn(i as u32, 3)),
+            Button::Right => Act::Move(PipesMove::Turn(i as u32, 1)),
+            Button::Middle => Act::None,
+        }
+    }
+
     fn tracked(&self) -> bool {
         !self.powered.is_empty()
     }
@@ -489,6 +512,7 @@ impl Tiles for PipesGame {
             let corner = ((i % self.w) as f32, (i / self.w) as f32);
             piece(c, theme, corner, self.tile(i), quarters as f32 * (1.0 - t));
         }
+        self.cursor.draw(v, theme, c);
     }
 }
 
@@ -500,15 +524,19 @@ impl Rules for PipesGame {
     }
 
     fn input(&mut self, input: &Input) -> Act<PipesMove> {
-        if let Input::Down { x, y, button } = *input {
-            let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-            return match button {
-                Button::Left => Act::Move(PipesMove::Turn(i as u32, 3)),
-                Button::Right => Act::Move(PipesMove::Turn(i as u32, 1)),
-                Button::Middle => Act::None,
-            };
+        match *input {
+            Input::Down { x, y, button } => {
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                cell.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
+            }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
+            _ => Act::None,
         }
-        Act::None
     }
 
     fn apply(&mut self, mv: PipesMove) -> PipesMove {
@@ -559,6 +587,7 @@ impl Rules for PipesGame {
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
         self.paint(v, t, c, 0.0);
+        self.cursor.draw(v, t, c);
     }
 
     fn tiles(&self) -> Option<&dyn Tiles> {
@@ -571,13 +600,15 @@ impl Rules for PipesGame {
 
     fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
         self.paint(v, th, c, 1.0 - t);
+        self.cursor.draw(v, th, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{generate, load};
+    use crate::cursor::press_at;
+    use crate::{generate, key, load};
 
     fn desc(w: usize, h: usize, seed: &str) -> Vec<u8> {
         generate("pipes", &format!("w={w},h={h}"), seed).unwrap()
@@ -779,6 +810,37 @@ mod tests {
             assert_eq!(row(&g, y, x0, true), want);
         }
         assert_eq!(g.tile(2 * 7 + 3) & !15, LIT | SOURCE, "the centre is always powered");
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = generate("pipes", "", "keys").unwrap();
+        let start = parse(&desc).unwrap();
+        let mut game = load("pipes", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for i in 0..start.cur.len() {
+            // X turns clockwise, Enter the other way round.
+            let turns = (0..4).find(|&q| rot(start.cur[i], q) == start.sol[i]).unwrap();
+            let (presses, code) = if turns == 3 { (1, key::ENTER) } else { (turns, 'x' as u32) };
+            for _ in 0..presses {
+                press_at(&mut *game, start.w, &mut at, i, code);
+            }
+        }
+        assert!(game.solved(), "{}", game.status());
+    }
+
+    #[test]
+    fn the_cursor_is_drawn_over_tiles() {
+        let mut g = parse(&desc(7, 5, "tiles")).unwrap();
+        let over = |g: &PipesGame| {
+            let (v, mut c) = (View { x0: 0.0, y0: 0.0, x1: 7.0, y1: 5.0, scale: 4.0 }, Canvas::default());
+            g.draw_over(&v, &Theme::LIGHT, &mut c, 1.0);
+            c.cmds.len()
+        };
+        let without = over(&g);
+        g.input(&Input::Key(key::RIGHT));
+        assert!(over(&g) > without);
     }
 
     #[test]

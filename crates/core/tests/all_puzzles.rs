@@ -339,6 +339,8 @@ const WITH_CURSOR: &[&str] = &[
     "nonogram",
     "norinori",
     "nurikabe",
+    "pipes",
+    "samegame",
     "slants",
     "slither",
     "starbattle",

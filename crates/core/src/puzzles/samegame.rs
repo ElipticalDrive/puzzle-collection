@@ -22,9 +22,10 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 
+use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Theme, View, Writer,
 };
 
 pub struct SameGame;
@@ -66,7 +67,8 @@ impl Puzzle for SameGame {
          Tiles above fall down, and when a column empties the columns to its right close up to the left. \
          Clear the whole board. With 'soluble' on, the board is built backwards from a sequence of clicks, \
          so it can always be cleared (a few columns may start a little short); \
-         with it off the tiles are random and may not clear."
+         with it off the tiles are random and may not clear. \
+         Keys: the arrows move a frame, Enter clicks its cell."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -150,7 +152,17 @@ impl Puzzle for SameGame {
         for _ in 0..k {
             clicks.push((r.range(0, w - 1)? as u32, r.range(0, h - 1)? as u32));
         }
-        Ok(Session::boxed(Board { w, h, cols, left: total, moves: 0, clicks, stuck: Cell::new(0), last: None }))
+        Ok(Session::boxed(Board {
+            w,
+            h,
+            cols,
+            left: total,
+            moves: 0,
+            clicks,
+            stuck: Cell::new(0),
+            last: None,
+            cursor: Cursor::new(w, h),
+        }))
     }
 }
 
@@ -361,6 +373,7 @@ struct Board {
     stuck: Cell<u8>,
     /// What the last move moved, for its animation.
     last: Option<Motion>,
+    cursor: Cursor,
 }
 
 /// A removed group, or with `back` one put back: the colour, the cells and
@@ -385,15 +398,6 @@ impl Board {
         self.cols.get(x).and_then(|c| c.get(j)).copied().unwrap_or(0)
     }
 
-    /// The tile under a world point, as (column, height).
-    fn tile_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
-        if x < 0.0 || y < 0.0 || x >= self.w as f32 || y >= self.h as f32 {
-            return None;
-        }
-        let (x, j) = (x as usize, self.h - 1 - y as usize);
-        (self.at(x, j) != 0).then_some((x, j))
-    }
-
     /// The group containing a tile, sorted.
     fn group(&self, x: usize, j: usize) -> Vec<(u32, u32)> {
         let q = self.at(x, j);
@@ -412,6 +416,19 @@ impl Board {
         }
         out.sort_unstable();
         out
+    }
+
+    /// Only the left button does anything, and only on a group.
+    fn click(&self, i: usize, button: Button) -> Act<SgMove> {
+        let (x, j) = (i % self.w, self.h - 1 - i / self.w);
+        if button != Button::Left || self.at(x, j) == 0 {
+            return Act::None;
+        }
+        let group = self.group(x, j);
+        if group.len() < 2 {
+            return Act::None;
+        }
+        Act::Move(SgMove::Remove(self.at(x, j), group))
     }
 
     fn any_move(&self) -> bool {
@@ -439,13 +456,19 @@ impl Rules for Board {
     }
 
     fn input(&mut self, input: &Input) -> Act<SgMove> {
-        let Input::Down { x, y, button: Button::Left } = *input else { return Act::None };
-        let Some((x, j)) = self.tile_at(x, y) else { return Act::None };
-        let group = self.group(x, j);
-        if group.len() < 2 {
-            return Act::None;
+        match *input {
+            Input::Down { x, y, button } => {
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                cell.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
+            }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
+            _ => Act::None,
         }
-        Act::Move(SgMove::Remove(self.at(x, j), group))
     }
 
     fn apply(&mut self, mv: SgMove) -> SgMove {
@@ -647,12 +670,15 @@ impl Board {
             }
         }
         cv.frame(t, w, h);
+        self.cursor.draw(&v, t, cv);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
 
     fn board(desc: &[u8]) -> Board {
         // Rebuild the rules directly (the Session hides them).
@@ -677,7 +703,7 @@ mod tests {
             .collect();
         let k = r.var().unwrap() as usize;
         let clicks = (0..k).map(|_| (r.var().unwrap() as u32, r.var().unwrap() as u32)).collect();
-        Board { w, h, cols, left: total, moves: 0, clicks, stuck: Cell::new(0), last: None }
+        Board { w, h, cols, left: total, moves: 0, clicks, stuck: Cell::new(0), last: None, cursor: Cursor::new(w, h) }
     }
 
     fn gen_desc(params: &str, seed: &str) -> Vec<u8> {
@@ -718,13 +744,37 @@ mod tests {
 
     fn handmade(cols: Vec<Vec<u8>>) -> Board {
         let left = cols.iter().map(Vec::len).sum();
-        Board { w: 4, h: 3, cols, left, moves: 0, clicks: Vec::new(), stuck: Cell::new(0), last: None }
+        Board {
+            w: 4,
+            h: 3,
+            cols,
+            left,
+            moves: 0,
+            clicks: Vec::new(),
+            stuck: Cell::new(0),
+            last: None,
+            cursor: Cursor::new(4, 3),
+        }
     }
 
     fn snapshot(game: &dyn Game) -> Vec<u32> {
         let mut cv = Canvas::default();
         game.draw(&View { x0: 0.0, y0: 0.0, x1: 4.0, y1: 3.0, scale: 32.0 }, &Theme::LIGHT, &mut cv);
         cv.cmds.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = gen_desc("", "keys");
+        let b = board(&desc);
+        let mut game = crate::load("samegame", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for &(x, j) in &b.clicks {
+            assert!(!game.solved());
+            press_at(&mut *game, b.w, &mut at, (b.h - 1 - j as usize) * b.w + x as usize, key::ENTER);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
