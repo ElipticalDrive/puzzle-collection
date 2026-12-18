@@ -32,6 +32,12 @@
 //! its few edges against all others once, which on a tangled board is what the
 //! move changes.
 //!
+//! With keys there is no cell grid for the shared cursor. A ring marks a
+//! chosen point; the arrows go to the nearest point within 45 degrees of
+//! theirs, found bucket by bucket. A point picked up is carried in steps of
+//! [`STEPS`] to a bucket side (the mean spacing of a solved board), and putting
+//! it down is the one move a drag there would make.
+//!
 //! Drawing is bounded by the screen, not by the number of lines. Up to
 //! [`MAX_LINES`] lines in view are all drawn. Beyond that a sample of them
 //! (edges are stored in random order, so those of lowest index are a fair one)
@@ -41,7 +47,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer, key,
 };
 
 pub struct Untangle;
@@ -54,6 +60,9 @@ const OUT: i64 = 64;
 const FP: i64 = 1 << 17;
 /// Moved points land on multiples of this (1/64 unit), exact in `f32` at every size.
 const SNAP: i64 = FP / 64;
+/// Arrow steps of a carried point to the side of a point bucket; W, A, S and D
+/// go four at once.
+const STEPS: i64 = 8;
 /// Distance between neighbours on the starting circle, in units.
 const SPACING: f64 = 2.0;
 const MIN_N: usize = 4;
@@ -104,7 +113,9 @@ impl Puzzle for Untangle {
          as a crossing. In an open space there are no borders: a point can be dragged far away, to take part of the \
          tangle aside, and Fit brings all points into view; in a box they stay on the board. Every puzzle can be untangled, and any layout without crossings wins, not only the one the \
          puzzle was made from. A great many lines in view are shown as shading, as dark as drawing every one of them \
-         would make it, with only some drawn singly; zoom in on a point to see all of its lines."
+         would make it, with only some drawn singly; zoom in on a point to see all of its lines. Keys: the arrows \
+         move a ring to the nearest point that way; Enter picks that point up, the arrows then move it a step and \
+         W, A, S, D four steps; Enter puts it down (not onto another point) and X puts it back."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -648,6 +659,11 @@ struct Tangle {
     pg: Points,
     /// The point being dragged, its preview position and the grab offset.
     drag: Option<(u32, Pt, Pt)>,
+    /// The point the keys are at, and whether its ring is shown.
+    chosen: u32,
+    ring: bool,
+    /// A point picked up with Enter: where it was, and where the keys have it.
+    held: Option<(u32, Pt, Pt)>,
     /// The scale it is drawn at, for the grab radius.
     scale: f32,
 }
@@ -684,7 +700,21 @@ impl Tangle {
         let wf = world(n) * FP;
         let pg = Points::new(Tangle::bucket(n), &pos);
         let now = Layout { pos, cross, total, crossed };
-        Tangle { wf, open, ends, off, inc, sol: stretch(sol), now, pg, drag: None, scale: 32.0 }
+        Tangle {
+            wf,
+            open,
+            ends,
+            off,
+            inc,
+            sol: stretch(sol),
+            now,
+            pg,
+            drag: None,
+            chosen: 0,
+            ring: false,
+            held: None,
+            scale: 32.0,
+        }
     }
 
     /// Side of the point buckets: about as many buckets as points.
@@ -819,6 +849,107 @@ impl Tangle {
             }
         });
         best.map(|b| b.1)
+    }
+
+    /// The point held by the keys, unless undo or Solve has since moved it.
+    fn carried(&self) -> Option<(u32, Pt, Pt)> {
+        self.held.filter(|&(i, from, _)| self.now.pos[i as usize] == from)
+    }
+
+    /// The nearest point to point `i` within 45 degrees of the direction `d`
+    /// (a unit step along an axis). Looks at buckets close by first, and at all
+    /// that way only when there is none close.
+    fn toward(&self, i: u32, d: (i64, i64)) -> Option<u32> {
+        let p = self.now.pos[i as usize];
+        let (lo, hi) = self.limits();
+        // Farther than any two points are apart.
+        let all = 2 * (hi - lo);
+        let mut r = 2 * self.pg.b;
+        loop {
+            let far = |at: i64, d: i64| (at + if d < 0 { -r } else { 0 }, at + if d > 0 { r } else { 0 });
+            let wide = |at: i64| (at - r, at + r);
+            let (x, y) = if d.0 != 0 { (far(p.0, d.0), wide(p.1)) } else { (wide(p.0), far(p.1, d.1)) };
+            let mut best: Option<(i128, u32)> = None;
+            self.pg.rect(x.0, y.0, x.1, y.1, |ids| {
+                crate::work::tick(ids.len());
+                for &j in ids {
+                    let q = self.now.pos[j as usize];
+                    let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+                    let (along, across) = (dx * d.0 + dy * d.1, (dx * d.1 - dy * d.0).abs());
+                    let far = (dx as i128).pow(2) + (dy as i128).pow(2);
+                    if along > 0 && across <= along && best.is_none_or(|b| (far, j) < b) {
+                        best = Some((far, j));
+                    }
+                }
+            });
+            // Only within `r` is every point of the cone in the rectangle.
+            match best {
+                Some((far, j)) if far <= (r as i128).pow(2) || r >= all => return Some(j),
+                None if r >= all => return None,
+                _ => r = if r < 16 * self.pg.b { 4 * r } else { all },
+            }
+        }
+    }
+
+    fn key(&mut self, code: u32) -> Act<TMove> {
+        let arrow = match code {
+            key::LEFT => Some((-1, 0)),
+            key::RIGHT => Some((1, 0)),
+            key::UP => Some((0, -1)),
+            key::DOWN => Some((0, 1)),
+            _ => None,
+        };
+        let held = self.carried();
+        let letter = char::from_u32(code).map(|c| c.to_ascii_lowercase());
+        // W, A, S and D only move a point that is held.
+        let leap = match letter {
+            Some('a') => Some((-1, 0)),
+            Some('d') => Some((1, 0)),
+            Some('w') => Some((0, -1)),
+            Some('s') => Some((0, 1)),
+            _ => None,
+        }
+        .filter(|_| held.is_some());
+        let drop = letter == Some('x');
+        if self.drag.is_some() || (arrow.is_none() && leap.is_none() && !drop && code != key::ENTER) {
+            return Act::None;
+        }
+        if !self.ring {
+            self.ring = true;
+            return Act::Redraw;
+        }
+        let Some((i, from, at)) = held else {
+            if code == key::ENTER {
+                let p = self.now.pos[self.chosen as usize];
+                self.held = Some((self.chosen, p, p));
+                return Act::Redraw;
+            }
+            let Some(j) = arrow.and_then(|d| self.toward(self.chosen, d)) else { return Act::None };
+            self.chosen = j;
+            return Act::Redraw;
+        };
+        if drop {
+            self.held = None;
+            return Act::Redraw;
+        }
+        if code == key::ENTER {
+            if at != from && self.point_at(at).is_some() {
+                return Act::None;
+            }
+            self.held = None;
+            return if at == from { Act::Redraw } else { Act::Move(TMove::Point(i, at)) };
+        }
+        let Some((d, steps)) = arrow.map(|d| (d, 1)).or(leap.map(|d| (d, 4))) else { return Act::None };
+        let step = steps * snapped((self.pg.b / STEPS, 0)).0.max(SNAP);
+        let (lo, hi) = self.limits();
+        let on = |v: i64, d: i64| if d == 0 { v } else { (v + d * step).clamp(lo, hi) };
+        let to = snapped((on(at.0, d.0), on(at.1, d.1)));
+        let to = if to == snapped(from) { from } else { to };
+        if to == at {
+            return Act::None;
+        }
+        self.held = Some((i, from, to));
+        Act::Redraw
     }
 }
 
@@ -955,7 +1086,11 @@ impl Rules for Tangle {
     fn input(&mut self, input: &Input) -> Act<TMove> {
         match *input {
             Input::Down { x, y, button } if button != Button::Middle => {
-                let Some(i) = self.nearest(x, y) else { return Act::None };
+                // The pointer takes over: the ring goes, and what the keys held.
+                let hidden = std::mem::replace(&mut self.ring, false);
+                self.held = None;
+                let Some(i) = self.nearest(x, y) else { return Act::None.or_redraw(hidden) };
+                self.chosen = i;
                 let p = self.now.pos[i as usize];
                 let home = snapped(p);
                 let grab = self.snap(x, y);
@@ -979,6 +1114,7 @@ impl Rules for Tangle {
                 }
                 Act::Move(TMove::Point(i, to))
             }
+            Input::Key(code) => self.key(code),
             _ => Act::None,
         }
     }
@@ -1036,7 +1172,9 @@ impl Rules for Tangle {
         let (vx0, vy0, vx1, vy1) = (to_fp(v.x0 - pad), to_fp(v.y0 - pad), to_fp(v.x1 + pad), to_fp(v.y1 + pad));
         let in_view = |p: Pt| p.0 >= vx0 && p.0 <= vx1 && p.1 >= vy0 && p.1 <= vy1;
         let unit = |p: Pt| ((p.0 as f64 / f) as f32, (p.1 as f64 / f) as f32);
-        let dragged = self.drag.map(|d| d.0);
+        // The point off its place: the pointer's, or the one the keys hold.
+        let moving = self.drag.map(|d| (d.0, d.1)).or_else(|| self.carried().map(|h| (h.0, h.2)));
+        let dragged = moving.map(|d| d.0);
 
         let mut pts: Vec<u32> = Vec::new();
         self.pg.rect(vx0, vy0, vx1, vy1, |ids| {
@@ -1132,7 +1270,7 @@ impl Rules for Tangle {
             }
         }
 
-        if let Some((i, at, _)) = self.drag {
+        if let Some((i, at)) = moving {
             let (x, y) = unit(at);
             for &e in self.edges_at(i) {
                 let (a, b) = self.ends[e as usize];
@@ -1141,6 +1279,22 @@ impl Rules for Tangle {
                 c.line(x, y, ox, oy, (2.0 / s).max(0.02), t.accent);
             }
             c.disc(x, y, (7.0 / s).clamp(0.12, 0.3).max(4.0 / s), t.good);
+        }
+
+        if self.ring {
+            let at = self.carried().map_or(self.now.pos[self.chosen as usize], |h| h.2);
+            if in_view(at) {
+                let (x, y) = unit(at);
+                let r = (12.0 / s).max(0.38);
+                let corner = |k: usize| {
+                    let (sin, cos) = sin_cos(k as f64 / 24.0 * std::f64::consts::TAU);
+                    (x + r * cos as f32, y + r * sin as f32)
+                };
+                for k in 0..24 {
+                    let ((x1, y1), (x2, y2)) = (corner(k), corner(k + 1));
+                    c.line(x1, y1, x2, y2, 2.5 / s, t.accent);
+                }
+            }
         }
     }
 }
@@ -1338,6 +1492,125 @@ mod tests {
         play_to_solution(700, "z");
     }
 
+    /// Send a key and make the move it gives.
+    fn press(g: &mut Tangle, code: u32) -> bool {
+        match g.input(&Input::Key(code)) {
+            Act::None => false,
+            Act::Redraw => true,
+            Act::Move(mv) => {
+                g.apply(mv);
+                true
+            }
+        }
+    }
+
+    /// The arrows that take the ring from the chosen point to point `to`.
+    fn way(g: &Tangle, to: u32) -> Option<Vec<u32>> {
+        let mut seen = BTreeMap::from([(g.chosen, Vec::new())]);
+        let mut queue = vec![g.chosen];
+        let mut k = 0;
+        while let Some(&i) = queue.get(k) {
+            k += 1;
+            for (code, d) in [(key::LEFT, (-1, 0)), (key::RIGHT, (1, 0)), (key::UP, (0, -1)), (key::DOWN, (0, 1))] {
+                if let Some(j) = g.toward(i, d).filter(|j| !seen.contains_key(j)) {
+                    let mut path = seen[&i].clone();
+                    path.push(code);
+                    seen.insert(j, path);
+                    queue.push(j);
+                }
+            }
+        }
+        seen.remove(&to)
+    }
+
+    fn fresh(params: &str, seed: &str) -> Tangle {
+        let desc = crate::generate("untangle", params, seed).unwrap();
+        let (ends, sol, order, open) = decode(&desc).unwrap();
+        Tangle::new(ends, &sol, &order, open)
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let mut g = fresh("", "keys");
+        assert!(press(&mut g, key::RIGHT) && !g.solved());
+        let step = snapped((g.pg.b / STEPS, 0)).0;
+        for i in 0..g.sol.len() as u32 {
+            for code in way(&g, i).expect("every point can be chosen") {
+                assert!(press(&mut g, code));
+            }
+            assert!(press(&mut g, key::ENTER));
+            // To within half a step of home.
+            let (from, home) = (g.now.pos[i as usize], g.sol[i as usize]);
+            for (from, home, less, more) in [(from.0, home.0, 'a', 'd'), (from.1, home.1, 'w', 's')] {
+                let steps = (home - from + step / 2).div_euclid(step);
+                let (leap, one) = match (less, steps < 0) {
+                    ('a', true) => (less, key::LEFT),
+                    ('a', false) => (more, key::RIGHT),
+                    (_, true) => (less, key::UP),
+                    (_, false) => (more, key::DOWN),
+                };
+                for _ in 0..steps.abs() / 4 {
+                    assert!(press(&mut g, leap as u32));
+                }
+                for _ in 0..steps.abs() % 4 {
+                    assert!(press(&mut g, one));
+                }
+            }
+            assert!(press(&mut g, key::ENTER), "point {i} cannot be put down");
+        }
+        assert!(g.solved(), "{}", g.status());
+    }
+
+    #[test]
+    fn x_puts_a_held_point_back_and_the_pointer_hides_the_ring() {
+        let mut g = fresh("", "keys");
+        let start = g.now.pos.clone();
+        let picture = |g: &Tangle| {
+            let mut c = Canvas::default();
+            g.draw(&View { x0: 0.0, y0: 0.0, x1: 20.0, y1: 20.0, scale: 32.0 }, &Theme::LIGHT, &mut c);
+            c.cmds
+        };
+        let bare = picture(&g);
+        assert!(!press(&mut g, 'd' as u32) && press(&mut g, key::ENTER) && g.held.is_none());
+        let ringed = picture(&g);
+        assert!(ringed.len() > bare.len());
+        assert!(press(&mut g, key::ENTER) && press(&mut g, key::DOWN) && press(&mut g, 'd' as u32));
+        assert_ne!(picture(&g), ringed);
+        assert!(matches!(g.input(&Input::Key('X' as u32)), Act::Redraw));
+        assert_eq!((&g.now.pos, picture(&g)), (&start, ringed));
+        let press_beside = Input::Down { x: -30.0, y: -30.0, button: Button::Left };
+        assert!(matches!(g.input(&press_beside), Act::Redraw));
+        assert_eq!(picture(&g), bare);
+    }
+
+    #[test]
+    fn every_point_can_be_chosen() {
+        for n in [10, 50, 300] {
+            let mut g = fresh(&format!("n={n}"), "reach");
+            for solved in [false, true] {
+                if solved {
+                    let mv = g.solve_move();
+                    g.apply(mv);
+                }
+                for i in 0..n {
+                    assert!(way(&g, i).is_some(), "n={n} solved={solved}: point {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_game_played_with_keys_is_saved_and_a_box_keeps_the_point() {
+        let desc = crate::generate("untangle", "n=10,space=box", "kept").unwrap();
+        let mut play = crate::Play::new("untangle", "n=10,space=box", "kept", &desc).unwrap();
+        for code in [key::ENTER, key::ENTER].into_iter().chain(['a' as u32; 40]).chain([key::ENTER]) {
+            play.input(&Input::Key(code));
+        }
+        assert!(play.game().can_undo());
+        let back = crate::Saved::parse(&play.save()).unwrap().resume(&desc).unwrap();
+        assert_eq!((back.save(), back.game().status()), (play.save(), play.game().status()));
+    }
+
     #[test]
     fn incremental_count_matches_scratch() {
         for (n, seed) in [(25, 1u64), (120, 2), (300, 3)] {
@@ -1483,10 +1756,21 @@ mod tests {
             }
         };
         views(&g, "start");
+        let arrows = |g: &Tangle, what: &str| {
+            let ((), done) = crate::work::counted(|| {
+                for k in 0..20u32 {
+                    g.toward(k * 9973, (1, 0));
+                }
+            });
+            println!("arrows, {what}:");
+            crate::work::within(done, 1, 20 * g.sol.len());
+        };
+        arrows(&g, "start");
         moves(&mut g, "start");
         let mv = g.solve_move();
         g.apply(mv);
         views(&g, "solved");
+        arrows(&g, "solved");
         moves(&mut g, "solved");
     }
 
