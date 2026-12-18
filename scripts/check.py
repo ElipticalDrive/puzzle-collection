@@ -11,7 +11,7 @@
   wasm     the engine builds for wasm32-unknown-unknown (release)
   page     the page and every puzzle of it run without an error in a headless Chromium
            (page_test.py, with drags, the wheel and leaving), and a built site moves to a new
-           version (update_test.py), after cdp.py's self-test of its time limits; skipped without
+           version (update_test.py), after cdp.py's self-test of its time limits and of how it ends a browser; skipped without
            a Chromium or the `websockets` module, unless CI is set: then it fails
 
 Exit 0 when everything named passed. Run it alone, never through a pipe: a pipe's exit code

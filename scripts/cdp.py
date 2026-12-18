@@ -4,16 +4,14 @@
 Needs the `websockets` module. With the environment variable CI set the browser runs without its
 sandbox, which the CI runner does not let it set up.
 
-No wait for the browser is without an end. `cdp.py --self-test` shows that with stand-ins for a
-browser that hangs."""
-import asyncio, collections, contextlib, functools, http.server, json, os, shutil, subprocess, sys, tempfile
-import threading, time, urllib.request
+No wait for the browser is without an end, and every script that starts one does it here: in a
+process group of its own, ended with `stop` however the block is left, its profile in a
+`scratch` directory. `cdp.py --self-test` shows that with stand-ins for a browser."""
+import asyncio, collections, contextlib, functools, http.server, json, os, shutil, signal, subprocess, sys
+import tempfile, threading, time, urllib.request
 from pathlib import Path
 
-import websockets
-
-from shot import SHOTS, browser, stop
-
+SHOTS = Path(__file__).resolve().parents[1] / "target/shots"
 START_WAIT = 30  # seconds for a started browser to name its DevTools port
 CALL_WAIT = 60  # seconds for the browser to answer one request
 
@@ -33,14 +31,75 @@ def serve(directory):
     return server
 
 
+def browser():
+    for exe in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        if shutil.which(exe):
+            return [exe]
+    if shutil.which("flatpak") and subprocess.run(["flatpak", "info", "org.chromium.Chromium"],
+                                                  capture_output=True).returncode == 0:
+        return ["flatpak", "run", f"--filesystem={SHOTS}", "org.chromium.Chromium"]
+    sys.exit(f"{Path(sys.argv[0]).name}: no Chromium found")
+
+
+def stop(process):
+    """End a browser started with `start_new_session=True`, with everything it started.
+
+    Under flatpak the process here is only the sandbox's launcher: ending that alone leaves the
+    browser running for good (190 of them had 40 GB on 2026-12-18)."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(0.5)
+    process.wait()
+
+
+def launch(command):
+    """`command` as a process leading its own group, its standard error a pipe to read."""
+    return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                            errors="replace", start_new_session=True)
+
+
+@contextlib.contextmanager
+def running(command):
+    """The process of `command`, ended with its group when the block is left, however."""
+    process = launch(command)
+    try:
+        yield process
+    finally:
+        stop(process)
+
+
+def output(command, limit):
+    """What `command` printed to standard error by its end, which `limit` seconds must bring."""
+    with running(command) as process:
+        return process.communicate(timeout=limit)[1]
+
+
+@contextlib.contextmanager
 def scratch():
     """A directory for a run's browser profile and files, removed afterwards.
 
     It is under target/shots, which a flatpak browser shares with us: its own /tmp is another
     place (in /run/user), where nothing of ours would ever be removed (52 profiles had filled
-    it on 2026-12-18)."""
+    it on 2026-12-18).
+
+    Inside the block SIGTERM ends the script as an exception does, so that the browser started
+    there is stopped and the directory removed; Ctrl-C is an exception already."""
     SHOTS.mkdir(parents=True, exist_ok=True)
-    return tempfile.TemporaryDirectory(dir=SHOTS, prefix=".run-")
+    main = threading.current_thread() is threading.main_thread()  # only it may set a handler
+    before = signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM)) if main else None
+    try:
+        with tempfile.TemporaryDirectory(dir=SHOTS, prefix=".run-") as directory:
+            yield directory
+    finally:
+        if main:
+            signal.signal(signal.SIGTERM, before)
 
 
 def start(command, wait):
@@ -48,8 +107,7 @@ def start(command, wait):
 
     One that has not named the port after `wait` seconds, or has ended without doing so, is ended
     with its process group, and the RuntimeError raised holds the last lines it printed."""
-    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                               errors="replace", start_new_session=True)
+    process = launch(command)
     lines, ports, heard = collections.deque(maxlen=15), [], threading.Event()
 
     def listen():
@@ -106,6 +164,7 @@ async def tab(port, on_event=None):
     """The browser's page. `on_event(page, message)` is awaited for every event read while a call waits."""
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=CALL_WAIT) as response:
         target = next(t for t in json.load(response) if t["type"] == "page")
+    import websockets  # here, so that shot.py runs without the module
     async with websockets.connect(target["webSocketDebuggerUrl"], max_size=None) as ws:
         yield Page(ws, on_event)
 
@@ -183,6 +242,50 @@ def gone(group):
     return False
 
 
+def ending_test():
+    """Stand-ins for a browser, run through `scratch` and `output` to every kind of end."""
+    def raised():
+        raise ValueError("a failure in the block")
+
+    cases = (("its own end", "", 10, None, None),
+             ("a timeout", "wait", 1, None, subprocess.TimeoutExpired),
+             ("an exception", "", None, raised, ValueError),
+             ("Ctrl-C", "wait", 20, signal.SIGINT, KeyboardInterrupt),
+             ("SIGTERM", "wait", 20, signal.SIGTERM, SystemExit))
+    interrupt = signal.signal(signal.SIGINT, signal.default_int_handler)  # a background shell ignores it
+    try:
+        for name, then, limit, event, expected in cases:
+            caught, timer = None, None
+            try:
+                with scratch() as tmp:
+                    started = Path(tmp) / "started"
+                    # The shell leads the group; its `sleep` holds none of its pipes and outlives it.
+                    command = ["sh", "-c", f"sleep 100 >/dev/null 2>&1 & echo $$ > '{started}'; {then}"]
+                    group = None
+                    if event is raised:
+                        with running(command) as process:
+                            group = process.pid
+                            raised()
+                    if event:
+                        timer = threading.Timer(1, os.kill, [os.getpid(), event])
+                        timer.start()
+                    try:
+                        output(command, limit)
+                    finally:
+                        group = int(started.read_text())
+            except BaseException as failure:
+                caught = type(failure)
+            finally:
+                if timer:
+                    timer.cancel()
+            assert caught is expected, f"{name}: ended with {caught}"
+            assert group and gone(group), f"{name}: the process group was left"
+            assert not Path(tmp).exists(), f"{name}: the directory was left"
+    finally:
+        signal.signal(signal.SIGINT, interrupt)
+    print("ok: a browser is ended with its group and its directory on every way out")
+
+
 def self_test():
     """Stand-ins for a browser, run through `chromium` and `Page.call` with short limits."""
     global CALL_WAIT
@@ -244,3 +347,4 @@ if __name__ == "__main__":
     if sys.argv[1:] != ["--self-test"]:
         sys.exit("usage: cdp.py --self-test")
     self_test()
+    ending_test()
