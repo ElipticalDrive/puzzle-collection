@@ -55,6 +55,9 @@ impl Puzzle for Gems {
          to slide towards it, or use the arrow keys and the digits 1-9 as a compass. Every gem can be collected \
          and the ball can always return; any way of collecting them all wins."
     }
+    fn animated(&self) -> bool {
+        true
+    }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
@@ -365,6 +368,14 @@ enum Mv {
     },
 }
 
+/// The last move, for its animation: the ball ran in a straight line from
+/// `from` to where it is now.
+struct Run {
+    from: usize,
+    /// Gems the move collected; empty when it was taken back.
+    gone: Vec<u32>,
+}
+
 struct GemsGame {
     w: usize,
     h: usize,
@@ -374,12 +385,13 @@ struct GemsGame {
     dead: bool,
     left: usize,
     moves: u32,
+    run: Option<Run>,
 }
 
 impl GemsGame {
     fn new(w: usize, h: usize, cells: Vec<u8>, start: usize) -> Self {
         let left = cells.iter().filter(|&&c| c == GEM).count();
-        GemsGame { w, h, cells, start, ball: start, dead: false, left, moves: 0 }
+        GemsGame { w, h, cells, start, ball: start, dead: false, left, moves: 0, run: None }
     }
 
     fn dir_of_click(&self, x: f32, y: f32) -> Option<u8> {
@@ -424,6 +436,105 @@ impl GemsGame {
         }
         Act::Move(Mv::Slide(d))
     }
+
+    /// Cells between two cells on a straight or diagonal line.
+    fn dist(&self, a: usize, b: usize) -> usize {
+        (a % self.w).abs_diff(b % self.w).max((a / self.w).abs_diff(b / self.w))
+    }
+
+    /// Draws the board, with the last move `t` of the way done if `t` is given.
+    fn paint(&self, view: &View, theme: &Theme, canvas: &mut Canvas, t: Option<f32>) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, s) = view.cells(w, h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        canvas.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, theme.cell);
+        let centre = |i: usize| ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+        let (mut bx, mut by) = centre(self.ball);
+        // A mine is hit on arrival, not on the way.
+        let mut ball_col = if self.dead { theme.err } else { theme.accent };
+        if s > 1 {
+            let sf = s as f32;
+            for y in (y0..y1).step_by(s) {
+                for x in (x0..x1).step_by(s) {
+                    let col = match self.cells[y * w + x] {
+                        WALL => theme.ink,
+                        GEM => theme.good,
+                        _ => continue,
+                    };
+                    canvas.rect(x as f32, y as f32, sf.min((w - x) as f32), sf.min((h - y) as f32), col);
+                }
+            }
+            canvas.disc(bx, by, (4.0 / view.scale).max(0.4), ball_col);
+            canvas.frame(theme, w, h);
+            return;
+        }
+        // The run in motion, its length and how far along it the ball is.
+        let moving = self.run.as_ref().zip(t.filter(|&t| t < 1.0)).map(|(run, t)| {
+            let len = self.dist(run.from, self.ball);
+            let t = t.max(0.0);
+            (run, len, t, t * len as f32)
+        });
+        // Gems that come back appear once the ball has passed them.
+        let hidden = |q: usize| {
+            moving.is_some_and(|(run, len, _, at)| {
+                let k = self.dist(run.from, q);
+                // On the path: the two distances add up and the directions agree.
+                let offset = |a: usize, b: usize| {
+                    let (ax, ay) = centre(a);
+                    let (bx, by) = centre(b);
+                    (bx - ax, by - ay)
+                };
+                let ((px, py), (qx, qy)) = (offset(run.from, self.ball), offset(run.from, q));
+                k <= len && k + self.dist(q, self.ball) == len && px * qy == py * qx && k as f32 >= at
+            })
+        };
+        canvas.grid(view, theme, w, h, 0, 0);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (fx, fy) = (x as f32, y as f32);
+                let (cx, cy) = (fx + 0.5, fy + 0.5);
+                match self.cells[y * w + x] {
+                    WALL => canvas.rect(fx, fy, 1.0, 1.0, theme.ink),
+                    STOP => canvas.ring(cx, cy, 0.3, 0.07, theme.ink_soft),
+                    MINE => {
+                        canvas.disc(cx, cy, 0.22, theme.err);
+                        let (a, b) = (0.36, 0.26);
+                        canvas.line(cx - a, cy, cx + a, cy, 0.07, theme.err);
+                        canvas.line(cx, cy - a, cx, cy + a, 0.07, theme.err);
+                        canvas.line(cx - b, cy - b, cx + b, cy + b, 0.07, theme.err);
+                        canvas.line(cx - b, cy + b, cx + b, cy - b, 0.07, theme.err);
+                    }
+                    GEM if !hidden(y * w + x) => gem(canvas, theme, cx, cy),
+                    _ => {}
+                }
+            }
+        }
+        if let Some((run, _, t, at)) = moving {
+            // Collected gems stay until the ball reaches them.
+            for &q in &run.gone {
+                let q = q as usize;
+                if self.dist(run.from, q) as f32 > at && (x0..x1).contains(&(q % w)) && (y0..y1).contains(&(q / w)) {
+                    let (cx, cy) = centre(q);
+                    gem(canvas, theme, cx, cy);
+                }
+            }
+            let (ax, ay) = centre(run.from);
+            (bx, by) = (ax + (bx - ax) * t, ay + (by - ay) * t);
+            ball_col = theme.accent;
+        }
+        canvas.disc(bx, by, 0.32, ball_col);
+        canvas.frame(theme, w, h);
+    }
+}
+
+fn gem(canvas: &mut Canvas, theme: &Theme, cx: f32, cy: f32) {
+    let r = 0.22;
+    for (ax, ay, bx, by) in [(0.0, -r, r, 0.0), (r, 0.0, 0.0, r), (0.0, r, -r, 0.0), (-r, 0.0, 0.0, -r)] {
+        canvas.line(cx + ax, cy + ay, cx + bx, cy + by, 0.08, theme.good);
+    }
+    canvas.disc(cx, cy, 0.07, theme.good);
 }
 
 impl Rules for GemsGame {
@@ -475,6 +586,7 @@ impl Rules for GemsGame {
                 self.ball = end;
                 self.dead = mine;
                 self.moves += 1;
+                self.run = Some(Run { from: old, gone: picked.clone() });
                 Mv::Set { pos: old as u32, dead: false, put: picked, take: Vec::new(), dmoves: -1 }
             }
             Mv::Set { pos, dead, put, take, dmoves } => {
@@ -489,6 +601,8 @@ impl Rules for GemsGame {
                 self.ball = pos as usize;
                 self.dead = dead;
                 self.moves = (self.moves as i64 + dmoves as i64) as u32;
+                // Only a slide taken back or redone counts a move; solving does not.
+                self.run = (dmoves != 0).then(|| Run { from: old, gone: take.clone() });
                 Mv::Set { pos: old as u32, dead: old_dead, put: take, take: put, dmoves: -dmoves }
             }
         }
@@ -505,61 +619,15 @@ impl Rules for GemsGame {
     }
 
     fn draw(&self, view: &View, theme: &Theme, canvas: &mut Canvas) {
-        let (w, h) = (self.w, self.h);
-        let (x0, y0, x1, y1, s) = view.cells(w, h);
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        canvas.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, theme.cell);
-        let (bx, by) = ((self.ball % w) as f32 + 0.5, (self.ball / w) as f32 + 0.5);
-        let ball_col = if self.dead { theme.err } else { theme.accent };
-        if s > 1 {
-            let sf = s as f32;
-            for y in (y0..y1).step_by(s) {
-                for x in (x0..x1).step_by(s) {
-                    let col = match self.cells[y * w + x] {
-                        WALL => theme.ink,
-                        GEM => theme.good,
-                        _ => continue,
-                    };
-                    canvas.rect(x as f32, y as f32, sf.min((w - x) as f32), sf.min((h - y) as f32), col);
-                }
-            }
-            canvas.disc(bx, by, (4.0 / view.scale).max(0.4), ball_col);
-            canvas.frame(theme, w, h);
-            return;
-        }
-        canvas.grid(view, theme, w, h, 0, 0);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let (fx, fy) = (x as f32, y as f32);
-                let (cx, cy) = (fx + 0.5, fy + 0.5);
-                match self.cells[y * w + x] {
-                    WALL => canvas.rect(fx, fy, 1.0, 1.0, theme.ink),
-                    STOP => canvas.ring(cx, cy, 0.3, 0.07, theme.ink_soft),
-                    MINE => {
-                        canvas.disc(cx, cy, 0.22, theme.err);
-                        let (a, b) = (0.36, 0.26);
-                        canvas.line(cx - a, cy, cx + a, cy, 0.07, theme.err);
-                        canvas.line(cx, cy - a, cx, cy + a, 0.07, theme.err);
-                        canvas.line(cx - b, cy - b, cx + b, cy + b, 0.07, theme.err);
-                        canvas.line(cx - b, cy + b, cx + b, cy - b, 0.07, theme.err);
-                    }
-                    GEM => {
-                        let r = 0.22;
-                        for (ax, ay, bx2, by2) in
-                            [(0.0, -r, r, 0.0), (r, 0.0, 0.0, r), (0.0, r, -r, 0.0), (-r, 0.0, 0.0, -r)]
-                        {
-                            canvas.line(cx + ax, cy + ay, cx + bx2, cy + by2, 0.08, theme.good);
-                        }
-                        canvas.disc(cx, cy, 0.07, theme.good);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        canvas.disc(bx, by, 0.32, ball_col);
-        canvas.frame(theme, w, h);
+        self.paint(view, theme, canvas, None);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        self.run.as_ref().map_or(0, |r| (60 + 20 * self.dist(r.from, self.ball) as u32).min(200))
+    }
+
+    fn draw_anim(&self, view: &View, theme: &Theme, canvas: &mut Canvas, t: f32) {
+        self.paint(view, theme, canvas, Some(t));
     }
 
     fn status(&self) -> String {
@@ -685,6 +753,37 @@ mod tests {
         assert_eq!(g.dir_of_click(bx + 0.2, by - 2.0), Some(1));
         assert_eq!(g.dir_of_click(bx + 2.0, by + 1.5), Some(7));
         assert_eq!(g.dir_of_click(bx + 0.1, by), None);
+    }
+
+    #[test]
+    fn moves_are_animated() {
+        let view = View { x0: 0.0, y0: 0.0, x1: 7.0, y1: 5.0, scale: 40.0 };
+        let shot = |g: &GemsGame, t: Option<f32>| {
+            let mut c = Canvas::default();
+            match t {
+                Some(t) => g.draw_anim(&view, &Theme::LIGHT, &mut c, t),
+                None => g.draw(&view, &Theme::LIGHT, &mut c),
+            }
+            c.cmds
+        };
+        let mut g = board(&["#######", "#@.*..#", "#.....#", "#.....#", "#######"]);
+        assert_eq!(g.anim_ms(), 0);
+        let check = |g: &GemsGame| {
+            assert_eq!(g.anim_ms(), 140);
+            assert_ne!(shot(g, Some(0.5)), shot(g, None));
+            assert_eq!(shot(g, Some(1.0)), shot(g, None));
+        };
+        let inv = press(&mut g, '6').unwrap();
+        check(&g);
+        let redo = g.apply(inv);
+        check(&g);
+        g.apply(redo);
+        check(&g);
+        let solve = g.solve_move();
+        let back = g.apply(solve);
+        assert_eq!(g.anim_ms(), 0);
+        g.apply(back);
+        assert_eq!(g.anim_ms(), 0);
     }
 
     #[test]
