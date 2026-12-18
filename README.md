@@ -14,6 +14,11 @@ rather than stored. It shares no code with it. What is different here:
   and so on.
 - **Undo forgets nothing.** A move made after an undo starts a branch; the
   undo tree (the button beside Redo) shows every branch and goes to any move.
+- **Your records.** Records (key p) keeps, on your device, what you solved of
+  each puzzle: how many, the largest, the hardest, your best time.
+- **Room for the board.** Full screen (Shift+F) leaves only the board and the
+  puzzle's own tools; a phone gets one row of controls; the page installs as
+  an app.
 - **The browser does the work.** The engine is Rust compiled to WebAssembly;
   generation runs in a worker thread on the player's machine. The server is
   a static host that fits in a few megabytes of memory.

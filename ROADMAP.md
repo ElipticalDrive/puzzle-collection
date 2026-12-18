@@ -68,6 +68,10 @@ had. Puzzles are listed under the common name of their genre.
 - Tube Sort
 - Yajilin
 - Ripple Effect
+- Records: the player's own history per puzzle (solved count, largest, hardest, best time),
+  kept on the device; a board of all players waits for a server.
+- Full screen, one row of controls on phones, an installable app (web manifest).
+- Planar Untangle takes a press from 1 unit off a point; number icons show three cells.
 
 ## Next
 

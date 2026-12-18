@@ -535,10 +535,11 @@ async def carried_out(board):
         """How far right of its fitted place the still point is, in window pixels."""
         await board.settle()
         x, y = await board.at(*still)
-        # A column that has the colour 4 px above and below too is in a point: the carried lines are thin.
+        # A column that has the colour 3 px above and below too is in a point (9 px across, so 4 px is its
+        # very rim and a bar a row taller loses it): the carried lines are thin and slanted.
         return await board.page.js(f"""(() => {{
             const c = {CANVAS}, r = c.getBoundingClientRect(), k = c.width / r.width;
-            const rows = [-4, 0, 4].map((d) => c.getContext('2d').getImageData(0, ({y - top} + d) * k, c.width, 1).data);
+            const rows = [-3, 0, 3].map((d) => c.getContext('2d').getImageData(0, ({y - top} + d) * k, c.width, 1).data);
             const has = (i) => rows.every((row) => (row[4 * i] << 16 | row[4 * i + 1] << 8 | row[4 * i + 2]) === {accent});
             let a = 0;
             while (a < c.width && !has(a)) a++;

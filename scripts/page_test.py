@@ -9,7 +9,7 @@ view and leaves the page (page_moves.py), printing a line for each part that hol
 failed load, a `console.error` (of the page or its worker), or a puzzle that does not come on
 screen; each is printed with the puzzle it happened on and, where known, file and line.
 Needs the `websockets` module. Exit code 0: all held."""
-import asyncio, json, sys, tempfile, time
+import asyncio, json, os, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -111,7 +111,10 @@ async def run(browser, site):
         await asyncio.sleep(1)  # what is still under way: saves, icons
         await page.js(SETTLED)
         board = page_moves.Board(page, site, opened, SETTLED)
+        only = os.environ.get('EFPC_PARTS')  # a comma list of parts to run alone, while looking for a failure
         for name, part in page_moves.PARTS:
+            if only and name not in only.split(','):
+                continue
             showing, before = name, len(problems)
             try:
                 line = await part(board)
