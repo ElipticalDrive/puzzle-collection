@@ -29,7 +29,7 @@ use crate::{
 
 pub struct Tracks;
 
-const MIN_SIDE: usize = 4;
+const MIN_SIDE: usize = 3;
 const MAX_SIDE: usize = 1000;
 /// Up to this many cells, given pieces the solver can do without are removed.
 const PRUNE_LIMIT: usize = 2500;

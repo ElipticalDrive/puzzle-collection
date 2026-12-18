@@ -36,8 +36,8 @@ const NONE: u32 = u32::MAX;
 
 static DIFF: [&str; 2] = ["easy", "hard"];
 static SPEC: [ParamSpec; 3] = [
-    ParamSpec::int("w", "Width", 4, MAX_SIDE as i64, 8),
-    ParamSpec::int("h", "Height", 4, MAX_SIDE as i64, 8),
+    ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 8),
+    ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 8),
     ParamSpec::choice("diff", "Difficulty", &DIFF, 0),
 ];
 
@@ -85,8 +85,8 @@ impl Puzzle for Tents {
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
         let mut r = Reader::new(desc);
-        let w = r.range(4, MAX_SIDE)?;
-        let h = r.range(4, MAX_SIDE)?;
+        let w = r.range(3, MAX_SIDE)?;
+        let h = r.range(3, MAX_SIDE)?;
         let bytes = (w * h).div_ceil(8);
         let tree = unpack(r.take(bytes)?, w * h);
         let sol = unpack(r.take(bytes)?, w * h);

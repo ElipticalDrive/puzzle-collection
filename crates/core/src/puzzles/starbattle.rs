@@ -22,7 +22,7 @@ use crate::{
 pub struct StarBattle;
 
 const MIN_N: usize = 4;
-const MAX_N: usize = 200;
+const MAX_N: usize = 1000;
 const MAX_K: usize = 4;
 
 /// Largest side, per `k`, whose boards are proven to have one solution
@@ -299,7 +299,7 @@ fn join(near: &[Vec<u32>], k: usize, rng: &mut Rng) -> Option<Vec<u32>> {
     let mut todo: Vec<u32> = (0..m as u32).collect();
     rng.shuffle(&mut todo);
     let room = |group: &[u32], v: u32| near[v as usize].iter().filter(|&&u| group[u as usize] == FREE).count();
-    let mut steps = 40 * m + 200;
+    let mut steps = if m > 800 { 1000 } else { 40 } * m + 200;
     while let Some(v) = todo.pop() {
         if group[v as usize] != FREE {
             continue;

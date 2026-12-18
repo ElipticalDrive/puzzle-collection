@@ -36,8 +36,8 @@ use crate::{
 
 pub struct Yajilin;
 
-const MIN_SIDE: usize = 4;
-const MAX_SIDE: usize = 600;
+const MIN_SIDE: usize = 3;
+const MAX_SIDE: usize = 1000;
 /// Up to this many cells the answer is proven unique.
 const SOLVE_LIMIT: usize = 1600;
 /// Look-ahead work per proof, in solver steps per cell.
