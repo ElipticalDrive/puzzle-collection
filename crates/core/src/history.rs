@@ -28,22 +28,25 @@ pub const LABEL: usize = 32;
 
 /// A move's words and how many moves of its stroke follow it, in at most
 /// [`LABEL`] characters. What fits is left as it is. Else, one after another
-/// until it does: "and 12 more" becomes "+12"; the second of a pair of cells
-/// keeps only the column or row that differs, then goes; some words go or give
-/// way to shorter ones; the end is cut off behind an ellipsis.
+/// until it does: "and 12 more" becomes "+12"; a count from 10000 on is given
+/// in thousands ("+12k") or millions; the second of a pair of cells keeps only
+/// the column or row that differs, then goes; "at" goes; the count goes; the
+/// end is cut off behind an ellipsis. No other word changes.
 pub fn fit(text: &str, more: u64) -> String {
     let fits = |s: &str| s.chars().count() <= LABEL;
     let full = if more == 0 { text.to_string() } else { format!("{text} and {more} more") };
     if fits(&full) {
         return full;
     }
-    let tail = match more {
-        0 => String::new(),
-        1..1_000_000 => format!(" +{more}"),
+    let tail = if more == 0 { String::new() } else { format!(" +{more}") };
+    let brief = match more {
+        0..10_000 => tail.clone(),
+        10_000..1_000_000 => format!(" +{}k", more / 1000),
         _ => format!(" +{}M", more / 1_000_000),
     };
+    let fits_with = |head: &str, count: &str| fits(&format!("{head}{count}"));
     let mut head = text.to_string();
-    if !fits(&format!("{head}{tail}"))
+    if !fits_with(&head, &brief)
         && let Some((joint, second, end)) = second_cell(&head)
     {
         let (first_row, first_col) = cell_before(&head[..joint]);
@@ -57,28 +60,22 @@ pub fn fit(text: &str, more: u64) -> String {
         };
         let short = part.map(|p| format!("{}{p}{}", &head[..second], &head[end..]));
         head = match short {
-            Some(short) if fits(&format!("{short}{tail}")) => short,
+            Some(short) if fits_with(&short, &brief) => short,
             _ => format!("{}{}", &head[..joint], &head[end..]),
         };
     }
-    let shorter = [
-        (" at ", " "),
-        (" of ", " "),
-        (" from ", " "),
-        (" taken ", " "),
-        (" removed", " cut"),
-        (" empty above ", " dry over "),
-        (" filled ", " "),
-    ];
-    for (word, short) in shorter {
-        if !fits(&format!("{head}{tail}")) {
-            head = head.replacen(word, short, 1);
-        }
+    if !fits_with(&head, &brief) {
+        head = head.replacen(" at ", " ", 1);
     }
-    if !fits(&format!("{head}{tail}")) {
-        head = head.chars().take(LABEL - 1 - tail.len()).collect::<String>() + "…";
+    if fits_with(&head, &tail) {
+        head + &tail
+    } else if fits_with(&head, &brief) {
+        head + &brief
+    } else if fits(&head) {
+        head
+    } else {
+        head.chars().take(LABEL - 1 - brief.len()).collect::<String>() + "…" + &brief
     }
-    head + &tail
 }
 
 /// The length of the cell ("r3c14") that `text` starts with.
