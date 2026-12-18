@@ -83,6 +83,11 @@ impl Cursor {
         if std::mem::replace(&mut self.at, to) == to { Keyed::Nothing } else { Keyed::Moved }
     }
 
+    /// Put it on a cell, for a puzzle whose arrows do not go cell by cell.
+    pub(crate) fn go(&mut self, to: usize) {
+        self.at = to;
+    }
+
     /// The pointer was pressed, on `cell` if on any: the cursor hides, and the
     /// next key shows it there. Returns whether it was shown, for
     /// [`crate::Act::or_redraw`].

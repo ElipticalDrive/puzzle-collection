@@ -299,7 +299,10 @@ impl Play {
                 TOOL => self.set_tool(r.range(0, u32::MAX as usize).map_err(|_| CORRUPT)?),
                 KEY | OLD_KEY => {
                     let code = r.range(0, u32::MAX as usize).map_err(|_| CORRUPT)?;
-                    if op == KEY || TOOK_OLD_KEYS.contains(&self.id.as_str()) {
+                    // Map Coloring took digits then, and takes a cursor's keys now.
+                    let took = TOOK_OLD_KEYS.contains(&self.id.as_str())
+                        && (self.id != "map" || char::from_u32(code as u32).is_some_and(|c| c.is_ascii_digit()));
+                    if op == KEY || took {
                         self.input(&Input::Key(code as u32));
                     }
                 }
@@ -405,7 +408,7 @@ mod tests {
     #[test]
     fn keys_ignored_when_they_were_pressed_stay_ignored() {
         // As written when Lights Off took no keys: a press, then arrows and Enter.
-        for (id, acts) in [("lights", false), ("flood", true)] {
+        for (id, acts) in [("lights", false), ("map", false), ("flood", true)] {
             let desc = generate(id, "", "old").unwrap();
             let mut play = Play::new(id, "", "old", &desc).unwrap();
             play.input(&Input::Down { x: 0.5, y: 0.5, button: Button::Left });

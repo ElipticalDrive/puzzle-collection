@@ -335,6 +335,7 @@ const WITH_CURSOR: &[&str] = &[
     "lights",
     "lits",
     "magnets",
+    "map",
     "masyu",
     "mines",
     "mosaic",

@@ -27,7 +27,8 @@
 use crate::draw::colour as colour_of;
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, Tool, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    Tool, View, Writer, key,
 };
 
 pub struct Map;
@@ -69,7 +70,10 @@ impl Puzzle for Map {
          the regions you pass; drag from an empty one to clear them. Dotted regions are given and cannot change. \
          With 3 or 4 colours there is exactly one solution; with more, any proper colouring wins. \
          The map can always be coloured with the colours offered, but need not use them all. \
-         With more than 12 colours a coloured region also shows its colour's number, if you zoom in enough."
+         With more than 12 colours a coloured region also shows its colour's number, if you zoom in enough. \
+         Keys: the arrows move the cursor to the next region that way (or to the board's edge), and W, A, S, D \
+         move it one cell; the region under it is outlined. Enter clicks that region, X or Backspace clears it. \
+         [ and ] reach every colour, 0 chooses the eraser."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -145,8 +149,9 @@ impl Puzzle for Map {
             }
         }
         let col: Vec<u8> = sol.iter().zip(&clue).map(|(&s, &given)| if given { s } else { 0 }).collect();
+        let cursor = Cursor::new(w, h);
         let mut game =
-            MapGame { w, h, c, cells, adj, clue, sol, col, rep, conflicts: 0, blank: 0, tool: 0, press: None };
+            MapGame { w, h, c, cells, adj, clue, sol, col, rep, conflicts: 0, blank: 0, tool: 0, press: None, cursor };
         game.recount();
         Ok(Session::boxed(game))
     }
@@ -472,6 +477,7 @@ struct MapGame {
     tool: usize,
     /// The button held on the board.
     press: Option<Press>,
+    cursor: Cursor,
 }
 
 struct Press {
@@ -559,6 +565,105 @@ impl MapGame {
         self.set(r, if clear { 0 } else { chosen })
     }
 
+    /// An arrow key with the cursor shown on cell `from`: to the first cell of
+    /// another region that way, or to the board's edge where there is none.
+    fn jump(&mut self, from: usize, code: u32) -> Act<MapMove> {
+        let (x, y) = (from % self.w, from / self.w);
+        let (cells_left, step) = match code {
+            key::LEFT => (x, -1),
+            key::RIGHT => (self.w - 1 - x, 1),
+            key::UP => (y, -(self.w as isize)),
+            _ => (self.h - 1 - y, self.w as isize),
+        };
+        let mut to = from;
+        for _ in 0..cells_left {
+            to = to.wrapping_add_signed(step);
+            if self.cells[to] != self.cells[from] {
+                break;
+            }
+        }
+        if to == from {
+            return Act::None;
+        }
+        self.cursor.go(to);
+        Act::Redraw
+    }
+
+    fn key(&mut self, k: u32) -> Act<MapMove> {
+        // W, A, S, D step one cell, so that every region can be reached.
+        let step = match char::from_u32(k).map(|ch| ch.to_ascii_lowercase()) {
+            Some('a') => Some(key::LEFT),
+            Some('w') => Some(key::UP),
+            Some('d') => Some(key::RIGHT),
+            Some('s') => Some(key::DOWN),
+            _ => None,
+        };
+        if let Some(code) = step {
+            return if self.cursor.key(code) == Keyed::Moved { Act::Redraw } else { Act::None };
+        }
+        if let Some(i) = self.cursor.cell() {
+            if (key::LEFT..=key::DOWN).contains(&k) {
+                return self.jump(i, k);
+            }
+            if k == key::BACKSPACE {
+                return self.set(self.cells[i], 0);
+            }
+        }
+        // While hidden, Backspace only shows the cursor, as X does.
+        match self.cursor.key(if k == key::BACKSPACE { 'x' as u32 } else { k }) {
+            Keyed::Press(i, Button::Right) => self.set(self.cells[i], 0),
+            Keyed::Press(i, _) => self.click(self.cells[i]),
+            Keyed::Moved => Act::Redraw,
+            Keyed::Nothing => {
+                self.tool = match char::from_u32(k).and_then(|ch| ch.to_digit(10)) {
+                    Some(0) => self.c,
+                    Some(d) if d as usize <= self.c => d as usize - 1,
+                    _ => return Act::None,
+                };
+                Act::Redraw
+            }
+        }
+    }
+
+    /// The border of the region under the cursor, inside it, in two colours so
+    /// that one differs from its fill. Only the cells in view are looked at.
+    fn outline(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, s) = v.cells(w, h);
+        let Some(at) = self.cursor.cell() else { return };
+        if s != 1 {
+            return;
+        }
+        let region = self.cells[at];
+        let width = c.tiny(v).map_or(0.16, |px| 3.0 / px);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                if self.cells[i] != region {
+                    continue;
+                }
+                let (fx, fy) = (x as f32, y as f32);
+                let other = |j: usize| self.cells[j] != region;
+                for (nth, colour) in [t.accent, t.cell].into_iter().enumerate() {
+                    let d = width * [0.5, 1.375][nth];
+                    let width = if nth == 0 { width } else { width * 0.75 };
+                    if y == 0 || other(i - w) {
+                        c.line(fx, fy + d, fx + 1.0, fy + d, width, colour);
+                    }
+                    if y + 1 == h || other(i + w) {
+                        c.line(fx, fy + 1.0 - d, fx + 1.0, fy + 1.0 - d, width, colour);
+                    }
+                    if x == 0 || other(i - 1) {
+                        c.line(fx + d, fy, fx + d, fy + 1.0, width, colour);
+                    }
+                    if x + 1 == w || other(i + 1) {
+                        c.line(fx + 1.0 - d, fy, fx + 1.0 - d, fy + 1.0, width, colour);
+                    }
+                }
+            }
+        }
+    }
+
     /// Colour one region, keeping the counts; returns the colour it had.
     fn recolour(&mut self, r: u32, k: u8) -> u8 {
         let old = self.col[r as usize];
@@ -597,16 +702,17 @@ impl Rules for MapGame {
         match *input {
             Input::Down { x, y, button } => {
                 self.press = None;
-                let Some(r) = self.region_at(x, y) else { return Act::None };
+                let hidden = self.cursor.pointer(cell_at(x, y, self.w, self.h));
+                let Some(r) = self.region_at(x, y) else { return Act::None.or_redraw(hidden) };
                 if button == Button::Middle {
-                    return Act::None;
+                    return Act::None.or_redraw(hidden);
                 }
                 let left = button == Button::Left;
                 let colour = if left { self.col[r as usize] } else { 0 };
                 self.press = Some(Press { button, region: r, colour, last: (x, y), click: left });
                 // The right button clears at once; the left one waits to see
                 // whether this is a click or a drag.
-                if left { Act::None } else { self.set(r, 0) }
+                if left { Act::None.or_redraw(hidden) } else { self.set(r, 0).or_redraw(hidden) }
             }
             Input::Drag { x, y, button } if self.press.as_ref().is_some_and(|p| p.button == button) => {
                 self.drag_to(x, y)
@@ -615,15 +721,7 @@ impl Rules for MapGame {
                 Some(p) if p.click && self.region_at(x, y) == Some(p.region) => self.click(p.region),
                 _ => Act::None,
             },
-            Input::Key(k) => {
-                let tool = match char::from_u32(k).and_then(|ch| ch.to_digit(10)) {
-                    Some(0) => self.c,
-                    Some(d) if d as usize <= self.c => d as usize - 1,
-                    _ => return Act::None,
-                };
-                self.tool = tool;
-                Act::Redraw
-            }
+            Input::Key(k) => self.key(k),
             _ => Act::None,
         }
     }
@@ -760,6 +858,8 @@ impl Rules for MapGame {
             }
         }
         c.frame(t, w, h);
+        self.outline(v, t, c);
+        self.cursor.draw(v, t, c);
     }
 }
 
@@ -989,5 +1089,88 @@ mod tests {
         let saved = play.save();
         let again = Saved::parse(&saved).unwrap().resume(&desc).unwrap();
         assert_eq!(colours(again.game()), [1, 1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn a_map_is_won_by_keys_alone_and_replayed() {
+        let params = "w=30,h=20,n=60,c=5";
+        let desc = crate::generate("map", params, "keys").unwrap();
+        let mut play = Play::new("map", params, "keys", &desc).unwrap();
+        let mut reader = Reader::new(&desc);
+        for _ in 0..3 {
+            reader.range(0, 100).unwrap();
+        }
+        let n = reader.range(1, 600).unwrap();
+        let mut cells = Vec::new();
+        while cells.len() < 600 {
+            let id = reader.range(0, n - 1).unwrap();
+            let run = reader.range(1, 600).unwrap();
+            cells.resize(cells.len() + run, id);
+        }
+        let sol = &desc[desc.len() - n..];
+        let key = |play: &mut Play, k: u32| play.input(&Input::Key(k));
+        assert!(key(&mut play, 'd' as u32));
+        let (mut x, mut y) = (0, 0);
+        for (r, &s) in sol.iter().enumerate() {
+            let i = cells.iter().position(|&id| id == r).unwrap();
+            let (tx, ty) = (i % 30, i / 30);
+            while x != tx {
+                assert!(key(&mut play, if tx > x { 'd' } else { 'a' } as u32));
+                x = if tx > x { x + 1 } else { x - 1 };
+            }
+            while y != ty {
+                assert!(key(&mut play, if ty > y { 's' } else { 'w' } as u32));
+                y = if ty > y { y + 1 } else { y - 1 };
+            }
+            if s & 0x80 != 0 {
+                // A given region: neither key changes it.
+                let moves = play.game().epoch();
+                for k in [key::ENTER, 'x' as u32, key::BACKSPACE] {
+                    assert!(!key(&mut play, k), "region {r} is given");
+                }
+                assert_eq!(play.game().epoch(), moves);
+            } else {
+                key(&mut play, '0' as u32 + s as u32);
+                assert!(key(&mut play, key::ENTER));
+            }
+        }
+        assert!(sol.iter().any(|s| s & 0x80 != 0));
+        assert!(play.game().solved());
+        let back = Saved::parse(&play.save()).unwrap().resume(&desc).unwrap();
+        assert!(back.game().solved());
+        assert_eq!(back.save(), play.save());
+    }
+
+    #[test]
+    fn an_arrow_leaves_a_large_region_in_one_press() {
+        // One row of 3000: 2999 cells of one region, then one of another.
+        let mut out = Writer::new();
+        for v in [3000, 2, 4, 2, 0, 2999, 1, 1, 0, 2999, 1, 1] {
+            out.var(v);
+        }
+        out.u8(1);
+        out.u8(2);
+        let mut game = Map.load(&out.0).unwrap();
+        let shown = |game: &dyn Game| {
+            let mut c = Canvas::default();
+            game.draw(&View { x0: 0.0, y0: 0.0, x1: 3000.0, y1: 2.0, scale: 20.0 }, &Theme::LIGHT, &mut c);
+            c.cmds
+        };
+        let press = |game: &mut dyn Game, k: u32| game.input(&Input::Key(k));
+        assert!(press(game.as_mut(), key::RIGHT));
+        assert!(press(game.as_mut(), key::RIGHT));
+        assert!(press(game.as_mut(), key::ENTER));
+        assert_eq!(game.status(), "1 of 2 regions coloured");
+        // In the other region now: nothing further that way.
+        assert!(!press(game.as_mut(), key::RIGHT));
+        let there = shown(game.as_ref());
+        assert!(press(game.as_mut(), key::LEFT));
+        assert_ne!(shown(game.as_ref()), there);
+        // To the edge of the same region where there is no other.
+        assert!(press(game.as_mut(), key::LEFT));
+        assert!(!press(game.as_mut(), key::LEFT));
+        assert!(press(game.as_mut(), key::RIGHT));
+        assert!(press(game.as_mut(), key::BACKSPACE));
+        assert_eq!(game.status(), "0 of 2 regions coloured");
     }
 }
