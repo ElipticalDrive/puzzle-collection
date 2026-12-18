@@ -867,6 +867,18 @@ impl Rules for MagGame {
         }
     }
 
+    fn label(&self, mv: &MagMove) -> Option<String> {
+        let MagMove::Set(i, s) = *mv else { return None };
+        let at = |i: usize| format!("r{}c{}", i / self.t.w + 1, i % self.t.w + 1);
+        let what = match s {
+            1 => "+",
+            2 => "-",
+            3 => "blank",
+            _ => "cleared",
+        };
+        Some(format!("{} {what}", at(i as usize)))
+    }
+
     fn apply(&mut self, mv: MagMove) -> MagMove {
         match mv {
             MagMove::Set(a, s) => {

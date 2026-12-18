@@ -1041,6 +1041,17 @@ impl Rules for LitsGame {
         }
     }
 
+    fn label(&self, mv: &LitsMove) -> Option<String> {
+        let LitsMove::Set(i, s) = *mv else { return None };
+        let at = |i: usize| format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+        let what = match s {
+            1 => "shaded",
+            2 => "dot",
+            _ => "cleared",
+        };
+        Some(format!("{} {what}", at(i as usize)))
+    }
+
     fn apply(&mut self, mv: LitsMove) -> LitsMove {
         match mv {
             LitsMove::Set(i, s) => {

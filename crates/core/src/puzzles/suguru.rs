@@ -806,6 +806,15 @@ impl Rules for SuguruGame {
         }
     }
 
+    fn label(&self, mv: &Mv) -> Option<String> {
+        let Mv::Set(i, v, _) = *mv else { return None };
+        let at = |i: usize| format!("r{}c{}", i / self.layout.w + 1, i % self.layout.w + 1);
+        Some(match v {
+            0 => format!("{} cleared", at(i as usize)),
+            _ => format!("{} = {v}", at(i as usize)),
+        })
+    }
+
     fn apply(&mut self, mv: Mv) -> Mv {
         // Inverses carry no selection, so undoing leaves none behind.
         match mv {

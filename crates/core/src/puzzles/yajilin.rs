@@ -1651,6 +1651,31 @@ impl Rules for YajilinGame {
         }
     }
 
+    fn label(&self, mv: &YajilinMove) -> Option<String> {
+        // Shading a cell clears its lines first: the cell, last, says it all.
+        let &(id, v) = mv.last()?;
+        let (id, n, w) = (id as usize, self.w * self.h, self.w);
+        let at = |i: usize| format!("r{}c{}", i / w + 1, i % w + 1);
+        if id >= 2 * n {
+            let what = match v {
+                1 => "shaded",
+                2 => "dot",
+                _ => "cleared",
+            };
+            return Some(format!("{} {what}", at(id - 2 * n)));
+        }
+        if mv.len() > 1 {
+            return Some(format!("{} edges changed", mv.len()));
+        }
+        let what = match v {
+            YES => "line",
+            NO => "cross",
+            _ => "clear",
+        };
+        let (a, b) = ends(w, id);
+        Some(format!("{what} {}-{}", at(a), at(b)))
+    }
+
     fn apply(&mut self, mv: YajilinMove) -> YajilinMove {
         let n = self.n();
         let mut inverse = Vec::with_capacity(mv.len());

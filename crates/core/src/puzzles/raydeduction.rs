@@ -417,6 +417,30 @@ impl Rules for RayGame {
         }
     }
 
+    fn label(&self, mv: &Mv) -> Option<String> {
+        let ray = |p: usize| {
+            let (w, h) = (self.w, self.h);
+            match p {
+                _ if p < w => format!("top {}", p + 1),
+                _ if p < 2 * w => format!("bottom {}", p - w + 1),
+                _ if p < 2 * w + h => format!("left {}", p - 2 * w + 1),
+                _ => format!("right {}", p.saturating_sub(2 * w + h) + 1),
+            }
+        };
+        let cell = |i: usize| format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+        match mv.kind {
+            Kind::None if mv.won => Some("marks checked: right".into()),
+            Kind::None => Some("marks checked: wrong".into()),
+            Kind::Fire { p, .. } if mv.err != NONE => Some(format!("check: ray {}", ray(p))),
+            Kind::Fire { p, fired: true, .. } => Some(format!("ray {} fired", ray(p))),
+            Kind::Fire { p, .. } => Some(format!("ray {} taken back", ray(p))),
+            Kind::Mark(i, 0) => Some(format!("{} cleared", cell(i))),
+            Kind::Mark(i, 1) => Some(format!("{} ball", cell(i))),
+            Kind::Mark(i, _) => Some(format!("{} locked", cell(i))),
+            Kind::Marks(_) => None,
+        }
+    }
+
     fn apply(&mut self, mv: Mv) -> Mv {
         let (old_err, old_won) = (self.err, self.won);
         let kind = match mv.kind {

@@ -431,6 +431,23 @@ impl Rules for SlidingGame {
         }
     }
 
+    fn label(&self, mv: &SlidingMove) -> Option<String> {
+        let SlidingMove::Gap(to, _) = *mv else { return None };
+        let (x, gx) = (to % self.w, self.gap % self.w);
+        let (y, gy) = (to / self.w, self.gap / self.w);
+        // The tiles move against the gap.
+        let (way, count) = match y == gy {
+            true if x > gx => ("left", x - gx),
+            true => ("right", gx - x),
+            false if y > gy => ("up", y - gy),
+            false => ("down", gy - y),
+        };
+        Some(match count {
+            1 => format!("tile {} {way}", self.tiles.get(to)?),
+            _ => format!("{count} tiles {way}"),
+        })
+    }
+
     fn apply(&mut self, mv: SlidingMove) -> SlidingMove {
         match mv {
             SlidingMove::Gap(to, forward) => {

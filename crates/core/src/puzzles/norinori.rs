@@ -869,6 +869,17 @@ impl Rules for NoriGame {
         }
     }
 
+    fn label(&self, mv: &NoriMove) -> Option<String> {
+        let NoriMove::Set(i, s) = *mv else { return None };
+        let at = |i: usize| format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+        let what = match s {
+            FILL => "shaded",
+            DOT => "dot",
+            _ => "cleared",
+        };
+        Some(format!("{} {what}", at(i)))
+    }
+
     fn apply(&mut self, mv: NoriMove) -> NoriMove {
         match mv {
             NoriMove::Set(i, v) => {

@@ -710,6 +710,21 @@ impl Rules for ThermoGame {
         }
     }
 
+    fn label(&self, mv: &ThermoMove) -> Option<String> {
+        let ThermoMove::Set { tube, level, cap } = *mv else { return None };
+        let t = tube as usize;
+        // A thermometer is named by its bulb.
+        let i = *self.tubes.cells.get(*self.tubes.start.get(t)? as usize)? as usize;
+        let at = format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+        Some(if level != *self.level.get(t)? {
+            format!("{at} filled to {level}")
+        } else if cap < self.tubes.size(t) {
+            format!("{at} empty above {cap}")
+        } else {
+            format!("{at} marks cleared")
+        })
+    }
+
     fn apply(&mut self, mv: ThermoMove) -> ThermoMove {
         match mv {
             ThermoMove::Set { tube, level, cap } => {

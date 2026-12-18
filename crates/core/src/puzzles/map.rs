@@ -1148,6 +1148,25 @@ impl Rules for MapGame {
         }
     }
 
+    fn label(&self, mv: &MapMove) -> Option<String> {
+        match mv {
+            MapMove::Set(r, k) => {
+                // The region is named by its first square.
+                let i = *self.rep.get(*r as usize)? as usize / self.grid.m;
+                let at = format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+                Some(match k {
+                    0 => format!("{at} cleared"),
+                    _ => format!("{at} colour {k}"),
+                })
+            }
+            MapMove::Paint(list) if list.iter().all(|&(_, k)| k == 0) => {
+                Some(format!("{} regions cleared", list.len()))
+            }
+            MapMove::Paint(list) => Some(format!("{} regions painted", list.len())),
+            MapMove::All(_) => None,
+        }
+    }
+
     fn apply(&mut self, mv: MapMove) -> MapMove {
         match mv {
             MapMove::Set(r, k) => MapMove::Set(r, self.recolour(r, k)),

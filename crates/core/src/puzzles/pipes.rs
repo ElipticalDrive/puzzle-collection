@@ -1031,6 +1031,16 @@ impl Rules for PipesGame {
         }
     }
 
+    fn label(&self, mv: &PipesMove) -> Option<String> {
+        let PipesMove::Turn(i, q) = *mv else { return None };
+        let way = match q & 3 {
+            1 => "right",
+            3 => "left",
+            _ => "twice",
+        };
+        Some(format!("r{}c{} turned {way}", i as usize / self.w + 1, i as usize % self.w + 1))
+    }
+
     fn apply(&mut self, mv: PipesMove) -> PipesMove {
         match mv {
             PipesMove::Turn(i, q) => {

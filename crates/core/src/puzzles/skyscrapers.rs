@@ -654,6 +654,15 @@ impl Rules for SkGame {
         }
     }
 
+    fn label(&self, mv: &SkMove) -> Option<String> {
+        let SkMove::Set(i, v) = *mv else { return None };
+        let at = |i: usize| format!("r{}c{}", i / self.n + 1, i % self.n + 1);
+        Some(match v {
+            0 => format!("{} cleared", at(i as usize)),
+            _ => format!("{} = {v}", at(i as usize)),
+        })
+    }
+
     fn apply(&mut self, mv: SkMove) -> SkMove {
         match mv {
             SkMove::Set(i, h) => {
