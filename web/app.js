@@ -12,8 +12,8 @@ let engine = null;
 let catalog = [];
 /** The game on screen: { puzzle, params, seed }. */
 let current = null;
-/** Canonical preset strings of the current puzzle, by index. */
-let presetParams = [];
+/** The game last asked for; the New puzzle menu falls back on it while nothing is on screen. */
+let wanted = null;
 
 // Camera: CSS pixels per world unit, and the world point at the canvas origin.
 const view = { scale: 32, ox: 0, oy: 0, fitScale: 32 };
@@ -59,6 +59,8 @@ function render() {
 
 function fit() {
   if (!current) return;
+  // The bars above may just have changed height: measure the stage as it is now.
+  resize();
   const [w, h] = engine.size();
   const cw = canvas.clientWidth;
   const ch = canvas.clientHeight;
@@ -83,6 +85,28 @@ function zoomAt(clientX, clientY, factor) {
   requestRender();
 }
 
+function zoomCentre(factor) {
+  const rect = canvas.getBoundingClientRect();
+  zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, factor);
+}
+
+/** Move the view by a fifth of itself, never so far that its centre leaves the board. */
+function panStep(dx, dy) {
+  const [w, h] = engine.size();
+  const vw = canvas.clientWidth / view.scale;
+  const vh = canvas.clientHeight / view.scale;
+  const step = (from, by, span, size) => Math.min(size, Math.max(0, from + span / 2 + by * span / 5)) - span / 2;
+  if (dx) view.ox = step(view.ox, dx, vw, w);
+  if (dy) view.oy = step(view.oy, dy, vh, h);
+  requestRender();
+}
+
+function wholeBoardVisible() {
+  const [w, h] = engine.size();
+  return view.ox <= 0 && view.oy <= 0
+    && view.ox + canvas.clientWidth / view.scale >= w && view.oy + canvas.clientHeight / view.scale >= h;
+}
+
 function resize() {
   const dpr = window.devicePixelRatio || 1;
   const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
@@ -102,6 +126,132 @@ function resize() {
   render();
 }
 
+// ------------------------------------------------------------- screenshot
+
+const SHOT = { scale: 48, side: 8192, area: 32e6, pad: 24, minWidth: 360, tile: 1024 };
+
+/** Split `text` at spaces so that each line fits `width` in the context's font. */
+function wrapText(c, text, width) {
+  const lines = [''];
+  for (const word of text.split(' ')) {
+    const last = lines[lines.length - 1];
+    const longer = last ? `${last} ${word}` : word;
+    if (!last || c.measureText(longer).width <= width) lines[lines.length - 1] = longer;
+    else lines.push(word);
+  }
+  return lines;
+}
+
+/** The whole board with a caption, on a canvas of its own: { canvas, scale }. */
+function renderWholeBoard() {
+  const dark = isDark();
+  const [w, h] = engine.size();
+  const style = getComputedStyle(document.documentElement);
+  const colour = (name) => style.getPropertyValue(name).trim();
+  const family = getComputedStyle(document.body).fontFamily;
+  const settings = describe(current).map(({ label, value }) => `${label} ${value}`.trim()).join(' · ');
+
+  const out = document.createElement('canvas');
+  const c = out.getContext('2d', { alpha: false });
+  const layOut = (scale) => {
+    const bw = Math.ceil(w * scale);
+    const bh = Math.ceil(h * scale);
+    const width = Math.max(bw + 2 * SHOT.pad, SHOT.minWidth);
+    const px = Math.round(Math.min(56, Math.max(15, width / 70)));
+    const rows = [];
+    let y = px;
+    const add = (text, size, weight, ink) => {
+      const font = `${weight} ${size}px ${family}`;
+      c.font = font;
+      for (const line of wrapText(c, text, width - 2 * SHOT.pad)) {
+        rows.push({ line, font, ink, y: y + size * 0.65 });
+        y += Math.round(size * 1.35);
+      }
+    };
+    add(current.puzzle.name, Math.round(px * 1.4), 650, '--ink');
+    add(settings, px, 500, '--ink');
+    add(`Seed ${current.seed}`, px, 400, '--ink-soft');
+    const top = y + Math.round(px * 0.8);
+    return { scale, bw, width, height: top + bh + 2 * SHOT.pad, top, rows };
+  };
+
+  // As large as allowed. The caption and margins do not shrink with the board, hence the loop.
+  let plan = layOut(SHOT.scale);
+  for (;;) {
+    const { width, height } = plan;
+    const k = Math.min(1, SHOT.side / width, SHOT.side / height, Math.sqrt(SHOT.area / (width * height)));
+    if (k === 1) break;
+    plan = layOut(plan.scale * k * 0.9995);
+  }
+
+  const { scale, width, height, top, rows } = plan;
+  out.width = width;
+  out.height = height;
+  c.fillStyle = css(engine.background(dark));
+  c.fillRect(0, 0, width, height);
+  const ox = Math.round((width - plan.bw) / 2);
+  const oy = top + SHOT.pad;
+
+  // A huge board is drawn in tiles, which bounds the engine's command buffer. Each tile sees a
+  // little more than it shows, for what reaches over from outside it.
+  const tiled = w * h > 400000;
+  const tw = tiled ? SHOT.tile : width;
+  const th = tiled ? SHOT.tile : height;
+  const extra = tiled ? Math.max(2, 4 / scale) : 0;
+  for (let y = top; y < height; y += th) {
+    for (let x = 0; x < width; x += tw) {
+      const x1 = Math.min(width, x + tw);
+      const y1 = Math.min(height, y + th);
+      c.save();
+      c.beginPath();
+      c.rect(x, y, x1 - x, y1 - y);
+      c.clip();
+      const { cmds, text } = engine.draw((x - ox) / scale - extra, (y - oy) / scale - extra,
+        (x1 - ox) / scale + extra, (y1 - oy) / scale + extra, scale, dark);
+      paint(c, cmds, text, scale, ox, oy);
+      c.restore();
+    }
+  }
+
+  c.fillStyle = colour('--panel');
+  c.fillRect(0, 0, width, top);
+  c.fillStyle = colour('--line');
+  c.fillRect(0, top - 1, width, 1);
+  c.textAlign = 'left';
+  c.textBaseline = 'middle';
+  for (const { line, font, ink, y } of rows) {
+    c.font = font;
+    c.fillStyle = colour(ink);
+    c.fillText(line, SHOT.pad, y);
+  }
+  return { canvas: out, scale };
+}
+
+async function saveScreenshot() {
+  if (!current) return;
+  const { puzzle, params, seed } = current;
+  const [w, h] = engine.size();
+  let picture = null;
+  try {
+    picture = renderWholeBoard();
+    const blob = await new Promise((resolve) => picture.canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('the browser could not make the picture');
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `${puzzle.id}-${params}-${seed}`.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 200) + '.png';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    if (picture.scale < 8) {
+      showStatus(`Screenshot at reduced detail: the board is ${Math.round(w)}×${Math.round(h)}`);
+    }
+  } catch (err) {
+    showStatus(`Could not make the screenshot: ${err.message}`, 'error');
+  } finally {
+    // Give the pixels back now rather than at the next collection.
+    if (picture) picture.canvas.width = picture.canvas.height = 0;
+  }
+}
+
 // ------------------------------------------------------------- generation
 
 let worker = null;
@@ -111,9 +261,11 @@ let pending = null;
 
 class Cancelled extends Error {}
 
+const query = new URLSearchParams(location.search);
+
 // `?noworker` generates on the page's own thread instead: the fallback for
 // browsers without module workers, and what scripts/shot.py uses.
-const useWorker = !new URLSearchParams(location.search).has('noworker');
+const useWorker = !query.has('noworker');
 
 function spawnWorker() {
   worker = null;
@@ -183,7 +335,22 @@ function parseHash() {
   return { id: id || null, params: params ? decodeURIComponent(params) : null, seed: seed ? decodeURIComponent(seed) : null };
 }
 
-/** Generate and show a game. Missing params fall back to the last used, missing seed to a random one. */
+/** The address names the game on screen, also after a failed or cancelled attempt at another. */
+function syncAddress() {
+  if (current) history.replaceState(null, '', hashFor(current));
+}
+
+/** Give up the generation in flight and keep the game on screen. */
+function abandon() {
+  cancelGeneration();
+  $('busy').hidden = true;
+  syncAddress();
+}
+
+/**
+ * Generate and show a game. Missing params fall back to the last used, missing seed to a random one.
+ * Returns null when the game is on screen, otherwise the error.
+ */
 async function start(id, params, seed) {
   const puzzle = catalog.find((p) => p.id === id) || catalog[0];
   let canonical;
@@ -194,17 +361,20 @@ async function start(id, params, seed) {
   }
   const game = { puzzle, params: canonical, seed: seed || randomSeed() };
 
+  wanted = game;
+
   const busyTimer = setTimeout(() => { $('busy').hidden = false; }, 150);
   let desc;
   try {
     desc = await generate(puzzle.id, game.params, game.seed);
     engine.load(puzzle.id, desc);
   } catch (err) {
-    if (err instanceof Cancelled) return;
+    if (err instanceof Cancelled) return err;
     clearTimeout(busyTimer);
     $('busy').hidden = true;
+    syncAddress();
     showStatus(`Could not create this puzzle: ${err.message}`, 'error');
-    return;
+    return err;
   } finally {
     clearTimeout(busyTimer);
   }
@@ -213,61 +383,60 @@ async function start(id, params, seed) {
   current = game;
   store.set(`efpc.params.${puzzle.id}`, game.params);
   store.set('efpc.last', puzzle.id);
-  history.replaceState(null, '', hashFor(game));
+  syncAddress();
   showPuzzle();
   fit();
   refresh();
+  return null;
+}
+
+/** The canonical parameters of each preset, by index. */
+function presetParams(puzzle) {
+  puzzle.canonical ??= puzzle.presets.map((p) => engine.normalize(puzzle.id, p.params));
+  return puzzle.canonical;
+}
+
+function valuesOf(params) {
+  return Object.fromEntries(params.split(',').filter(Boolean).map((kv) => kv.split('=')));
+}
+
+/** The parameters in words, size first: [{ label, value, title }]. */
+function describe({ puzzle, params }) {
+  const values = valuesOf(params);
+  const out = [];
+  const size = 'w' in values && 'h' in values;
+  if (size) out.push({ label: '', value: `${values.w}×${values.h}`, title: 'Width × height' });
+  for (const spec of puzzle.params) {
+    if (size && (spec.key === 'w' || spec.key === 'h')) continue;
+    // A label may end in a note on its unit or on what 0 means: "Mines (% of cells)", "Moves (0 = automatic)".
+    const [, name, note = ''] = spec.label.match(/^(.*?)\s*(?:\((.*)\))?$/);
+    const percent = name.endsWith('%') || note.startsWith('%');
+    const zero = note.match(/^0\s*[=:]\s*(.+)$/);
+    let value = values[spec.key];
+    if (zero && value === '0') value = zero[1];
+    else if (percent) value += '%';
+    out.push({ label: name.replace(/\s*%$/, ''), value, title: spec.label });
+  }
+  return out;
 }
 
 function showPuzzle() {
-  const { puzzle, params } = current;
+  const { puzzle } = current;
   document.title = `${puzzle.name} · Elijah Furrer's Puzzle Collection`;
   $('title').textContent = puzzle.name;
   $('blurb').textContent = puzzle.blurb;
   $('help').textContent = puzzle.help;
   for (const link of $('puzzles').children) {
-    if (link.dataset.id === puzzle.id) link.setAttribute('aria-current', 'page');
-    else link.removeAttribute('aria-current');
-  }
-
-  // Presets.
-  const select = $('preset');
-  select.replaceChildren();
-  presetParams = puzzle.presets.map((p) => engine.normalize(puzzle.id, p.params));
-  puzzle.presets.forEach((preset, i) => {
-    select.append(new Option(preset.name, String(i)));
-  });
-  select.append(new Option('Custom…', 'custom'));
-  const match = presetParams.indexOf(params);
-  select.value = match >= 0 ? String(match) : 'custom';
-
-  // Custom form.
-  const values = Object.fromEntries(params.split(',').map((kv) => kv.split('=')));
-  const fields = $('fields');
-  fields.replaceChildren();
-  for (const spec of puzzle.params) {
-    const label = document.createElement('label');
-    label.textContent = spec.label;
-    let input;
-    if (spec.type === 'choice') {
-      input = document.createElement('select');
-      for (const choice of spec.choices) input.append(new Option(choice, choice));
+    if (link.dataset.id === puzzle.id) {
+      link.setAttribute('aria-current', 'page');
+      link.scrollIntoView({ block: 'nearest' });
     } else {
-      input = document.createElement('input');
-      input.type = 'number';
-      input.min = spec.min;
-      input.max = spec.max;
-      input.step = 1;
-      input.required = true;
+      link.removeAttribute('aria-current');
     }
-    input.name = spec.key;
-    input.value = values[spec.key] ?? spec.default;
-    label.append(input);
-    fields.append(label);
   }
-  $('seed').value = '';
-  $('custom').hidden = true;
-  $('custom-error').textContent = '';
+  claimed.clear();
+  filterPuzzles();
+  showChips();
 
   // Tools.
   const tools = engine.tools();
@@ -278,6 +447,7 @@ function showPuzzle() {
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = tool.label;
+    button.title = '[ previous tool, ] next tool';
     if (tool.color !== null) {
       button.dataset.color = '';
       button.style.background = css(tool.color);
@@ -288,6 +458,33 @@ function showPuzzle() {
     });
     bar.append(button);
   });
+}
+
+/** The line that says what this puzzle is: parameters, preset, seed. */
+function showChips() {
+  const { puzzle, params, seed } = current;
+  const box = $('chips');
+  box.replaceChildren();
+  const fill = (chip, { label, value, title }) => {
+    chip.className = 'chip';
+    chip.title = title;
+    if (label) chip.append(`${label} `);
+    const strong = document.createElement('b');
+    strong.textContent = value;
+    chip.append(strong);
+    box.append(chip);
+    return chip;
+  };
+  describe(current).forEach((part, i) => {
+    if (i === 0) fill(document.createElement('span'), part).classList.add('size');
+    else fill(document.createElement('span'), part);
+  });
+  const preset = puzzle.presets[presetParams(puzzle).indexOf(params)];
+  if (preset) fill(document.createElement('span'), { label: 'Preset', value: preset.name, title: 'The preset with these settings' });
+  const chip = document.createElement('button');
+  chip.type = 'button';
+  fill(chip, { label: 'Seed', value: seed, title: 'Copy a link to this exact puzzle' });
+  chip.addEventListener('click', () => copyLink(chip.lastChild, seed));
 }
 
 function showStatus(text, kind) {
@@ -308,6 +505,7 @@ function refresh() {
   const tool = engine.tool();
   Array.from($('tools').children).forEach((button, i) => {
     button.setAttribute('aria-pressed', String(i === tool));
+    button.tabIndex = i === tool ? 0 : -1;
   });
   requestRender();
 }
@@ -475,10 +673,129 @@ canvas.addEventListener('wheel', (e) => {
   zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * unit));
 }, { passive: false });
 
+// --------------------------------------------------------------- keyboard
+
 const KEYS = { ArrowLeft: 1, ArrowUp: 2, ArrowRight: 3, ArrowDown: 4, Backspace: 8, Delete: 8, Enter: 13 };
 
+/**
+ * Every shortcut of the page: the handler, the button titles and the table in "How to play" all
+ * read this list. `run` may return false for "not now". `button` is the control it stands for.
+ */
+const SHORTCUTS = [
+  { keys: ['n'], button: 'new', does: 'New puzzle: choose the size and difficulty', once: true, run: () => openMenu() },
+  { keys: ['Shift+n'], does: 'New puzzle with the same settings', once: true, run: () => sameSettings() },
+  { keys: ['u', 'Ctrl+z'], button: 'undo', does: 'Undo', run: () => command('undo') },
+  { keys: ['r', 'Ctrl+y', 'Ctrl+Shift+z'], button: 'redo', does: 'Redo', run: () => command('redo') },
+  { keys: ['+', '='], does: 'Zoom in', run: () => zoomCentre(1.25) },
+  { keys: ['-'], does: 'Zoom out', run: () => zoomCentre(0.8) },
+  { keys: ['0', 'f'], button: 'fit', does: 'Fit the board to the window', run: () => fit() },
+  {
+    keys: ['Shift+ArrowLeft', 'Shift+ArrowUp', 'Shift+ArrowRight', 'Shift+ArrowDown'],
+    does: 'Move the view (without Shift too, if the puzzle has no use for arrows)',
+    run: (key) => panArrow(key),
+  },
+  { keys: ['['], does: 'Previous tool', run: () => stepTool(-1) },
+  { keys: [']'], does: 'Next tool', run: () => stepTool(1) },
+  { keys: ['/'], button: 'menu', does: 'Find a puzzle by name', run: () => openFilter() },
+  { keys: ['?'], button: 'how-summary', does: 'How to play', once: true, run: () => toggleHelp() },
+  { keys: ['Escape'], does: 'Close what is open and return to the board', run: () => closeAll() },
+];
+const shortcutFor = new Map(SHORTCUTS.flatMap((s) => s.keys.map((chord) => [chord, s])));
+
+/** Kinds of key the game on screen has taken: they stay the game's even when one does nothing. */
+const claimed = new Set();
+
+function keyKind(code) {
+  if (code <= 4) return 'arrows';
+  return code >= 48 && code <= 57 ? 'digits' : String.fromCodePoint(code).toLowerCase();
+}
+
+/** `Ctrl+Shift+z`, `n`, `?`. Shift is named only where the character does not already say it. */
+function chordOf(e, ctrl) {
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  const shift = e.shiftKey && (key.length > 1 || key !== key.toUpperCase());
+  return (ctrl ? 'Ctrl+' : '') + (shift ? 'Shift+' : '') + key;
+}
+
+const KEY_NAMES = { ArrowLeft: '←', ArrowUp: '↑', ArrowRight: '→', ArrowDown: '↓', Escape: 'Esc' };
+function chordName(chord) {
+  const cut = chord.length > 1 ? chord.lastIndexOf('+') + 1 : 0;
+  const key = chord.slice(cut);
+  return chord.slice(0, cut) + (KEY_NAMES[key] ?? key.toUpperCase());
+}
+
+function labelShortcuts() {
+  const rows = $('keys').tBodies[0];
+  for (const { keys, button, does } of SHORTCUTS) {
+    const names = keys.map(chordName);
+    if (button) $(button).title = `${does} (${names.join(', ')})`;
+    const row = rows.insertRow();
+    const cell = row.insertCell();
+    names.forEach((name, i) => {
+      const kbd = document.createElement('kbd');
+      kbd.textContent = name;
+      cell.append(i ? ' ' : '', kbd);
+    });
+    row.insertCell().textContent = does;
+  }
+}
+
+function focusBoard() {
+  canvas.focus({ preventScroll: true });
+}
+
+function command(name) {
+  engine[name]();
+  refresh();
+}
+
+function panArrow(key) {
+  panStep({ ArrowLeft: -1, ArrowRight: 1 }[key] ?? 0, { ArrowUp: -1, ArrowDown: 1 }[key] ?? 0);
+}
+
+function stepTool(by) {
+  const buttons = $('tools').children;
+  if (!buttons.length) return false;
+  const next = (engine.tool() + by + buttons.length) % buttons.length;
+  engine.setTool(next);
+  refresh();
+  buttons[next].scrollIntoView({ block: 'nearest' });
+  if ($('tools').contains(document.activeElement)) buttons[next].focus();
+  return true;
+}
+
+function toggleHelp(open = !$('how').open) {
+  $('how').open = open;
+  if (open) $('how-text').focus();
+  else focusBoard();
+}
+
+function closeAll() {
+  if (pending && current) abandon();
+  closeMenu();
+  closeList();
+  $('how').open = false;
+  focusBoard();
+}
+
 window.addEventListener('keydown', (e) => {
+  if (e.isComposing) return;
   const target = e.target instanceof Element ? e.target : null;
+  // AltGr types characters ([ ] / on many layouts) and can arrive as Ctrl+Alt.
+  const altGr = e.getModifierState('AltGraph');
+  const ctrl = (e.ctrlKey || e.metaKey) && !altGr;
+  const alt = e.altKey && !altGr;
+
+  if (!ctrl && !alt) {
+    if (!$('new-menu').hidden) {
+      menuKey(e, target);
+      return;
+    }
+    if (target && target.closest('#sidebar') && listKey(e)) {
+      e.preventDefault();
+      return;
+    }
+  }
   if (target && target.closest('input, select, textarea')) return;
   const onControl = target && target.closest('button, a, summary');
 
@@ -488,26 +805,41 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
-  if (!current) return;
-  if (e.ctrlKey || e.metaKey) {
-    const k = e.key.toLowerCase();
-    if (k === 'z' || k === 'y') {
-      e.preventDefault();
-      if (k === 'y' || e.shiftKey) engine.redo();
-      else engine.undo();
-      refresh();
+  if (alt || !engine) return;
+  const arrow = e.key.startsWith('Arrow');
+  // The open help scrolls with the arrow keys.
+  if (arrow && target && target.closest('#how')) return;
+
+  // The game first. Shift+arrows and the Ctrl forms are always the page's.
+  if (current && !ctrl && !(arrow && e.shiftKey) && !(onControl && e.key === 'Enter')) {
+    const code = KEYS[e.key] ?? (Array.from(e.key).length === 1 ? e.key.codePointAt(0) : null);
+    if (code !== null) {
+      const kind = keyKind(code);
+      if (engine.key(code)) {
+        claimed.add(kind);
+        e.preventDefault();
+        refresh();
+        return;
+      }
+      if (claimed.has(kind) && !engine.flags().solved) {
+        e.preventDefault();
+        return;
+      }
     }
+  }
+
+  let chord = chordOf(e, ctrl);
+  if (arrow && !ctrl && !e.shiftKey) {
+    if (!current || wholeBoardVisible()) return;
+    chord = `Shift+${e.key}`;
+  }
+  const shortcut = shortcutFor.get(chord);
+  if (!shortcut || (!current && !['n', '/', '?', 'Escape'].includes(chord))) return;
+  if (e.repeat && shortcut.once) {
+    e.preventDefault();
     return;
   }
-  if (e.altKey || (onControl && e.key === 'Enter')) return;
-  const code = KEYS[e.key] ?? (Array.from(e.key).length === 1 ? e.key.codePointAt(0) : null);
-  if (code === null) return;
-  if (engine.key(code)) {
-    e.preventDefault();
-    refresh();
-  } else if (code <= 4 && target === canvas) {
-    e.preventDefault();
-  }
+  if (shortcut.run(e.key) !== false) e.preventDefault();
 });
 
 window.addEventListener('keyup', (e) => {
@@ -515,58 +847,298 @@ window.addEventListener('keyup', (e) => {
 });
 window.addEventListener('blur', () => { spaceHeld = false; });
 
-// --------------------------------------------------------------- controls
+// -------------------------------------------------------- new puzzle menu
 
-$('new').addEventListener('click', () => current && start(current.puzzle.id, current.params));
-$('undo').addEventListener('click', () => { engine.undo(); refresh(); });
-$('redo').addEventListener('click', () => { engine.redo(); refresh(); });
-$('restart').addEventListener('click', () => { engine.restart(); refresh(); });
-$('solve').addEventListener('click', () => { engine.solve(); refresh(); });
-$('fit').addEventListener('click', fit);
-$('cancel').addEventListener('click', () => {
-  cancelGeneration();
-  $('busy').hidden = true;
-});
+/** What "Same settings" means: the game on screen, or the one asked for if none ever appeared. */
+const basis = () => current ?? wanted;
 
-$('share').addEventListener('click', async () => {
-  const button = $('share');
-  try {
-    await navigator.clipboard.writeText(location.href);
-    button.textContent = 'Copied';
-  } catch {
-    button.textContent = 'Copy failed';
+function generateFromMenu(params, seed) {
+  const { puzzle } = basis();
+  closeMenu();
+  focusBoard();
+  return start(puzzle.id, params, seed);
+}
+
+function sameSettings() {
+  if (!basis()) return false;
+  generateFromMenu(basis().params);
+  return true;
+}
+
+function placeMenu() {
+  const menu = $('new-menu');
+  if (menu.hidden) return;
+  const button = $('new').getBoundingClientRect();
+  menu.style.top = `${button.bottom + 4}px`;
+  menu.style.maxHeight = `${Math.max(120, innerHeight - button.bottom - 12)}px`;
+  menu.style.left = `${Math.max(8, Math.min(button.left, innerWidth - menu.offsetWidth - 8))}px`;
+}
+
+function openMenu() {
+  if (!basis()) return false;
+  closeList();
+  showChoices();
+  return true;
+}
+
+/** Unhide the popover with one of its two faces, the list or the custom form. */
+function showFace(id) {
+  $('choices').hidden = id !== 'choices';
+  $('custom').hidden = id !== 'custom';
+  $('new-menu').hidden = false;
+  $('new').setAttribute('aria-expanded', 'true');
+  placeMenu();
+}
+
+function showChoices(focusLast = false) {
+  const { puzzle, params } = basis();
+  const list = $('choices');
+  list.replaceChildren();
+  const add = (text, role, act) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.setAttribute('role', role);
+    item.tabIndex = -1;
+    item.textContent = text;
+    item.addEventListener('click', act);
+    list.append(item);
+    return item;
+  };
+  add('Same settings', 'menuitem', sameSettings).title = `New puzzle with the same settings (${chordName('Shift+n')})`;
+  list.append(document.createElement('hr'));
+  presetParams(puzzle).forEach((preset, i) => {
+    add(puzzle.presets[i].name, 'menuitemradio', () => generateFromMenu(preset))
+      .setAttribute('aria-checked', String(preset === params));
+  });
+  list.append(document.createElement('hr'));
+  add('Custom…', 'menuitem', showCustom);
+  showFace('choices');
+  (focusLast ? list.lastChild : list.firstChild).focus();
+}
+
+function showCustom() {
+  const { puzzle, params } = basis();
+  const values = valuesOf(params);
+  const fields = $('fields');
+  fields.replaceChildren();
+  for (const spec of puzzle.params) {
+    const label = document.createElement('label');
+    label.textContent = spec.label;
+    let input;
+    if (spec.type === 'choice') {
+      input = document.createElement('select');
+      for (const choice of spec.choices) input.append(new Option(choice, choice));
+    } else {
+      input = document.createElement('input');
+      input.type = 'number';
+      input.min = spec.min;
+      input.max = spec.max;
+      input.step = 1;
+      const range = document.createElement('small');
+      range.textContent = `${spec.min}–${spec.max}`;
+      label.append(range);
+    }
+    input.name = spec.key;
+    input.value = values[spec.key] ?? spec.default;
+    label.append(input);
+    fields.append(label);
   }
-  setTimeout(() => { button.textContent = 'Copy link'; }, 1500);
-});
+  $('seed').value = '';
+  $('custom-error').textContent = '';
+  showFace('custom');
+  focusField();
+}
 
-$('preset').addEventListener('change', () => {
-  const value = $('preset').value;
-  if (value === 'custom') {
-    $('custom').hidden = false;
-    const first = $('fields').querySelector('input, select');
-    if (first) first.focus();
-  } else {
-    $('custom').hidden = true;
-    start(current.puzzle.id, presetParams[Number(value)]);
+function focusField() {
+  const first = $('custom').querySelector('input, select');
+  first.focus();
+  if (first.select) first.select();
+}
+
+function closeMenu() {
+  $('new-menu').hidden = true;
+  $('new').setAttribute('aria-expanded', 'false');
+}
+
+/** Any key while the popover is open; none of them reaches the game. */
+function menuKey(e, target) {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    closeMenu();
+    $('new').focus();
+    return;
   }
-});
+  if ($('choices').hidden) return;
+  const items = Array.from($('choices').querySelectorAll('button'));
+  const at = items.indexOf(target);
+  let next = null;
+  if (e.key === 'ArrowDown') next = (at + 1) % items.length;
+  else if (e.key === 'ArrowUp') next = (at <= 0 ? items.length : at) - 1;
+  else if (e.key === 'Home') next = 0;
+  else if (e.key === 'End') next = items.length - 1;
+  else if (e.key === 'Tab') {
+    // On from the button, as if the menu had not been there.
+    closeMenu();
+    $('new').focus();
+    return;
+  } else if (e.key.length === 1 && e.key !== ' ') {
+    e.preventDefault();
+    if (e.repeat) return;
+    const starts = (item) => item.textContent.toLowerCase().startsWith(e.key.toLowerCase());
+    const after = items.findIndex((item, i) => i > at && starts(item));
+    next = after >= 0 ? after : items.findIndex(starts);
+  }
+  if (next === null || next < 0) return;
+  e.preventDefault();
+  items[next].focus();
+}
 
-$('custom').addEventListener('submit', (e) => {
+$('new').addEventListener('click', () => {
+  if ($('new-menu').hidden) openMenu();
+  else closeMenu();
+});
+$('custom-back').addEventListener('click', () => showChoices(true));
+$('custom').addEventListener('submit', async (e) => {
   e.preventDefault();
   const parts = Array.from($('fields').querySelectorAll('input, select'), (input) => `${input.name}=${input.value}`);
+  const { puzzle } = basis();
+  let failure;
   try {
-    const params = engine.normalize(current.puzzle.id, parts.join(','));
-    start(current.puzzle.id, params, $('seed').value.trim() || null);
+    const params = engine.normalize(puzzle.id, parts.join(','));
+    failure = await generateFromMenu(params, $('seed').value.trim() || null);
   } catch (err) {
-    $('custom-error').textContent = err.message;
+    failure = err;
   }
+  if (!failure || failure instanceof Cancelled) return;
+  // Back to the form as it was left, with the engine's reason.
+  $('custom-error').textContent = failure.message;
+  showFace('custom');
+  focusField();
 });
 
-$('custom-cancel').addEventListener('click', () => {
-  $('custom').hidden = true;
-  const match = presetParams.indexOf(current.params);
-  $('preset').value = match >= 0 ? String(match) : 'custom';
+// Leaving the popover closes it. A click on the board only closes it: it is not also a move.
+document.addEventListener('pointerdown', (e) => {
+  if ($('new-menu').hidden || e.target.closest('#new-menu, #new')) return;
+  closeMenu();
+  $('new').focus();
+  if (e.target === canvas) {
+    e.stopPropagation();
+    e.preventDefault();
+  }
+}, true);
+$('new-menu').addEventListener('focusout', (e) => {
+  if (e.relatedTarget && !e.relatedTarget.closest('#new-menu, #new')) closeMenu();
 });
+window.addEventListener('resize', placeMenu);
+
+// ------------------------------------------------------------ puzzle list
+
+/** The link the arrow keys are on while the filter field has the focus. */
+let active = null;
+
+const shownLinks = () => Array.from($('puzzles').children).filter((link) => !link.hidden);
+
+function setActive(link) {
+  if (active) active.classList.remove('active');
+  active = link ?? null;
+  if (active) {
+    active.classList.add('active');
+    active.scrollIntoView({ block: 'nearest' });
+    $('filter').setAttribute('aria-activedescendant', active.id);
+  } else {
+    $('filter').removeAttribute('aria-activedescendant');
+  }
+}
+
+/** Show the puzzles whose name has every word typed. One link at a time is a Tab stop. */
+function filterPuzzles() {
+  const words = $('filter').value.toLowerCase().split(/\s+/).filter(Boolean);
+  for (const link of $('puzzles').children) {
+    const name = link.textContent.toLowerCase();
+    link.hidden = !words.every((word) => name.includes(word));
+  }
+  const links = shownLinks();
+  $('no-match').hidden = links.length > 0;
+  const here = links.find((link) => link.hasAttribute('aria-current'));
+  for (const link of links) link.tabIndex = link === (here ?? links[0]) ? 0 : -1;
+  if (document.activeElement === $('filter')) setActive(words.length ? links[0] : here ?? links[0]);
+}
+
+function openFilter() {
+  closeMenu();
+  document.body.classList.add('drawer');
+  $('filter').focus();
+  $('filter').select();
+}
+
+function closeList() {
+  document.body.classList.remove('drawer');
+  if ($('filter').value) {
+    $('filter').value = '';
+    filterPuzzles();
+  }
+  setActive(null);
+}
+
+/** A key in the side menu. Returns true if it was used. */
+function listKey(e) {
+  if (e.key === 'Escape') {
+    closeAll();
+    return true;
+  }
+  const inFilter = e.target === $('filter');
+  if (inFilter && e.key === 'Enter') {
+    if (active) active.click();
+    return true;
+  }
+  const by = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (!by || !(inFilter || e.target.closest('#puzzles'))) return false;
+  const links = shownLinks();
+  if (!links.length) return true;
+  const at = links.indexOf(inFilter ? active : e.target);
+  const next = links[Math.min(links.length - 1, Math.max(0, at + by))];
+  if (inFilter) setActive(next);
+  else next.focus();
+  return true;
+}
+
+$('filter').addEventListener('input', filterPuzzles);
+$('filter').addEventListener('focus', filterPuzzles);
+$('filter').addEventListener('blur', () => setActive(null));
+
+$('puzzles').addEventListener('click', (e) => {
+  const link = e.target.closest('a');
+  if (!link || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  // The puzzle already on screen stays as it is.
+  if (current && link.dataset.id === current.puzzle.id) {
+    e.preventDefault();
+    if (pending) abandon();
+  }
+  closeList();
+  focusBoard();
+});
+
+// --------------------------------------------------------------- controls
+
+$('undo').addEventListener('click', () => command('undo'));
+$('redo').addEventListener('click', () => command('redo'));
+$('restart').addEventListener('click', () => command('restart'));
+$('solve').addEventListener('click', () => command('solve'));
+$('fit').addEventListener('click', fit);
+$('cancel').addEventListener('click', abandon);
+$('screenshot').addEventListener('click', saveScreenshot);
+
+/** Copy the address of the game on screen; `where` says so for a moment, then reads `label` again. */
+async function copyLink(where, label) {
+  try {
+    await navigator.clipboard.writeText(location.origin + location.pathname + hashFor(current));
+    where.textContent = 'Copied';
+  } catch {
+    where.textContent = 'Copy failed';
+  }
+  setTimeout(() => { where.textContent = label; }, 1500);
+}
+$('share').addEventListener('click', () => current && copyLink($('share'), 'Copy link'));
 
 $('theme').addEventListener('click', () => {
   const next = isDark() ? 'light' : 'dark';
@@ -577,14 +1149,16 @@ $('theme').addEventListener('click', () => {
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', requestRender);
 
 $('menu').addEventListener('click', () => document.body.classList.toggle('drawer'));
-$('puzzles').addEventListener('click', () => document.body.classList.remove('drawer'));
-$('stage').addEventListener('pointerdown', () => document.body.classList.remove('drawer'));
+$('stage').addEventListener('pointerdown', closeList);
 
 window.addEventListener('hashchange', () => {
   const { id, params, seed } = parseHash();
   if (current && location.hash === hashFor(current)) return;
+  closeMenu();
   start(id, params, seed);
 });
+
+labelShortcuts();
 
 // ------------------------------------------------------------------- boot
 
@@ -605,6 +1179,7 @@ async function boot() {
     const link = document.createElement('a');
     link.href = `#${puzzle.id}`;
     link.dataset.id = puzzle.id;
+    link.id = `puzzle-${puzzle.id}`;
     link.textContent = puzzle.name;
     link.title = puzzle.blurb;
     nav.append(link);
@@ -615,6 +1190,20 @@ async function boot() {
 
   const { id, params, seed } = parseHash();
   await start(id || store.get('efpc.last'), params, seed);
+
+  // For looking at the page without a hand on it (scripts/shot.py --query).
+  if (query.get('shot') === 'full' && current) {
+    const { canvas: picture } = renderWholeBoard();
+    document.body.className = 'shot';
+    document.body.prepend(picture);
+  } else if (query.get('open') === 'new') {
+    openMenu();
+  } else if (query.get('open') === 'custom') {
+    openMenu();
+    showCustom();
+  } else if (query.get('open') === 'help') {
+    toggleHelp(true);
+  }
 }
 
 boot();

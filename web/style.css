@@ -101,6 +101,17 @@ button.primary:hover:not(:disabled) { background: var(--accent); filter: brightn
 #sidebar header div { display: flex; flex-direction: column; line-height: 1.2; }
 #sidebar header span { color: var(--ink-soft); font-size: 0.85rem; }
 
+#find { padding: 0.5rem 0.5rem 0; }
+#filter {
+  width: 100%;
+  height: 2.1rem;
+  padding: 0 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+#no-match { margin: 0; padding: 0.5rem 1rem 1rem; color: var(--ink-soft); }
+
 #puzzles {
   flex: 1;
   overflow-y: auto;
@@ -119,6 +130,8 @@ button.primary:hover:not(:disabled) { background: var(--accent); filter: brightn
 }
 
 #puzzles a:hover { background: var(--hover); }
+#puzzles a.active { outline: 2px solid var(--accent); outline-offset: -2px; }
+#puzzles a[aria-current="page"].active { outline-color: var(--ink); }
 #puzzles a[aria-current="page"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 
 #sidebar footer { padding: 0.6rem; border-top: 1px solid var(--line); }
@@ -144,25 +157,70 @@ main {
   border-bottom: 1px solid var(--line);
 }
 
-#title { margin: 0 auto 0 0; font-size: 1.15rem; font-weight: 650; }
+#title { flex: 1 1 10rem; min-width: 0; margin: 0; font-size: 1.15rem; font-weight: 650; line-height: 1.3; }
+
+/* A line of its own under the bar; on narrow screens directly under the title. */
+#chips { order: 1; flex: 1 0 100%; display: flex; flex-wrap: wrap; gap: 0.25rem 0.35rem; min-width: 0; }
+.chip {
+  height: auto;
+  max-width: 100%;
+  padding: 0.05rem 0.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink-soft);
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+.chip b { color: var(--ink); font-weight: 650; font-variant-numeric: tabular-nums; }
+.chip.size { border-color: var(--accent); }
+
 #menu { display: none; padding: 0 0.6rem; }
 .group { display: flex; gap: 0.35rem; }
 
-#custom {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: 0.6rem;
-  padding: 0.7rem 0.9rem;
+/* New puzzle: a popover that app.js places under its button. */
+#new-menu {
+  position: fixed;
+  z-index: 20;
+  width: min(21rem, calc(100vw - 1rem));
+  overflow-y: auto;
+  padding: 0.35rem;
   background: var(--panel);
-  border-bottom: 1px solid var(--line);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 0.5rem 1.8rem rgb(0 0 0 / 0.28);
 }
 
-#custom[hidden], #tools[hidden], #busy[hidden], #fatal[hidden] { display: none; }
+[hidden] { display: none !important; }
+
+#choices button {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  background: none;
+  border-color: transparent;
+}
+#choices button:hover, #choices button:focus { background: var(--hover); }
+#choices button:focus-visible { outline-offset: -2px; }
+#choices button::before { content: ""; display: inline-block; width: 1.2rem; }
+#choices button[aria-checked="true"] { font-weight: 650; }
+#choices button[aria-checked="true"]::before { content: "✓"; color: var(--accent); }
+#choices hr { margin: 0.3rem 0; border: 0; border-top: 1px solid var(--line); }
+
+#custom { display: grid; gap: 0.5rem; padding: 0.5rem; }
 #fields { display: contents; }
-#custom label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; color: var(--ink-soft); }
-#custom input, #custom label select {
-  width: 7.5rem;
+#custom label { display: flex; align-items: center; gap: 0.5rem; font-size: 0.92rem; }
+#custom label small { color: var(--ink-soft); margin-left: auto; white-space: nowrap; }
+#custom label > :last-child { margin-left: auto; }
+#custom label small + :last-child { margin-left: 0; }
+#custom input, #custom select {
+  width: 8rem;
+  flex: none;
   height: 2.1rem;
   padding: 0 0.5rem;
   border: 1px solid var(--line);
@@ -170,7 +228,7 @@ main {
   background: var(--bg);
   color: var(--ink);
 }
-#custom-error { flex-basis: 100%; margin: 0; color: var(--err); font-size: 0.9rem; }
+#custom-error { margin: 0; color: var(--err); font-size: 0.9rem; }
 #custom-error:empty { display: none; }
 
 #tools {
@@ -204,10 +262,11 @@ main {
   height: 100%;
   display: block;
   touch-action: none;
-  outline: none;
   cursor: default;
 }
 
+#board:focus { outline: none; }
+#board:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 #board.panning { cursor: grabbing; }
 
 #busy, #fatal {
@@ -227,6 +286,7 @@ main {
 #fatal { color: var(--err); background: var(--bg); }
 
 #foot {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: 1rem;
@@ -237,10 +297,35 @@ main {
 
 #status { flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
 #status.solved { color: var(--good); font-weight: 650; }
-#how { max-width: 34rem; color: var(--ink-soft); }
+#how { color: var(--ink-soft); }
 #how summary { cursor: pointer; text-align: right; }
+/* Over the board, so that opening it does not resize the board. */
+#how-text {
+  position: absolute;
+  right: 0.5rem;
+  bottom: calc(100% + 0.5rem);
+  z-index: 5;
+  width: min(34rem, calc(100% - 1rem));
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: 0.5rem 0.9rem 0.8rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 0.5rem 1.8rem rgb(0 0 0 / 0.28);
+}
 #how p { margin: 0.4rem 0 0; }
 #how #blurb { color: var(--ink); }
+#keys { width: 100%; margin-top: 0.7rem; border-collapse: collapse; }
+#keys caption { padding-bottom: 0.2rem; text-align: left; color: var(--ink); }
+#keys td { padding: 0.15rem 0; border-top: 1px solid var(--line); vertical-align: top; }
+#keys td:first-child { padding-right: 1rem; white-space: nowrap; color: var(--ink); }
+kbd { padding: 0 0.3rem; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); font: inherit; font-size: 0.85em; }
+
+/* ?shot=full: the page is only the picture. */
+body.shot { display: block; overflow: auto; }
+body.shot > * { display: none; }
+body.shot > canvas { display: block; }
 
 /* Narrow screens: the puzzle list becomes a drawer. */
 @media (max-width: 760px) {
@@ -252,11 +337,16 @@ main {
     width: min(17rem, 85vw);
     z-index: 10;
     transform: translateX(-100%);
-    transition: transform 0.18s ease;
+    visibility: hidden;
+    transition: transform 0.18s ease, visibility 0s 0.18s;
     box-shadow: 0 0 2rem rgb(0 0 0 / 0.3);
   }
-  body.drawer #sidebar { transform: none; }
+  body.drawer #sidebar { transform: none; visibility: visible; transition: transform 0.18s ease; }
+  #bar { gap: 0.4rem 0.6rem; padding: 0.4rem 0.6rem; }
+  #bar button:not(.chip) { height: 1.9rem; padding: 0 0.55rem; }
+  .chip { font-size: 0.8rem; }
   #title { flex-basis: calc(100% - 3.5rem); }
+  #chips { order: 0; }
   #foot { flex-direction: column; gap: 0.3rem; }
   #how summary { text-align: left; }
 }

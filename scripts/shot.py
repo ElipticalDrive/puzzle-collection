@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """shot: screenshots of the real client in headless Chromium, to look at what a puzzle draws.
 
-  shot.py NAME HASH [--light|--dark] [--size WxH] [--wait MS]
+  shot.py NAME HASH [--light|--dark] [--size WxH] [--wait MS] [--query Q]
 
 Builds the engine (cargo xtask web), serves the site on a free local port, opens
 `/#HASH` (e.g. `map/w=30,h=20,n=40,c=4/demo`) and writes target/shots/NAME.png; prints the
 path and anything the page logged to the console as an error. The page generates on its own
 thread here (`?noworker`), because headless Chromium does not wait for a worker. The picture is the puzzle as
 generated; there is no way to click from here (drive moves through the tests instead).
+--query adds to the address's query: `shot=full` (the page becomes the Screenshot button's
+picture of the whole board), `open=new`, `open=custom` or `open=help` (that panel is open).
 Needs Chromium: the flatpak org.chromium.Chromium, or `chromium` / `google-chrome` on PATH."""
 import argparse
 import pathlib
@@ -39,6 +41,7 @@ def main():
     ap.add_argument("--dark", action="store_true")
     ap.add_argument("--size", default="1280x800")
     ap.add_argument("--wait", type=int, default=4000, help="milliseconds to let the page run before the picture")
+    ap.add_argument("--query", default="", help="more of the address's query, e.g. shot=full")
     a = ap.parse_args()
     SHOTS.mkdir(parents=True, exist_ok=True)
     r = subprocess.run(["cargo", "xtask", "web"], cwd=REPO, capture_output=True, text=True)
@@ -55,6 +58,7 @@ def main():
     try:
         time.sleep(0.4)
         theme = "?noworker" + ("&theme=light" if a.light else "&theme=dark" if a.dark else "")
+        theme += f"&{a.query}" if a.query else ""
         out = SHOTS / f"{a.name}.png"
         out.unlink(missing_ok=True)
         r = subprocess.run([*browser(), "--headless", "--disable-gpu", "--no-first-run",
