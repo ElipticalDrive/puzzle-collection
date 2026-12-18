@@ -34,6 +34,8 @@ const WHOLE_LIMIT: usize = 1600;
 /// With numbers given, every square with a multiple of this move number shows it.
 const WAY_STEP: usize = 8;
 const NONE: u32 = u32::MAX;
+/// How long the knight takes to jump or to step back.
+const HOP_MS: u32 = 150;
 
 const JUMPS: [(isize, isize); 8] = [(1, -2), (2, -1), (2, 1), (1, 2), (-1, 2), (-2, 1), (-2, -1), (-1, -2)];
 
@@ -77,6 +79,10 @@ impl Puzzle for KnightsTour {
             ("200×150", "w=200,h=150,closed=off,holes=0,given=numbers"),
             ("1000×700", "w=1000,h=700,closed=off,holes=0,given=numbers"),
         ]
+    }
+
+    fn animated(&self) -> bool {
+        true
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
@@ -554,7 +560,7 @@ fn parse(desc: &[u8]) -> Result<KnightGame, String> {
     debug_assert!(given.iter().zip(&way).all(|(&g, &k)| g == (k != 0)));
     let mut num = vec![0u32; n];
     num[start] = 1;
-    Ok(KnightGame { w, h, closed, hole, way, way_at, num, path: vec![start as u32], sol })
+    Ok(KnightGame { w, h, closed, hole, way, way_at, num, path: vec![start as u32], sol, hop: None })
 }
 
 enum Move {
@@ -577,6 +583,8 @@ struct KnightGame {
     num: Vec<u32>,
     path: Vec<u32>,
     sol: Vec<u32>,
+    /// The squares the knight left and reached in the last move.
+    hop: Option<(u32, u32)>,
 }
 
 impl KnightGame {
@@ -664,6 +672,7 @@ impl Rules for KnightGame {
     fn apply(&mut self, mv: Move) -> Move {
         match mv {
             Move::Advance(s) => {
+                self.hop = Some((self.current() as u32, s));
                 self.path.push(s);
                 self.num[s as usize] = self.path.len() as u32;
                 Move::Retract
@@ -671,9 +680,11 @@ impl Rules for KnightGame {
             Move::Retract => {
                 let s = self.path.pop().expect("the start is never retracted");
                 self.num[s as usize] = 0;
+                self.hop = Some((s, self.current() as u32));
                 Move::Advance(s)
             }
             Move::All(path) => {
+                self.hop = None;
                 for &s in &self.path {
                     self.num[s as usize] = 0;
                 }
@@ -707,6 +718,30 @@ impl Rules for KnightGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c, 1.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.hop.is_some() { HOP_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, t);
+    }
+}
+
+impl KnightGame {
+    fn knight_at(&self, v: &View, t: &Theme, c: &mut Canvas, x: f32, y: f32) {
+        let ring = if self.full() && !self.solved() { t.err } else { t.accent };
+        c.disc(x, y, 0.38, t.cell);
+        c.ring(x, y, 0.38, 0.09, ring);
+        if v.scale >= 9.0 {
+            c.text(x, y, 0.48, t.ink, "N");
+        }
+    }
+
+    /// The board with the last move `done` of the way (1: at rest).
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
         let (x0, y0, x1, y1, s) = v.cells(self.w, self.h);
         if s > 1 {
             self.draw_far(v, t, c);
@@ -735,16 +770,32 @@ impl Rules for KnightGame {
             }
         }
         c.grid(v, t, w, self.h, 0, 0);
+        // The knight on its way: the squares it left and goes to, where it is
+        // now, and whether it steps forward (the square left stays visited).
+        let moving = self.hop.filter(|_| done < 1.0).map(|(from, to)| {
+            let (from, to) = (from as usize, to as usize);
+            let ((ax, ay), (bx, by)) = (mid(from), mid(to));
+            (from, to, (ax + (bx - ax) * done, ay + (by - ay) * done), self.num[from] != 0)
+        });
         // Path lines, including those that start or end just out of view.
         for y in y0.saturating_sub(2)..(y1 + 2).min(self.h) {
             for x in x0.saturating_sub(2)..(x1 + 2).min(w) {
                 let k = self.num[y * w + x] as usize;
                 if k > 1 {
                     let (ax, ay) = mid(self.path[k - 2] as usize);
-                    let (bx, by) = mid(y * w + x);
+                    let (bx, by) = match moving {
+                        // The new line grows behind the knight.
+                        Some((_, to, at, true)) if to == y * w + x => at,
+                        _ => mid(y * w + x),
+                    };
                     c.line(ax, ay, bx, by, 0.04, t.accent);
                 }
             }
+        }
+        // The line taken back is drawn in as the knight returns along it.
+        if let Some((_, to, (kx, ky), false)) = moving {
+            let (bx, by) = mid(to);
+            c.line(bx, by, kx, ky, 0.04, t.accent);
         }
         let now = self.current();
         let text = v.scale >= 14.0;
@@ -752,17 +803,14 @@ impl Rules for KnightGame {
             for x in x0..x1 {
                 let i = y * w + x;
                 let (cx, cy) = mid(i);
-                if i == now {
-                    let ring = if self.full() && !self.solved() { t.err } else { t.accent };
-                    c.disc(cx, cy, 0.38, t.cell);
-                    c.ring(cx, cy, 0.38, 0.09, ring);
-                    if v.scale >= 9.0 {
-                        c.text(cx, cy, 0.48, t.ink, "N");
-                    }
+                if i == now && moving.is_none() {
+                    self.knight_at(v, t, c, cx, cy);
                     continue;
                 }
                 let way = self.way[i];
-                let shown = if way != 0 { way } else { self.num[i] };
+                // A square the knight has yet to reach has no number of its own.
+                let coming = matches!(moving, Some((_, to, _, true)) if to == i);
+                let shown = if way != 0 || coming { way } else { self.num[i] };
                 if shown != 0 && text {
                     let under = if self.num[i] != 0 { t.accent_bg } else { t.cell };
                     c.disc(cx, cy, 0.3, under);
@@ -785,6 +833,9 @@ impl Rules for KnightGame {
                     (0..8).filter_map(|d| jump(s, d, w, self.h)).filter(|&j| !self.hole[j] && self.num[j] == 0).count();
                 c.num(cx + 0.28, cy + 0.28, 0.24, t.ink_soft, onward as u64);
             }
+        }
+        if let Some((_, _, (x, y), _)) = moving {
+            self.knight_at(v, t, c, x, y);
         }
         c.frame(t, w, self.h);
     }
@@ -908,6 +959,33 @@ mod tests {
         let due = g.sol[WAY_STEP - 1] as usize;
         assert_eq!(g.way[due] as usize, WAY_STEP);
         assert!((0..64).all(|s| g.legal(s) == (s == due)));
+    }
+
+    #[test]
+    fn a_move_and_its_undo_are_animated() {
+        let mut g = check("w=6,h=6", "anim");
+        let view = View { x0: 0.0, y0: 0.0, x1: 6.0, y1: 6.0, scale: 48.0 };
+        let shots = |g: &KnightGame| {
+            let [mut rest, mut half, mut end] = [(); 3].map(|_| Canvas::default());
+            g.draw(&view, &Theme::LIGHT, &mut rest);
+            g.draw_anim(&view, &Theme::LIGHT, &mut half, 0.5);
+            g.draw_anim(&view, &Theme::LIGHT, &mut end, 1.0);
+            (rest.cmds, half.cmds, end.cmds)
+        };
+        assert_eq!(g.anim_ms(), 0);
+        let next = g.sol[1];
+        let undo = g.apply(Move::Advance(next));
+        for back in [None, Some(undo)] {
+            if let Some(mv) = back {
+                g.apply(mv);
+            }
+            assert_eq!(g.anim_ms(), HOP_MS);
+            let (rest, half, end) = shots(&g);
+            assert!(rest != half);
+            assert!(rest == end);
+        }
+        g.apply(g.solve_move());
+        assert_eq!(g.anim_ms(), 0);
     }
 
     #[test]
