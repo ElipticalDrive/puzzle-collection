@@ -20,12 +20,18 @@
 //! A shift is shown by the line's pieces sliding into place; one leaving the
 //! board at one end comes in at the other, cut off at the board's edge.
 //!
+//! The cells are tiles ([`Tiles`]): a tile says what each of a piece's four
+//! sides has (nothing, a connection, a loose end), whether it is powered and
+//! whether it is the source. A sliding line's cells show the empty tile and its
+//! pieces are drawn over them.
+//!
 //! World layout: the board is offset by one cell each way, the ring around
 //! it holds the arrows that shift a line.
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, TileGrid, Tiles,
+    View, Writer,
 };
 
 pub struct SlidePipes;
@@ -43,6 +49,11 @@ const SLIDE_MS: u32 = 130;
 /// How far past the board's edge a sliding piece may reach, in cells: it shows
 /// at both ends while it wraps.
 const SPILL: f32 = 0.08;
+/// Half the width of the frame around the board.
+const FRAME_HALF: f32 = 0.035;
+/// How much of a pipe's end is drawn again over the frame: the frame's half,
+/// with room for a frame a whole pixel wide, down to [`DETAIL_SCALE`].
+const STUB: f32 = 0.1;
 
 static WRAP: [&str; 2] = ["off", "on"];
 static SPEC: [ParamSpec; 4] = [
@@ -320,6 +331,7 @@ fn parse(desc: &[u8]) -> Result<SlideGame, String> {
         cm,
         src_pos,
         mism,
+        ends: vec![0; n],
         powered,
         lit: 0,
         solved: false,
@@ -328,6 +340,7 @@ fn parse(desc: &[u8]) -> Result<SlideGame, String> {
         slid: None,
     };
     game.refresh();
+    game.look_all();
     Ok(game)
 }
 
@@ -355,6 +368,8 @@ struct SlideGame {
     src_pos: usize,
     /// Mismatched edges, as in [`count_mismatches`].
     mism: usize,
+    /// What each cell's piece has on its sides, see [`SlideGame::ends_of`].
+    ends: Vec<u8>,
     /// Cells wired to the source; empty when the board is too big to track.
     powered: Vec<bool>,
     lit: usize,
@@ -395,11 +410,50 @@ impl SlideGame {
         if self.tracked() && self.powered[i] { t.accent } else { t.ink_soft }
     }
 
+    /// The sides of cell `i`'s piece as digits to base 3, side 0 the lowest:
+    /// no connection, one that is met, or a loose end.
+    fn ends_of(&self, i: usize) -> u8 {
+        (0..4).rev().fold(0, |code, d| {
+            let side =
+                if self.cm[i] >> d & 1 == 0 { 0 } else { 1 + edge(self.w, self.h, self.wrap, &self.cm, i, d) as u8 };
+            code * 3 + side
+        })
+    }
+
+    fn look_all(&mut self) {
+        for i in 0..self.ends.len() {
+            self.ends[i] = self.ends_of(i);
+        }
+    }
+
+    /// Recompute `ends` after a shift of `line`: in it and in the lines beside it.
+    fn look_around(&mut self, vert: bool, line: usize) {
+        let (w, h) = (self.w, self.h);
+        let (lines, len) = if vert { (w, h) } else { (h, w) };
+        for step in [lines - 1, 0, 1] {
+            let beside = (line + step) % lines;
+            if !self.wrap && beside.abs_diff(line) > 1 {
+                continue;
+            }
+            for j in 0..len {
+                let i = if vert { j * w + beside } else { beside * w + j };
+                self.ends[i] = self.ends_of(i);
+            }
+        }
+    }
+
+    /// The tile cell `i` shows.
+    fn tile(&self, i: usize) -> u16 {
+        let lit = self.tracked() && self.powered[i];
+        self.ends[i] as u16 * ENDS + lit as u16 * LIT + if i == self.src_pos { SOURCE } else { 0 }
+    }
+
     fn rebuild(&mut self) {
         self.cm = self.cur.iter().map(|&q| self.masks[q as usize]).collect();
         let source = centre(self.w, self.h) as u32;
         self.src_pos = self.cur.iter().position(|&q| q == source).unwrap_or(0);
         self.mism = count_mismatches(self.w, self.h, self.wrap, &self.cm);
+        self.look_all();
     }
 
     fn shift(&mut self, vert: bool, line: usize, k: i32) {
@@ -417,6 +471,7 @@ impl SlideGame {
                 self.src_pos = base + j * stride;
             }
         }
+        self.look_around(vert, line);
     }
 }
 
@@ -530,6 +585,10 @@ impl Rules for SlideGame {
         self.paint(v, t, c, 0.0);
     }
 
+    fn tiles(&self) -> Option<&dyn Tiles> {
+        Some(self)
+    }
+
     fn anim_ms(&self) -> u32 {
         if self.slid.is_some() { SLIDE_MS } else { 0 }
     }
@@ -557,13 +616,7 @@ impl SlideGame {
                 c.line(fx0, y as f32 + 1.0, fx1, y as f32 + 1.0, 0.0, t.grid);
             }
         }
-        let frame = if self.wrap { t.accent } else { t.grid_bold };
-        let (fw, fh, fwid) = (w as f32 + 1.0, h as f32 + 1.0, 0.07);
-        let e = fwid / 2.0;
-        c.line(1.0 - e, 1.0, fw + e, 1.0, fwid, frame);
-        c.line(1.0 - e, fh, fw + e, fh, fwid, frame);
-        c.line(1.0, 1.0 - e, 1.0, fh + e, fwid, frame);
-        c.line(fw, 1.0 - e, fw, fh + e, fwid, frame);
+        self.frame(t, c);
         if !fine {
             // Flat samples, merged into runs of equal colour.
             for y in (y0..y1).step_by(s) {
@@ -586,31 +639,56 @@ impl SlideGame {
                 if slid.is_some_and(|(vert, line, _)| line == if vert { x } else { y }) {
                     continue;
                 }
-                self.piece(t, c, y * w + x, x as f32 + 1.0, y as f32 + 1.0, None);
+                piece(c, t, self.tile(y * w + x), x as f32 + 1.0, y as f32 + 1.0, None);
             }
         }
         if let Some((vert, line, k)) = slid {
-            let (len, a0, a1, b0, b1) = if vert { (h, y0, y1, x0, x1) } else { (w, x0, x1, y0, y1) };
-            // Pieces from out of view may slide in, so the whole line is looked at.
-            if (b0..b1).contains(&line) {
-                for j in 0..len {
-                    let at = (j as f32 - k as f32 * left).rem_euclid(len as f32);
-                    // Past the last cell a piece shows at both ends.
-                    for p in [at, at - len as f32] {
-                        if p <= a0 as f32 - 1.0 || p >= a1 as f32 {
-                            continue;
-                        }
-                        let (i, fx, fy) = if vert {
-                            (j * w + line, line as f32 + 1.0, p + 1.0)
-                        } else {
-                            (line * w + j, p + 1.0, line as f32 + 1.0)
-                        };
-                        self.piece(t, c, i, fx, fy, Some((vert, len as f32 + 1.0)));
-                    }
+            self.sliding(&bv, t, c, (vert, line, k), left);
+        }
+        self.arrows(&bv, t, c);
+    }
+
+    fn frame(&self, t: &Theme, c: &mut Canvas) {
+        let colour = if self.wrap { t.accent } else { t.grid_bold };
+        let (fw, fh, e) = (self.w as f32 + 1.0, self.h as f32 + 1.0, FRAME_HALF);
+        c.line(1.0 - e, 1.0, fw + e, 1.0, 2.0 * e, colour);
+        c.line(1.0 - e, fh, fw + e, fh, 2.0 * e, colour);
+        c.line(1.0, 1.0 - e, 1.0, fh + e, 2.0 * e, colour);
+        c.line(fw, 1.0 - e, fw, fh + e, 2.0 * e, colour);
+    }
+
+    /// The pieces of the shifted line, `left` of the way short of their cells.
+    /// `bv` is the view in cells.
+    fn sliding(&self, bv: &View, t: &Theme, c: &mut Canvas, (vert, line, k): (bool, usize, i32), left: f32) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, _) = bv.cells(w, h);
+        let (len, a0, a1, b0, b1) = if vert { (h, y0, y1, x0, x1) } else { (w, x0, x1, y0, y1) };
+        // Pieces from out of view may slide in, so the whole line is looked at.
+        if !(b0..b1).contains(&line) {
+            return;
+        }
+        for j in 0..len {
+            let at = (j as f32 - k as f32 * left).rem_euclid(len as f32);
+            // Past the last cell a piece shows at both ends.
+            for p in [at, at - len as f32] {
+                if p <= a0 as f32 - 1.0 || p >= a1 as f32 {
+                    continue;
                 }
+                let (i, fx, fy) = if vert {
+                    (j * w + line, line as f32 + 1.0, p + 1.0)
+                } else {
+                    (line * w + j, p + 1.0, line as f32 + 1.0)
+                };
+                piece(c, t, self.tile(i), fx, fy, Some((vert, len as f32 + 1.0)));
             }
         }
-        if v.scale >= ARROW_SCALE {
+    }
+
+    /// The arrows around the board. `bv` is the view in cells.
+    fn arrows(&self, bv: &View, t: &Theme, c: &mut Canvas) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, _) = bv.cells(w, h);
+        if bv.scale >= ARROW_SCALE {
             for x in x0..x1 {
                 let cx = x as f32 + 1.5;
                 arrow(c, cx, 0.5, 0.0, -1.0, t.ink_soft);
@@ -624,51 +702,94 @@ impl SlideGame {
         }
     }
 
-    /// The piece of cell `i` with its top left corner at (fx, fy). A sliding
-    /// piece is cut to the board: `clip` is the axis (`true`: vertical) and
-    /// the board's far edge along it. What is round or lies across the motion
-    /// shrinks as it nears an edge, reaching at most [`SPILL`] past it.
-    fn piece(&self, t: &Theme, c: &mut Canvas, i: usize, fx: f32, fy: f32, clip: Option<(bool, f32)>) {
-        let m = self.cm[i];
-        let colour = self.colour(i, t);
-        let (cx, cy) = (fx + 0.5, fy + 0.5);
-        // How far from a point something may reach along the motion.
-        let room = |x: f32, y: f32| {
-            clip.map_or(f32::INFINITY, |(vert, far)| {
-                let at = if vert { y } else { x };
-                (at - 1.0).min(far - at) + SPILL
-            })
+    /// Where a connection leads off the board, its end lies over the frame:
+    /// drawn again after the frame where that was drawn over the tiles.
+    fn stubs(&self, bv: &View, t: &Theme, c: &mut Canvas, sliding: Option<(bool, usize)>) {
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, x1, y1, _) = bv.cells(w, h);
+        let mut stub = |x: usize, y: usize, d: usize| {
+            let i = y * w + x;
+            if self.cm[i] >> d & 1 == 0 || sliding.is_some_and(|(vert, line)| line == if vert { x } else { y }) {
+                return;
+            }
+            let (dx, dy) = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][d];
+            let (cx, cy) = (x as f32 + 1.5, y as f32 + 1.5);
+            let (a, b) = (0.5 - STUB, 0.5);
+            c.line(cx + dx * a, cy + dy * a, cx + dx * b, cy + dy * b, 0.2, self.colour(i, t));
+            // The stub covers part of a loose end's dot.
+            if edge(w, h, self.wrap, &self.cm, i, d) == 1 {
+                c.disc(cx + dx * 0.38, cy + dy * 0.38, 0.08, t.err);
+            }
         };
-        let cut = |x: f32, y: f32| match clip {
-            Some((false, far)) => (x.clamp(1.0, far), y),
-            Some((true, far)) => (x, y.clamp(1.0, far)),
-            None => (x, y),
-        };
-        for (d, (ex, ey)) in [(fx + 1.0, cy), (cx, fy + 1.0), (fx, cy), (cx, fy)].into_iter().enumerate() {
-            if m >> d & 1 == 1 {
-                let ((ax, ay), (bx, by)) = (cut(cx, cy), cut(ex, ey));
-                let across = clip.is_some_and(|(vert, _)| (d % 2 == 1) != vert);
-                let width = if across { 0.2f32.min(2.0 * room(cx, cy)) } else { 0.2 };
-                if (ax, ay) != (bx, by) && width > 0.0 {
-                    c.line(ax, ay, bx, by, width, colour);
-                }
+        for (y, d, seen) in [(0, 3, y0 == 0), (h - 1, 1, y1 == h)] {
+            if seen {
+                (x0..x1).for_each(|x| stub(x, y, d));
             }
         }
-        let r = room(cx, cy);
-        if r > 0.0 {
-            c.disc(cx, cy, r.min(if m.count_ones() == 1 { 0.19 } else { 0.12 }), colour);
-            if i == self.src_pos {
-                let half = r.min(0.17);
-                c.rect(cx - half, cy - half, 2.0 * half, 2.0 * half, t.ink);
+        for (x, d, seen) in [(0, 2, x0 == 0), (w - 1, 0, x1 == w)] {
+            if seen {
+                (y0..y1).for_each(|y| stub(x, y, d));
             }
         }
-        // Loose ends: connections that meet nothing.
-        for (d, (dx, dy)) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].into_iter().enumerate() {
-            let (px, py) = (cx + dx * 0.38, cy + dy * 0.38);
-            let r = room(px, py).min(0.08);
-            if m >> d & 1 == 1 && r > 0.0 && edge(self.w, self.h, self.wrap, &self.cm, i, d) == 1 {
-                c.disc(px, py, r, t.err);
+    }
+}
+
+/// A tile is the sides' code times [`ENDS`], plus [`LIT`] and [`SOURCE`].
+/// Without connections it is an empty cell.
+const LIT: u16 = 1;
+const SOURCE: u16 = 2;
+const ENDS: u16 = 4;
+
+/// The piece of a tile with its cell's top left corner at (fx, fy). A sliding
+/// piece is cut to the board: `clip` is the axis (`true`: vertical) and
+/// the board's far edge along it. What is round or lies across the motion
+/// shrinks as it nears an edge, reaching at most [`SPILL`] past it.
+fn piece(c: &mut Canvas, t: &Theme, tile: u16, fx: f32, fy: f32, clip: Option<(bool, f32)>) {
+    let mut sides = [0; 4];
+    let mut code = tile / ENDS;
+    for side in &mut sides {
+        *side = code % 3;
+        code /= 3;
+    }
+    let ends = sides.iter().filter(|&&side| side > 0).count();
+    let colour = if tile & LIT != 0 { t.accent } else { t.ink_soft };
+    let (cx, cy) = (fx + 0.5, fy + 0.5);
+    // How far from a point something may reach along the motion.
+    let room = |x: f32, y: f32| {
+        clip.map_or(f32::INFINITY, |(vert, far)| {
+            let at = if vert { y } else { x };
+            (at - 1.0).min(far - at) + SPILL
+        })
+    };
+    let cut = |x: f32, y: f32| match clip {
+        Some((false, far)) => (x.clamp(1.0, far), y),
+        Some((true, far)) => (x, y.clamp(1.0, far)),
+        None => (x, y),
+    };
+    for (d, (ex, ey)) in [(fx + 1.0, cy), (cx, fy + 1.0), (fx, cy), (cx, fy)].into_iter().enumerate() {
+        if sides[d] > 0 {
+            let ((ax, ay), (bx, by)) = (cut(cx, cy), cut(ex, ey));
+            let across = clip.is_some_and(|(vert, _)| (d % 2 == 1) != vert);
+            let width = if across { 0.2f32.min(2.0 * room(cx, cy)) } else { 0.2 };
+            if (ax, ay) != (bx, by) && width > 0.0 {
+                c.line(ax, ay, bx, by, width, colour);
             }
+        }
+    }
+    let r = room(cx, cy);
+    if r > 0.0 {
+        c.disc(cx, cy, r.min(if ends == 1 { 0.19 } else { 0.12 }), colour);
+        if tile & SOURCE != 0 {
+            let half = r.min(0.17);
+            c.rect(cx - half, cy - half, 2.0 * half, 2.0 * half, t.ink);
+        }
+    }
+    // Loose ends: connections that meet nothing.
+    for (d, (dx, dy)) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].into_iter().enumerate() {
+        let (px, py) = (cx + dx * 0.38, cy + dy * 0.38);
+        let r = room(px, py).min(0.08);
+        if sides[d] == 2 && r > 0.0 {
+            c.disc(px, py, r, t.err);
         }
     }
 }
@@ -679,6 +800,46 @@ fn arrow(c: &mut Canvas, cx: f32, cy: f32, dx: f32, dy: f32, colour: u32) {
     c.line(cx - dx * 0.22, cy - dy * 0.22, tx, ty, 0.08, colour);
     for side in [-1.0f32, 1.0] {
         c.line(tx, ty, tx - dx * 0.18 - dy * 0.15 * side, ty - dy * 0.18 + dx * 0.15 * side, 0.08, colour);
+    }
+}
+
+impl Tiles for SlideGame {
+    fn grid(&self) -> TileGrid {
+        TileGrid { x: 1.0, y: 1.0, w: self.w, h: self.h }
+    }
+
+    fn count(&self) -> usize {
+        81 * ENDS as usize
+    }
+
+    fn draw_tile(&self, tile: usize, t: &Theme, c: &mut Canvas) {
+        c.rect(0.0, 0.0, 1.0, 1.0, t.cell);
+        for at in [0.0, 1.0] {
+            c.line(at, 0.0, at, 1.0, 0.0, t.grid);
+            c.line(0.0, at, 1.0, at, 0.0, t.grid);
+        }
+        if tile >= ENDS as usize {
+            piece(c, t, tile as u16, 0.0, 0.0, None);
+        }
+    }
+
+    fn row(&self, y: usize, x0: usize, moving: bool, out: &mut [u16]) {
+        let sliding = self.slid.filter(|_| moving);
+        for (x, out) in (x0..).zip(out) {
+            let gone = sliding.is_some_and(|(vert, line, _)| line == if vert { x } else { y });
+            *out = if gone { 0 } else { self.tile(y * self.w + x) };
+        }
+    }
+
+    fn draw_over(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        let bv = View { x0: v.x0 - 1.0, y0: v.y0 - 1.0, x1: v.x1 - 1.0, y1: v.y1 - 1.0, scale: v.scale };
+        let slid = self.slid.filter(|_| t < 1.0);
+        self.frame(th, c);
+        self.stubs(&bv, th, c, slid.map(|(vert, line, _)| (vert, line)));
+        if let Some(slid) = slid {
+            self.sliding(&bv, th, c, slid, 1.0 - t);
+        }
+        self.arrows(&bv, th, c);
     }
 }
 
@@ -859,5 +1020,117 @@ mod tests {
         let g = parse(&d).unwrap();
         assert!(!g.solved && !g.tracked());
         assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+
+    /// A picture of `size` world units at `scale` pixels each: every shape
+    /// that holds a pixel's middle paints it, in order.
+    struct Picture {
+        w: usize,
+        scale: f32,
+        pixels: Vec<f32>,
+    }
+
+    impl Picture {
+        fn new((w, h): (f32, f32), scale: f32) -> Picture {
+            let (w, h) = ((w * scale) as usize, (h * scale) as usize);
+            Picture { w, scale, pixels: vec![-1.0; w * h] }
+        }
+
+        /// Paint `cmds`, moved by `at`, on the pixels within `clip` (x0, y0, x1, y1).
+        fn paint(&mut self, cmds: &[f32], at: (f32, f32), clip: [f32; 4]) {
+            let mut rest = cmds;
+            while let Some(&kind) = rest.first() {
+                let len = match kind as u32 {
+                    1 => 6,
+                    2 => 7,
+                    3 => 5,
+                    other => panic!("command {other}"),
+                };
+                let (cmd, after) = rest.split_at(len);
+                rest = after;
+                // No middle of a pixel lies on an edge of a shape.
+                let mid = |p: usize| (p as f32 + 0.513) / self.scale;
+                for (p, pixel) in self.pixels.iter_mut().enumerate() {
+                    let (x, y) = (mid(p % self.w), mid(p / self.w));
+                    if x < clip[0] || y < clip[1] || x >= clip[2] || y >= clip[3] {
+                        continue;
+                    }
+                    let (x, y) = (x - at.0, y - at.1);
+                    let inside = match len {
+                        6 => x >= cmd[1] && y >= cmd[2] && x < cmd[1] + cmd[3] && y < cmd[2] + cmd[4],
+                        5 => (x - cmd[1]).hypot(y - cmd[2]) < cmd[3],
+                        _ => {
+                            let (dx, dy) = (cmd[3] - cmd[1], cmd[4] - cmd[2]);
+                            let long = dx.hypot(dy);
+                            let along = ((x - cmd[1]) * dx + (y - cmd[2]) * dy) / long;
+                            let off = ((x - cmd[1]) * dy - (y - cmd[2]) * dx) / long;
+                            let half = (cmd[5] / 2.0).max(0.5 / self.scale);
+                            (0.0..=long).contains(&along) && off.abs() < half
+                        }
+                    };
+                    if inside {
+                        *pixel = cmd[len - 1];
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tiles_show_the_picture_draw_does() {
+        let all = [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY];
+        for (params, seed) in [("w=5,h=4", "a"), ("w=4,h=6,wrap=on", "b"), ("w=8,h=3", "c")] {
+            let mut g = game(params, seed);
+            // At rest, then a row and a column in the middle of a drag.
+            let shifts = [None, Some((false, 1, 1)), Some((true, 2, -2))];
+            for shift in shifts {
+                if let Some((vert, line, k)) = shift {
+                    g.apply(SlideMove::Shift { vert, line, k, undo: false });
+                }
+                for (scale, t) in [(8.0, 1.0), (13.0, 0.3), (40.0, 0.5), (40.0, 1.0)] {
+                    let (w, h) = g.size();
+                    let v = View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale };
+                    let mut c = Canvas::default();
+                    g.draw_anim(&v, &Theme::LIGHT, &mut c, t);
+                    let mut drawn = Picture::new(g.size(), scale);
+                    drawn.paint(&c.cmds, (0.0, 0.0), all);
+                    let mut tiled = Picture::new(g.size(), scale);
+                    let moving = t < 1.0 && g.anim_ms() > 0;
+                    for y in 0..g.h {
+                        let mut row = vec![0; g.w];
+                        g.row(y, 0, moving, &mut row);
+                        for (x, &tile) in row.iter().enumerate() {
+                            assert!((tile as usize) < g.count());
+                            let (fx, fy) = (x as f32 + 1.0, y as f32 + 1.0);
+                            c.clear();
+                            g.draw_tile(tile as usize, &Theme::LIGHT, &mut c);
+                            tiled.paint(&c.cmds, (fx, fy), [fx, fy, fx + 1.0, fy + 1.0]);
+                        }
+                    }
+                    c.clear();
+                    g.draw_over(&v, &Theme::LIGHT, &mut c, t);
+                    tiled.paint(&c.cmds, (0.0, 0.0), all);
+                    // Outside the board's cells `draw` paints nothing under its shapes either.
+                    let wrong = drawn.pixels.iter().zip(&tiled.pixels).filter(|(a, b)| a != b).count();
+                    assert_eq!(wrong, 0, "{params} {shift:?} scale {scale} t {t}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cached_sides_follow_every_shift() {
+        for params in ["w=3,h=3", "w=5,h=4", "w=4,h=6,wrap=on"] {
+            let mut g = game(params, "looks");
+            let mut rng = Rng::new(9);
+            for _ in 0..200 {
+                let vert = rng.below(2) == 1;
+                let line = rng.below(if vert { g.w } else { g.h }) as u32;
+                g.apply(SlideMove::Shift { vert, line, k: rng.below(5) as i32 - 2, undo: false });
+                for i in 0..g.w * g.h {
+                    assert_eq!(g.ends[i], g.ends_of(i), "{params} cell {i}");
+                }
+            }
+        }
     }
 }
