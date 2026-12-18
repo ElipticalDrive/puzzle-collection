@@ -773,12 +773,21 @@ function showPuzzle() {
       button.dataset.color = '';
       button.style.background = css(tool.color);
     }
+    if (tool.label.length > 2) button.classList.add('word');
     button.addEventListener('click', () => {
       engine.setTool(i);
       refresh();
     });
     bar.append(button);
   });
+  fitTools();
+}
+
+/** Tools that would scroll in their usual rows are laid out as a grid of small buttons instead. */
+function fitTools() {
+  const bar = $('tools');
+  bar.classList.remove('compact');
+  bar.classList.toggle('compact', bar.scrollHeight > bar.clientHeight + 1);
 }
 
 /** The line that says what this puzzle is: parameters, preset, seed. */
@@ -1439,6 +1448,7 @@ $('chooser').addEventListener('focusout', (e) => {
   if (e.relatedTarget && !e.relatedTarget.closest('#chooser, #pick')) closeChooser();
 });
 window.addEventListener('resize', () => {
+  fitTools();
   placeMenu();
   placeChooser();
 });
