@@ -2,8 +2,8 @@
 //! covered the moment it is registered in `puzzles::all`.
 
 use efpc_core::{
-    Button, Canvas, Command, Input, Params, Play, Rng, SOLVE_ENTRIES, Saved, Theme, View, catalog_json, find, generate,
-    key, load, puzzles,
+    Button, Canvas, Command, Input, Params, Play, Rng, Row, SOLVE_ENTRIES, Saved, Theme, View, catalog_json, find,
+    generate, key, load, puzzles,
 };
 
 mod forms;
@@ -777,10 +777,12 @@ fn every_first_preset_is_a_fair_first_board() {
 }
 
 /// The undo tree says what a move changed, in a form that `forms/mod.rs` lists
-/// (and `label_fit.rs` so measures at its longest).
+/// (and `label_fit.rs` so measures at its longest), and every form listed is
+/// made: by random play, or else by the moves of `directed`.
 #[test]
 fn moves_have_names() {
     let forms = forms::forms();
+    let mut made = std::collections::HashSet::new();
     for (id, params) in cases() {
         let (_, listed) = forms.iter().find(|(f, _)| *f == id).unwrap_or_else(|| panic!("{id}: no forms"));
         let listed: Vec<String> = listed.iter().map(|f| forms::shape(f)).collect();
@@ -801,12 +803,84 @@ fn moves_have_names() {
                 if label != "Start" && !label.starts_with("Solve") {
                     let shape = forms::shape(&label);
                     assert!(listed.contains(&shape), "{id} {params}: {label:?} is not in forms/mod.rs");
+                    made.insert((id, shape));
                     named += 1;
                 }
             }
         }
         assert!(named > 0, "{id} {params}: no move was played");
     }
+    for (id, label) in directed() {
+        made.insert((id, forms::shape(&label)));
+    }
+    let never: Vec<String> = forms
+        .iter()
+        .flat_map(|(id, listed)| listed.iter().map(move |form| (*id, form)))
+        .filter(|(id, form)| !made.contains(&(*id, forms::shape(form))))
+        .map(|(id, form)| format!("{id}: {form}"))
+        .collect();
+    assert!(never.is_empty(), "listed in forms/mod.rs and made by no test: {never:#?}");
+}
+
+/// The labels of moves that random play does not come by, each played for.
+fn directed() -> Vec<(&'static str, String)> {
+    let start = |id: &str, params: &str| {
+        let desc = generate(id, params, "directed").unwrap();
+        Play::new(id, params, "directed", &desc).unwrap()
+    };
+    let last = |play: &Play| {
+        let game = play.game();
+        let here = game.history().into_iter().find(|row| row.flags & Row::HEAD != 0).unwrap();
+        game.node_label(here.node)
+    };
+    let (button, mut out) = (Button::Left, Vec::new());
+
+    // Three lines along the top. A press on the first takes it away and the
+    // drag on from there the rest; undone while the button is still held, the
+    // drag is a move of its own.
+    let mut play = start("slither", "");
+    let stroke = |play: &mut Play, undo: bool| {
+        play.input(&Input::Down { x: 0.5, y: 0.0, button });
+        if undo {
+            play.command(Command::Undo);
+        }
+        // From one corner of the grid to another, the second two along.
+        for x in [1.0, 3.0] {
+            play.input(&Input::Drag { x, y: 0.0, button });
+        }
+        play.input(&Input::Up { x: 3.0, y: 0.0, button });
+    };
+    stroke(&mut play, false);
+    stroke(&mut play, true);
+    assert_eq!(last(&play), "2 edges cleared");
+    out.push(("slither", last(&play)));
+
+    // Every ray fired, so that a check has none left to show what is wrong;
+    // then balls in the first cells, more each time, until the check says so.
+    let mut play = start("raydeduction", "");
+    let click = |play: &mut Play, x: f32, y: f32| {
+        play.input(&Input::Down { x, y, button });
+        play.input(&Input::Up { x, y, button });
+    };
+    let (w, h) = play.game().size();
+    let (w, h) = (w as usize - 2, h as usize - 2);
+    for i in 0..w {
+        click(&mut play, i as f32 + 1.5, 0.5);
+        click(&mut play, i as f32 + 1.5, h as f32 + 1.5);
+    }
+    for i in 0..h {
+        click(&mut play, 0.5, i as f32 + 1.5);
+        click(&mut play, w as f32 + 1.5, i as f32 + 1.5);
+    }
+    for i in 0..w * h {
+        click(&mut play, (i % w) as f32 + 1.5, (i / w) as f32 + 1.5);
+        play.input(&Input::Key(key::ENTER));
+        if last(&play) == "marks checked: wrong" {
+            out.push(("raydeduction", last(&play)));
+            break;
+        }
+    }
+    out
 }
 
 /// Click every cell followed by every cell two along a row or column from it.

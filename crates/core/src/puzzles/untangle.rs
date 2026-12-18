@@ -1739,8 +1739,8 @@ impl Rules for Tangle {
         } else {
             "down"
         };
+        // No move leaves a point where it was.
         let way = match (along, across) {
-            _ if dx == 0 && dy == 0 => "moved".into(),
             ("", one) | (one, "") => one.into(),
             (a, b) => format!("{a}-{b}"),
         };

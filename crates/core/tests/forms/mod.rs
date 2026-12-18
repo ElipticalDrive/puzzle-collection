@@ -16,7 +16,7 @@ bridges: {no bridge,bridge} A-{B,C} | bridge A-{B,C} x4
 calcudoku: r30c30 = 30 | r30c30 cleared
 codebreaker: hole 20 cleared | hole 20 colour 12 | guess 100
 cube: roll to A
-dominosa: {remove,domino,cross,uncross} r200c201-{r201c201,r200c202}
+dominosa: {remove,domino,cross,uncross} {r200c202,r201c201}-r201c202
 fillomino: A = 9000000 | A cleared
 fivecells: A-{B,C} {wall,open,cleared}
 flood: fill colour 10
@@ -37,16 +37,16 @@ lights: A pressed
 lits: A {shaded,dot,cleared}
 magnets: A {+,-,blank,cleared}
 map: A colour 64 | A cleared | 4500000 regions {painted,cleared}
-masyu: {line,cross,clear} A-{B,C} | 9999 {lines drawn,crosses,edges cleared}
+masyu: {line,cross,clear} A-{B,C} | 9999999 {lines drawn,crosses,edges cleared}
 mines: A {opened,flagged,unflagged} | 9000000 cells opened
 mosaic: A {black,white,cleared}
 nonogram: A {filled,marked empty,cleared}
 norinori: A {shaded,dot,cleared}
-numberlink: path 666666: 1 cell | path 666666: 9999 {cells,erased} | path 666666 {redrawn,joined}
+numberlink: path 2000000: 1 cell | path 999999: 4000000 {cells,erased} | path 2000000 {redrawn,joined}
 numberpath: A = 4000000 | A cleared
 nurikabe: A {shaded,dot,cleared}
 pegs: A jumps {right,left,down,up}
-pipes: A turned {right,left,twice}
+pipes: A turned {right,left}
 raydeduction: check: ray {top,bottom,left,right} 1000 | ray {top,bottom,left,right} 1000 {fired,taken back} | marks checked: {right,wrong} | A {ball,locked,cleared}
 ripple: A = 9 | A cleared
 rowshift: row 2000 {left,right} 1999 | column 2000 {up,down} 1999
@@ -57,7 +57,7 @@ slants: A {\\,/,cleared}
 slidepipes: row 1000 {left,right} 999 | column 1000 {up,down} 999
 sliding: 999 tiles {left,right,up,down} | tile 999999 {left,right,up,down}
 slidingblocks: A to D | A to B
-slither: {line,cross,clear} {above,below,left of,right of} A | 9999 {lines drawn,crosses,edges cleared}
+slither: {line,cross,clear} {above,below,left of,right of} A | 9999999 {lines drawn,crosses,edges cleared}
 starbattle: A {star,dot,cleared}
 sudoku: r64c64 = 64 | r64c64 cleared | r64c64 note 64
 suguru: A = 9 | A cleared
@@ -66,7 +66,7 @@ thermometers: A marks cleared | A empty above 2999 | A filled to 3000
 tracks: {track,cross,clear} A-{B,C} | A {has track,no track,cleared} | 9999999 edges changed
 tubesort: tube 9999 to 9999
 twiddle: A turned {right,left}
-untangle: point 200000 {left,right,up,down,up-left,up-right,down-left,down-right,moved}
+untangle: point 200000 {left,right,up,down,up-left,up-right,down-left,down-right}
 yajilin: {line,cross,clear} A-{B,C} | A {shaded,dot,cleared} | 9999999 edges changed
 ";
 
@@ -90,7 +90,6 @@ fn expand(form: &str) -> Vec<String> {
 
 /// A label or a listed form with what varies taken out: the moves a stroke
 /// adds, every cell, number and letter written in.
-#[allow(dead_code)] // `label_fit.rs` needs only the forms.
 pub fn shape(label: &str) -> String {
     // "and 7 more", or "+7" where that was too long.
     let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
