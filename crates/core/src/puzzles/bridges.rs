@@ -31,8 +31,12 @@ const MAX_SIDE: usize = 2000;
 const NONE: u32 = u32::MAX;
 /// Up to this many islands the generator proves the solution unique.
 const UNIQUE_LIMIT: usize = 250;
-/// Regrowth attempts while looking for a provably unique network.
-const TRIES: usize = 400;
+/// Networks drawn while looking for a provably unique one.
+const TRIES: usize = 40;
+/// Growths of a small board of which the one with most islands is used.
+const DRAWS: usize = 8;
+/// The solver is asked for a proof once deduction leaves this few links open.
+const SEARCH_OPEN: usize = 8;
 /// Search nodes the solver may spend on one network.
 const NODE_BUDGET: i32 = 3000;
 /// Below this many pixels per cell the board is drawn as flat samples.
@@ -65,8 +69,8 @@ impl Puzzle for Bridges {
          down or right, Enter does as D and X as S. Each island needs exactly its number of bridges and all islands must \
          form one network. Any such network wins. Up to about 250 islands the puzzle is proved to have exactly \
          one solution; larger boards are made from a random network and any valid answer wins. The islands \
-         setting is an upper limit: large boards reach about 31% of the cells, boards of up to about 250 islands \
-         often only about 20%. Islands turn \
+         setting is an upper limit: boards reach about 31% of the cells at most, small ones sometimes a little \
+         less. Islands turn \
          green when their number is met and red when it is exceeded."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -91,12 +95,23 @@ impl Puzzle for Bridges {
         let tries = if proving { TRIES } else { 1 };
         let mut best: Option<(Layout, Vec<u8>)> = None;
         for _ in 0..tries {
-            let (cells, edges) = if proving { grow(w, h, max, target, rng) } else { spread(w, h, max, target, rng) };
+            // A small board saturates at varying numbers of islands: take the
+            // fullest of a few.
+            let (mut cells, mut edges) = spread(w, h, max, target, rng);
+            for _ in 1..if proving { DRAWS } else { 1 } {
+                if cells.len() >= target {
+                    break;
+                }
+                let next = spread(w, h, max, target, rng);
+                if next.0.len() > cells.len() {
+                    (cells, edges) = next;
+                }
+            }
             if cells.len() < 2 {
                 continue;
             }
-            let (lay, sol) = Layout::with_solution(w, h, max, cells, &edges);
-            let unique = !proving || Solver::new(&lay, &sol).proves_unique();
+            let (lay, mut sol) = Layout::with_solution(w, h, max, cells, &edges);
+            let unique = !proving || tune(&lay, &mut sol, rng);
             if unique {
                 best = Some((lay, sol));
                 break;
@@ -264,12 +279,13 @@ fn neighbour(w: usize, h: usize, i: usize, d: usize) -> Option<usize> {
     }
 }
 
-/// Grows a network on a board too large to prove, filling all of it: islands
+/// Grows a network, filling the whole board: islands
 /// sprout from islands that still have room until none has, and then ends of
 /// branches and straight-through islands are taken away again, all over the
 /// board, down to `target`. Stopping the growth at the target would leave the
 /// parts not yet reached empty. Short bridges pack tighter, so dense boards
 /// get shorter ones; about 31% of the cells is as dense as this gets.
+/// Returns the island cells and the bridges.
 fn spread(w: usize, h: usize, max: usize, target: usize, rng: &mut Rng) -> (Vec<u32>, Vec<(u32, u32, u8)>) {
     let step = match target * 100 / (w * h) {
         0..=21 => MAX_STEP,
@@ -277,7 +293,7 @@ fn spread(w: usize, h: usize, max: usize, target: usize, rng: &mut Rng) -> (Vec<
         26..=27 => 4,
         _ => 3,
     };
-    // As in `grow`.
+    // 0 free, 1 island, 2 horizontal bridge, 3 vertical bridge.
     let mut occ = vec![0u8; w * h];
     let mut cells = vec![rng.below(w * h) as u32];
     occ[cells[0] as usize] = 1;
@@ -396,72 +412,68 @@ fn spread(w: usize, h: usize, max: usize, target: usize, rng: &mut Rng) -> (Vec<
     (left.iter().map(|&i| cells[i as usize]).collect(), edges)
 }
 
-/// Grows a network of islands. Returns the island cells and the bridges.
-fn grow(w: usize, h: usize, max: usize, target: usize, rng: &mut Rng) -> (Vec<u32>, Vec<(u32, u32, u8)>) {
-    // 0 free, 1 island, 2 horizontal bridge, 3 vertical bridge.
-    let mut occ = vec![0u8; w * h];
-    let mut cells = vec![rng.below(w * h) as u32];
-    occ[cells[0] as usize] = 1;
-    let mut edges = Vec::new();
-    let mut attempts = target * 40 + 200;
-    while cells.len() < target && attempts > 0 {
-        attempts -= 1;
-        let c = cells[rng.below(cells.len())] as usize;
-        let d = rng.below(4);
-        let join = rng.below(6) == 0;
-        let limit = if join { 12 } else { MAX_STEP };
-        // Walk over free cells.
-        let (mut cur, mut free, mut hit) = (c, 0usize, None);
-        while free < limit {
-            let Some(nx) = neighbour(w, h, cur, d) else { break };
-            match occ[nx] {
-                0 => {
-                    free += 1;
-                    cur = nx;
-                }
-                1 => {
-                    hit = Some(nx);
-                    break;
-                }
-                _ => break,
-            }
-        }
-        let horiz = d.is_multiple_of(2);
-        let mark = if horiz { 2 } else { 3 };
-        let k = (rng.below(max) + 1) as u8;
-        if join {
-            let Some(other) = hit.filter(|_| free >= 1) else { continue };
-            let mut p = c;
-            for _ in 0..free {
-                p = neighbour(w, h, p, d).unwrap();
-                occ[p] = mark;
-            }
-            edges.push((c as u32, other as u32, k));
-            continue;
-        }
-        if free < 2 {
-            continue;
-        }
-        let dist = 2 + rng.below(free - 1);
-        let mut path = c;
-        for _ in 0..dist {
-            path = neighbour(w, h, path, d).unwrap();
-        }
-        // The new island may touch nothing but the bridge that reaches it.
-        let back = (d + 2) % 4;
-        if (0..4).any(|e| e != back && neighbour(w, h, path, e).is_some_and(|q| occ[q] == 1)) {
-            continue;
-        }
-        let mut p = c;
-        for _ in 0..dist - 1 {
-            p = neighbour(w, h, p, d).unwrap();
-            occ[p] = mark;
-        }
-        occ[path] = 1;
-        cells.push(path as u32);
-        edges.push((c as u32, path as u32, k));
+/// Changes bridge counts of a network, islands staying where they are, until
+/// its numbers are proved to have one solution. A change picks a link that
+/// deduction cannot settle, gives it another count and is kept when no more
+/// links are left open than before. False when that leads nowhere.
+fn tune(lay: &Layout, sol: &mut [u8], rng: &mut Rng) -> bool {
+    let mut solver = Solver::new(lay, sol);
+    let mut open = solver.open_links();
+    if open.len() <= SEARCH_OPEN && solver.proves_unique() {
+        return true;
     }
-    (cells, edges)
+    for _ in 0..40 + lay.cells.len() * 2 {
+        if open.is_empty() {
+            return false;
+        }
+        let l = open[rng.below(open.len())];
+        let old = sol[l];
+        let new = (old as usize + 1 + rng.below(lay.max)) % (lay.max + 1);
+        let new = new as u8;
+        if old == 0 && solver.cross[l].iter().any(|&c| sol[c as usize] > 0) {
+            continue;
+        }
+        sol[l] = new;
+        if new == 0 && !joined(lay, sol) {
+            sol[l] = old;
+            continue;
+        }
+        solver.add(l, new as i32 - old as i32);
+        let next = solver.open_links();
+        if next.len() > open.len() {
+            sol[l] = old;
+            solver.add(l, old as i32 - new as i32);
+            continue;
+        }
+        open = next;
+        if open.len() <= SEARCH_OPEN && solver.proves_unique() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the bridges join all islands.
+fn joined(lay: &Layout, cnt: &[u8]) -> bool {
+    let mut seen = vec![false; lay.cells.len()];
+    let mut stack = vec![0usize];
+    seen[0] = true;
+    let mut met = 1;
+    while let Some(i) = stack.pop() {
+        for &l in &lay.nb[i] {
+            if l == NONE || cnt[l as usize] == 0 {
+                continue;
+            }
+            let lk = &lay.links[l as usize];
+            let j = if lk.a as usize == i { lk.b } else { lk.a } as usize;
+            if !seen[j] {
+                seen[j] = true;
+                met += 1;
+                stack.push(j);
+            }
+        }
+    }
+    met == seen.len()
 }
 
 // ---------------------------------------------------------------- solver
@@ -496,6 +508,22 @@ impl<'a> Solver<'a> {
             }
         }
         Solver { lay, num, cross }
+    }
+
+    /// Changes the bridge count of a link in the numbers.
+    fn add(&mut self, l: usize, by: i32) {
+        let lk = &self.lay.links[l];
+        self.num[lk.a as usize] += by;
+        self.num[lk.b as usize] += by;
+    }
+
+    /// The links whose count deduction alone does not settle.
+    fn open_links(&self) -> Vec<usize> {
+        let m = self.lay.links.len();
+        let mut lo = vec![0u8; m];
+        let mut hi = vec![self.lay.max as u8; m];
+        self.propagate(&mut lo, &mut hi);
+        (0..m).filter(|&l| hi[l] > lo[l]).collect()
     }
 
     /// True when exactly one network satisfies the numbers, and the solver
@@ -1166,7 +1194,7 @@ mod tests {
         let mut rng = Rng::new(7);
         let (mut uniq, mut multi) = (0, 0);
         for _ in 0..300 {
-            let (cells, edges) = grow(6, 6, 2, 7, &mut rng);
+            let (cells, edges) = spread(6, 6, 2, 7, &mut rng);
             if cells.len() < 2 {
                 continue;
             }
@@ -1271,6 +1299,37 @@ mod tests {
                     assert!(got * 100 <= w * h * 34, "{w}x{h} {percent}%: {got} islands");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn small_boards_reach_the_islands_asked_for() {
+        for side in [7, 10, 15, 25] {
+            for percent in [10, 25, 40] {
+                for seed in 0..12 {
+                    let params = format!("w={side},h={side},islands={percent}");
+                    let (lay, _) = make(&params, &format!("m{seed}"));
+                    // Two thirds of what was asked, or of what large boards reach.
+                    let floor = side * side * percent.min(31) * 2 / 300;
+                    assert!(lay.cells.len() >= floor, "{params} m{seed}: {} islands", lay.cells.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn boards_over_the_limit_are_unchanged() {
+        // Length and FNV-1a of the descriptions for seed "gold".
+        for (params, len, hash) in [
+            ("w=50,h=40", 1415, 0xca12dc464888f8c7u64),
+            ("w=30,h=30,islands=40", 776, 0xfc6c02af8aa34ed9),
+            ("w=40,h=40,max=1,islands=16", 693, 0xe5f25e4c9dbffff3),
+            ("w=300,h=200", 44507, 0xd3dce82d3264279c),
+            ("w=64,h=40,max=4,islands=10", 672, 0xf992dd17ed7e376a),
+        ] {
+            let d = generate("bridges", params, "gold").unwrap();
+            let got = d.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+            assert_eq!((d.len(), got), (len, hash), "{params}");
         }
     }
 
