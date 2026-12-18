@@ -37,6 +37,9 @@ const MAX_SIDE: usize = 2000;
 const LONGEST: usize = 9;
 /// How many numbers are worked out to see where a supposed colour leads.
 const PROBE_LOOKS: usize = 30;
+/// The most cells of a hard board: one of this size takes about 20 s to
+/// generate in WebAssembly, and the time grows with the cells.
+const HARD_CELLS: usize = 900_000;
 
 const EASY: i64 = 0;
 const HARD: i64 = 2;
@@ -63,7 +66,8 @@ impl Puzzle for LongestRun {
          column; the number is the length of the longer one (1: all its neighbours have the other colour). Every \
          board has exactly one answer. Easy: every number's colour is given, and looking at one number at a time is \
          enough. Normal: the numbers' colours are to be found too, from a few given cells. Hard: now and then suppose \
-         a colour and see a number nearby become impossible. Cells with a dot in the corner are given. Left click or tap \
+         a colour and see a number nearby become impossible; a hard board has at most 900,000 cells, and a larger size \
+         asked for is made smaller in the same shape. Cells with a dot in the corner are given. Left click or tap \
          cycles a cell from empty to purple to yellow and back; right click goes the other way. Dragging paints what \
          the first cell got; dragging from a given cell paints its colour. A number fades when its runs are complete \
          and turns red when it can no longer be right. Keys: the arrows move a frame, Enter clicks its cell, X \
@@ -86,8 +90,15 @@ impl Puzzle for LongestRun {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        let (w, h) = sized(p.usize("w"), p.usize("h"), p.get("diff"));
+        p.set("w", w as i64);
+        p.set("h", h as i64);
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
-        let (w, h, diff) = (p.usize("w"), p.usize("h"), p.get("diff"));
+        let diff = p.get("diff");
+        let (w, h) = sized(p.usize("w"), p.usize("h"), diff);
         // A hard board should need supposing; a small one may need a few tries.
         let mut tries = if diff == HARD { 4000 / (w * h) } else { 0 };
         loop {
@@ -110,6 +121,17 @@ impl Puzzle for LongestRun {
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
         Ok(Session::boxed(RunGame::parse(desc)?))
     }
+}
+
+/// The size of the board made: a hard one above [`HARD_CELLS`] is made smaller,
+/// in the same shape.
+fn sized(w: usize, h: usize, diff: i64) -> (usize, usize) {
+    let cells = w as u64 * h as u64;
+    if diff != HARD || cells <= HARD_CELLS as u64 {
+        return (w, h);
+    }
+    let side = |s: usize| (s as u64 * s as u64 * HARD_CELLS as u64 / cells).isqrt() as usize;
+    (side(w), side(h))
 }
 
 fn pack(bits: impl ExactSizeIterator<Item = bool>) -> Vec<u8> {
@@ -162,7 +184,6 @@ fn ways(w: usize, h: usize, i: usize) -> [(isize, usize); 4] {
 /// `a` is set if some way to finish both runs takes exactly `a` cells that
 /// way. `None` if there is no such way. Colours: 0 undecided, 1, 2.
 fn arms(w: usize, h: usize, col: &[u8], i: usize, k: u8, n: usize) -> Option<[u16; 4]> {
-    tick(1);
     let far = ways(w, h, i).map(|(step, len)| {
         let mut mask = 0u16;
         for a in 0..n {
@@ -176,6 +197,12 @@ fn arms(w: usize, h: usize, col: &[u8], i: usize, k: u8, n: usize) -> Option<[u1
         }
         mask
     });
+    fit(far, n)
+}
+
+/// [`arms`] from the distances each way allows by itself.
+fn fit(far: [u16; 4], n: usize) -> Option<[u16; 4]> {
+    tick(1);
     let mirror = |m: u16| m.reverse_bits() >> (16 - n);
     // Both arms of a run of exactly n, and of a shorter one.
     let exact = |a: u16, b: u16| a & mirror(b);
@@ -197,21 +224,129 @@ fn arms(w: usize, h: usize, col: &[u8], i: usize, k: u8, n: usize) -> Option<[u1
     ])
 }
 
-/// Calls `f` with each cell whose number can see cell `i`: near enough in its
-/// row or column, and not behind cells of both colours.
-fn seen_from(w: usize, h: usize, col: &[u8], num: &[u8], i: usize, mut f: impl FnMut(usize)) {
-    for (step, len) in ways(w, h, i) {
-        let mut between = 0;
-        for d in 1..=len.min(LONGEST) {
-            let j = (i as isize + step * d as isize) as usize;
-            if num[j] as usize >= d {
-                f(j);
+/// The bits kept beyond each end of a line, as many as a window holds.
+const EDGE: usize = 16;
+
+/// The solver's colours once more, a bit per cell and colour along every row
+/// and every column, so that the cells each way from one are read at once.
+/// Beyond the ends of a line both colours are set: an edge stops either.
+struct Lines {
+    w: usize,
+    /// Bits from one row to the next, and from one column to the next.
+    row: usize,
+    column: usize,
+    /// Where the columns start.
+    columns: usize,
+    bits: [Vec<u8>; 2],
+    blank: Vec<u8>,
+    /// Where a number is shown.
+    numbers: Vec<u8>,
+}
+
+impl Lines {
+    fn new(w: usize, h: usize) -> Lines {
+        // Room for the edges and for reading four bytes from the last window.
+        let stride = |len: usize| ((len + 2 * EDGE).div_ceil(8) + 4) * 8;
+        let (row, column) = (stride(w), stride(h));
+        let columns = h * row;
+        let mut blank = vec![0u8; (columns + w * column) / 8];
+        let mut edges = |start: usize, len: usize| {
+            for k in (0..EDGE).chain(EDGE + len..2 * EDGE + len) {
+                blank[(start + k) / 8] |= 1 << ((start + k) % 8);
             }
-            between |= col[j];
-            if between == 3 {
-                break;
-            }
+        };
+        (0..h).for_each(|y| edges(y * row, w));
+        (0..w).for_each(|x| edges(columns + x * column, h));
+        let numbers = vec![0; blank.len()];
+        Lines { w, row, column, columns, bits: [blank.clone(), blank.clone()], blank, numbers }
+    }
+
+    fn clear(&mut self) {
+        self.bits.iter_mut().for_each(|b| b.copy_from_slice(&self.blank));
+        self.numbers.fill(0);
+    }
+
+    /// Where cell `i` is in its row and in its column.
+    fn places(&self, i: usize) -> [usize; 2] {
+        let (x, y) = (i % self.w, i / self.w);
+        [y * self.row + EDGE + x, self.columns + x * self.column + EDGE + y]
+    }
+
+    /// Give cell `i` colour `v`, or take it away again.
+    fn flip(&mut self, i: usize, v: u8) {
+        for at in self.places(i) {
+            self.bits[v as usize - 1][at / 8] ^= 1 << (at % 8);
         }
+    }
+
+    /// Show a number at cell `i`, or take it away.
+    fn number(&mut self, i: usize, shown: bool) {
+        for at in self.places(i) {
+            let bit = 1 << (at % 8);
+            self.numbers[at / 8] = self.numbers[at / 8] & !bit | if shown { bit } else { 0 };
+        }
+    }
+
+    /// The sixteen bits of a plane from `at` on.
+    fn window(bits: &[u8], at: usize) -> u16 {
+        let four = bits[at / 8..at / 8 + 4].try_into().expect("four bytes");
+        (u32::from_le_bytes(four) >> (at % 8)) as u16
+    }
+
+    /// The sixteen cells after place `at` of a line, the nearest in bit 0.
+    fn after(bits: &[u8], at: usize) -> u16 {
+        Self::window(bits, at + 1)
+    }
+
+    /// The sixteen cells before it, likewise.
+    fn before(bits: &[u8], at: usize) -> u16 {
+        Self::window(bits, at - EDGE).reverse_bits()
+    }
+
+    /// What [`arms`] reads of the board for cell `i`.
+    fn sight(&self, [across, down]: [usize; 2]) -> [[u16; 2]; 4] {
+        let [one, two] = &self.bits;
+        [
+            [Self::before(one, across), Self::before(two, across)],
+            [Self::after(one, across), Self::after(two, across)],
+            [Self::before(one, down), Self::before(two, down)],
+            [Self::after(one, down), Self::after(two, down)],
+        ]
+    }
+
+    /// What [`arms`] reads of the board for a cell of colour `k` with number
+    /// `n`, from the cell's [`Lines::sight`].
+    fn far(sight: &[[u16; 2]; 4], k: u8, n: usize) -> [u16; 4] {
+        // Not past the first cell of the other colour, nor onto one of its own.
+        let open = |own: u16, other: u16| !(own & !other) & (other ^ other.wrapping_sub(1)) & ((1 << n) - 1);
+        sight.map(|way| open(way[k as usize - 1], way[2 - k as usize]))
+    }
+
+    /// Calls `f` with each cell whose number can see cell `i`: near enough in
+    /// its row or column, and not behind cells of both colours.
+    fn seen_from(&self, i: usize, num: &[u8], mut f: impl FnMut(usize)) {
+        let [across, down] = self.places(i);
+        let [one, two] = &self.bits;
+        let w = self.w as isize;
+        let mut way = |read: fn(&[u8], usize) -> u16, at: usize, step: isize| {
+            // Up to the first cell by which both colours have come by.
+            let (a, b) = (read(one, at), read(two, at));
+            let through = |m: u16| m ^ m.wrapping_sub(1);
+            let reach = (through(a) | through(b)) as u32 & ((1 << LONGEST) - 1);
+            let mut near = read(&self.numbers, at) as u32 & reach;
+            while near != 0 {
+                let d = near.trailing_zeros() as isize + 1;
+                let j = (i as isize + step * d) as usize;
+                if num[j] as isize >= d {
+                    f(j);
+                }
+                near &= near - 1;
+            }
+        };
+        way(Self::before, across, -1);
+        way(Self::after, across, 1);
+        way(Self::before, down, -w);
+        way(Self::after, down, w);
     }
 }
 
@@ -223,13 +358,15 @@ struct Solver {
     hard: bool,
     /// 0 undecided, 1 or 2.
     col: Vec<u8>,
+    /// The same colours by lines.
+    lines: Lines,
     /// The numbers shown, 0 for none.
     num: Vec<u8>,
     left: usize,
     /// Numbers to work out.
     queue: VecDeque<u32>,
     queued: Vec<bool>,
-    /// Cells to suppose a colour of (hard boards).
+    /// Cells to suppose a colour of (hard boards): those next to a change.
     doubts: VecDeque<u32>,
     doubted: Vec<bool>,
     /// The cells coloured while supposing, in order.
@@ -246,6 +383,7 @@ impl Solver {
             h,
             hard,
             col: vec![0; n],
+            lines: Lines::new(w, h),
             num: vec![0; n],
             left: n,
             queue: VecDeque::new(),
@@ -261,13 +399,18 @@ impl Solver {
     /// Start again with what `shown` says of the board `sol`.
     fn start(&mut self, sol: &[u8], nums: &[u8], shown: &[u8]) {
         self.left = 0;
+        self.lines.clear();
         for (i, &s) in shown.iter().enumerate() {
             self.col[i] = if s & COLOUR != 0 { sol[i] } else { 0 };
             self.num[i] = if s & NUMBER != 0 { nums[i] } else { 0 };
+            if self.col[i] != 0 {
+                self.lines.flip(i, self.col[i]);
+            }
             self.left += (self.col[i] == 0) as usize;
         }
         for (i, &s) in shown.iter().enumerate() {
             if s & NUMBER != 0 {
+                self.lines.number(i, true);
                 self.enqueue(i);
             }
             if s != 0 {
@@ -288,8 +431,8 @@ impl Solver {
             return;
         }
         let (x, y) = (i % self.w, i / self.w);
-        for yy in y.saturating_sub(2)..=(y + 2).min(self.h - 1) {
-            for xx in x.saturating_sub(2)..=(x + 2).min(self.w - 1) {
+        for yy in y.saturating_sub(1)..=(y + 1).min(self.h - 1) {
+            for xx in x.saturating_sub(1)..=(x + 1).min(self.w - 1) {
                 let j = yy * self.w + xx;
                 if self.col[j] == 0 && !self.doubted[j] {
                     self.doubted[j] = true;
@@ -316,6 +459,7 @@ impl Solver {
             return self.col[i] == v;
         }
         self.col[i] = v;
+        self.lines.flip(i, v);
         self.left -= 1;
         if self.supposing {
             self.trail.push(i as u32);
@@ -327,7 +471,7 @@ impl Solver {
                 queue.push_back(j as u32);
             }
         };
-        seen_from(self.w, self.h, &self.col, &self.num, i, &mut add);
+        self.lines.seen_from(i, &self.num, &mut add);
         if self.num[i] != 0 {
             add(i);
         }
@@ -337,8 +481,9 @@ impl Solver {
 
     /// What follows for the cells around number `i` if its colour is `k`;
     /// false if it cannot be.
-    fn follows(&self, i: usize, k: u8, mut f: impl FnMut(usize, u8)) -> bool {
-        let Some(arms) = arms(self.w, self.h, &self.col, i, k, self.num[i] as usize) else { return false };
+    fn follows(&self, i: usize, sight: &[[u16; 2]; 4], k: u8, mut f: impl FnMut(usize, u8)) -> bool {
+        let n = self.num[i] as usize;
+        let Some(arms) = fit(Lines::far(sight, k, n), n) else { return false };
         for ((step, len), mask) in ways(self.w, self.h, i).into_iter().zip(arms) {
             let least = mask.trailing_zeros() as usize;
             let closed = mask.is_power_of_two() && least < len;
@@ -357,17 +502,23 @@ impl Solver {
         let mut found = std::mem::take(&mut self.found);
         found.clear();
         let known = self.col[i];
+        let sight = self.lines.sight(self.lines.places(i));
         let possible = if known != 0 {
-            self.follows(i, known, |j, v| found.push((j as u32, v)))
+            self.follows(i, &sight, known, |j, v| found.push((j as u32, v)))
         } else {
-            let one = self.follows(i, 1, |j, v| found.push((j as u32, v)));
+            let one = self.follows(i, &sight, 1, |j, v| found.push((j as u32, v)));
             let split = found.len();
-            let two = self.follows(i, 2, |j, v| found.push((j as u32, v)));
+            let two = self.follows(i, &sight, 2, |j, v| found.push((j as u32, v)));
             if one && two {
                 // Only what both colours have in common.
-                let (a, b) = found.split_at(split);
-                let both: Vec<_> = a.iter().filter(|c| b.contains(c)).copied().collect();
-                found = both;
+                let mut kept = 0;
+                for at in 0..split {
+                    if found[split..].contains(&found[at]) {
+                        found[kept] = found[at];
+                        kept += 1;
+                    }
+                }
+                found.truncate(kept);
             } else {
                 found.push((i as u32, if one { 1 } else { 2 }));
             }
@@ -402,7 +553,9 @@ impl Solver {
         }
         self.left += self.trail.len();
         for j in self.trail.drain(..) {
-            self.col[j as usize] = 0;
+            let j = j as usize;
+            self.lines.flip(j, self.col[j]);
+            self.col[j] = 0;
         }
         self.supposing = false;
         fails
@@ -569,6 +722,7 @@ impl Solver {
     fn tell(&mut self, i: usize, what: u8, num: u8, colour: u8) {
         if what & NUMBER != 0 {
             self.num[i] = num;
+            self.lines.number(i, true);
             self.enqueue(i);
             self.doubt_around(i);
         }
@@ -586,9 +740,11 @@ impl Solver {
         }
         if what & NUMBER != 0 {
             self.num[i] = num;
+            self.lines.number(i, true);
             self.look(i);
             if self.left == before {
                 self.num[i] = 0;
+                self.lines.number(i, false);
             }
         }
         self.left != before
@@ -996,6 +1152,11 @@ mod tests {
             for c in &mut s.col {
                 *c = if rng.below(2) == 0 { 0 } else { 1 + rng.below(2) as u8 };
             }
+            for c in 0..w * h {
+                if s.col[c] != 0 {
+                    s.lines.flip(c, s.col[c]);
+                }
+            }
             s.num[i] = 1 + rng.below(5) as u8;
             let cross: Vec<usize> = (0..w * h).filter(|c| (c % w == x || c / w == y) && s.col[*c] == 0).collect();
             let mut can = vec![0u8; w * h];
@@ -1027,6 +1188,60 @@ mod tests {
         let n = g.w * g.h;
         let shown = |i| if g.num[i] != 0 { NUMBER } else { 0 } | if bit(&g.given, i) { COLOUR } else { 0 };
         ((0..n).map(|i| g.truth(i)).collect(), (0..n).map(shown).collect())
+    }
+
+    #[test]
+    fn large_hard_boards_are_made_smaller_and_say_so() {
+        let n = |p: &str| crate::normalize("longestrun", p).unwrap();
+        assert_eq!(n("w=1000,h=1000,diff=hard"), "w=948,h=948,diff=hard");
+        assert_eq!(n("w=2000,h=500,diff=hard"), "w=1897,h=474,diff=hard");
+        assert_eq!(n("w=2000,h=3,diff=hard"), "w=2000,h=3,diff=hard");
+        for same in ["w=900,h=1000,diff=hard", "w=2000,h=2000,diff=normal", "w=1000,h=1000,diff=easy"] {
+            assert_eq!(n(same), same);
+        }
+        for side in [3, 4, 700, 949, 1999, 2000] {
+            let (w, h) = sized(side, 2000, HARD);
+            assert!(w * h <= HARD_CELLS && w >= 3 && h >= 3, "{side}: {w}x{h}");
+            assert_eq!(sized(w, h, HARD), (w, h));
+        }
+    }
+
+    #[test]
+    fn the_solver_reads_lines_as_cells() {
+        let (w, h) = (23, 14);
+        let mut rng = Rng::from_text("lines");
+        let col: Vec<u8> = (0..w * h).map(|_| [0, 1, 1, 1, 2, 2, 2][rng.below(7)]).collect();
+        let num: Vec<u8> = (0..w * h).map(|_| rng.below(10) as u8).collect();
+        let mut lines = Lines::new(w, h);
+        for i in 0..w * h {
+            if col[i] != 0 {
+                lines.flip(i, col[i]);
+            }
+            lines.number(i, num[i] != 0);
+        }
+        for i in 0..w * h {
+            let sight = lines.sight(lines.places(i));
+            for (k, n) in (1..=2).flat_map(|k| (1..=LONGEST).map(move |n| (k, n))) {
+                assert_eq!(fit(Lines::far(&sight, k, n), n), arms(w, h, &col, i, k, n), "cell {i}, {k}, {n}");
+            }
+            let mut want = Vec::new();
+            for (step, len) in ways(w, h, i) {
+                let mut between = 0;
+                for d in 1..=len.min(LONGEST) {
+                    let j = (i as isize + step * d as isize) as usize;
+                    if num[j] as usize >= d {
+                        want.push(j);
+                    }
+                    between |= col[j];
+                    if between == 3 {
+                        break;
+                    }
+                }
+            }
+            let mut seen = Vec::new();
+            lines.seen_from(i, &num, |j| seen.push(j));
+            assert_eq!(seen, want, "cell {i}");
+        }
     }
 
     #[test]
