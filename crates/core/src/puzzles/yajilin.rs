@@ -20,6 +20,10 @@
 //!    left it takes the one that tells the most (the fewest shadings of
 //!    that line agree with its count). A corner of a long side has no short
 //!    ray, so there it is shaded and its neighbours are the clues.
+//!    No number exceeds [`CLUE_CAP`]: a clue that would looks another way,
+//!    or shaded cells of its ray become clues. Boards too wide for that in
+//!    both directions ([`sparse`], unproven ones) instead keep every other
+//!    line along the short side nearly free of shading (see [`mark_sparse`]).
 //! 3. Up to [`SOLVE_LIMIT`] cells a solver proves the answer unique (cells:
 //!    shaded / loop / unknown, edges: line / no line / unknown; clue counts
 //!    along a line, shaded cells' neighbours are loop, loop cells have two
@@ -53,6 +57,8 @@ const ROUNDS: usize = 60;
 /// A clue looks along at most this many cells where one of its directions
 /// is that short, else along its shortest.
 const RAY_CAP: usize = 12;
+/// No clue's number is larger, on any board.
+const CLUE_CAP: usize = 9;
 /// Below this many pixels per cell the board is drawn as flat samples.
 const DETAIL_SCALE: f32 = 5.0;
 
@@ -132,6 +138,12 @@ fn far_corner(w: usize, h: usize, i: usize) -> bool {
     (x == 0 || x == w - 1) && (y == 0 || y == h - 1) && reach(w, h, i) > RAY_CAP
 }
 
+/// Whether the board is unproven and has cells so far from every edge that a
+/// ray of ordinary shading could count more than [`CLUE_CAP`].
+fn sparse(w: usize, h: usize) -> bool {
+    w * h > SOLVE_LIMIT && (w.min(h) - 1) / 2 > 2 * CLUE_CAP
+}
+
 fn is_clue(k: u8) -> bool {
     k >= CLUE
 }
@@ -154,7 +166,7 @@ impl Puzzle for Yajilin {
          Shaded cells may not touch by a side, every other white cell is visited once by a single closed loop, \
          and a clue counts the shaded cells in its arrow's direction. \
          Boards up to 1600 cells (40x40) have exactly one solution, found by deduction with some looking ahead; \
-         on larger boards any answer that keeps the rules wins."
+         on larger boards any answer that keeps the rules wins. No clue's number is above 9."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -211,14 +223,20 @@ fn make_board(w: usize, h: usize, rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
         for &i in &off {
             kind[i] = CLUE;
         }
-        for &i in &off {
-            mark_off(w, h, &mut kind, i, &tables, rng);
+        if sparse(w, h) {
+            mark_sparse(w, h, &mut kind, &off, &tables);
+        } else {
+            for &i in &off {
+                mark_off(w, h, &mut kind, i, &tables, rng);
+            }
         }
         let mut blob = blob;
         if n > SOLVE_LIMIT {
+            cap_counts(w, h, &mut kind, &tables, rng);
             return (kind, blob.edges());
         }
         for _ in 0..ROUNDS {
+            cap_counts(w, h, &mut kind, &tables, rng);
             let want = clue_counts(w, h, &kind);
             let (cell, edge) = {
                 let mut s = Solver::new(w, h, &kind, &want);
@@ -232,6 +250,7 @@ fn make_board(w: usize, h: usize, rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
                 break;
             }
         }
+        cap_counts(w, h, &mut kind, &tables, rng);
         last = Some((kind, blob.edges()));
     }
     last.expect("at least one attempt")
@@ -257,6 +276,70 @@ fn mark_off(w: usize, h: usize, kind: &mut [u8], i: usize, t: &InfoTables, rng: 
     } else {
         kind[i] = CLUE;
         kind[i] = CLUE + best_direction(w, h, kind, i, t, rng);
+    }
+}
+
+/// Shading for a [`sparse`] board, where `off` are the cells off the loop,
+/// all clues so far. Lines run along the short side. Odd lines shade whatever
+/// no neighbour forbids (the loop has no two cells off it one after the other
+/// there, see [`Blob::grow`], so they need next to no clues); even lines hold
+/// at most [`CLUE_CAP`] shaded cells each, and their other cells are clues,
+/// which can always look along their own line.
+fn mark_sparse(w: usize, h: usize, kind: &mut [u8], off: &[usize], t: &InfoTables) {
+    let columns = h <= w;
+    let line = |i: usize| if columns { i % w } else { i / w };
+    let mut used = vec![0usize; if columns { w } else { h }];
+    for parity in [1, 0] {
+        for &i in off.iter().filter(|&&i| line(i) % 2 == parity) {
+            let touching = (0..4).any(|d| side(w, h, i, d).is_some_and(|(_, j)| kind[j] == SHADED));
+            if !touching && (parity == 1 || used[line(i)] < CLUE_CAP) {
+                kind[i] = SHADED;
+                used[line(i)] += 1;
+            }
+        }
+    }
+    // Directions, from the finished shading. A short ray that tells the most;
+    // else the smallest number, then the shortest way to the edge.
+    let sums = Sums::new(w, h, kind);
+    for &i in off {
+        if kind[i] == SHADED {
+            continue;
+        }
+        let rays: [(usize, usize); 4] = std::array::from_fn(|d| (ray_len(w, h, i, d), sums.count(i, d)));
+        let fits = |d: &usize| rays[*d].0 > 0 && rays[*d].1 <= CLUE_CAP;
+        let near = (0..4).filter(fits).filter(|&d| rays[d].0 <= RAY_CAP);
+        let best = near
+            .max_by(|&a, &b| t.info(rays[a].0, rays[a].1).total_cmp(&t.info(rays[b].0, rays[b].1)))
+            .or_else(|| (0..4).filter(|&d| rays[d].0 > 0).min_by_key(|&d| (rays[d].1, rays[d].0)));
+        kind[i] = CLUE + best.expect("a board has a ray") as u8;
+    }
+}
+
+/// Keep every number at [`CLUE_CAP`] or below: such a clue looks another way,
+/// or, if no direction allows it, the shaded cells of its ray nearest to it
+/// become clues looking on the same way (so they count no more than it does).
+/// Shading only shrinks, so no other clue's number grows.
+fn cap_counts(w: usize, h: usize, kind: &mut [u8], t: &InfoTables, rng: &mut Rng) {
+    let want = clue_counts(w, h, kind);
+    let count = |kind: &[u8], i: usize, d: usize| ray(w, h, i, d).filter(|&j| kind[j] == SHADED).count();
+    for i in (0..w * h).filter(|&i| want[i] as usize > CLUE_CAP) {
+        if count(kind, i, (kind[i] - CLUE) as usize) <= CLUE_CAP {
+            continue;
+        }
+        let counts: [usize; 4] = std::array::from_fn(|d| count(kind, i, d));
+        let open: Vec<usize> = (0..4).filter(|&d| ray_len(w, h, i, d) > 0 && counts[d] <= CLUE_CAP).collect();
+        if !open.is_empty() {
+            let info = |d: usize| t.info(ray_len(w, h, i, d), counts[d]);
+            let top = open.iter().map(|&d| info(d)).fold(f64::NEG_INFINITY, f64::max);
+            let best: Vec<usize> = open.into_iter().filter(|&d| info(d) > top - 1e-9).collect();
+            kind[i] = CLUE + best[rng.below(best.len())] as u8;
+            continue;
+        }
+        let d = (0..4).filter(|&d| ray_len(w, h, i, d) > 0).min_by_key(|&d| counts[d]).expect("a ray");
+        kind[i] = CLUE + d as u8;
+        for j in ray(w, h, i, d).filter(|&j| kind[j] == SHADED).take(counts[d] - CLUE_CAP).collect::<Vec<_>>() {
+            kind[j] = CLUE + d as u8;
+        }
     }
 }
 
@@ -497,6 +580,17 @@ impl Blob {
                     continue;
                 }
                 let freed: Vec<usize> = b.corners(q).into_iter().filter(|&c| b.around[c] == 1).collect();
+                // On a sparse board odd lines get no two cells off the loop
+                // one after the other: the second would be a clue there.
+                let split = !sparse(w, h) || {
+                    let columns = h <= w;
+                    freed.iter().all(|&c| {
+                        let (cx, cy) = (c % w, c / w);
+                        let (line, along, len, step) = if columns { (cx, cy, h, w) } else { (cy, cx, w, 1) };
+                        let off = |k: usize| freed.contains(&k) || !b.on_loop(k);
+                        line % 2 == 0 || !(along > 0 && off(c - step) || along + 1 < len && off(c + step))
+                    })
+                };
                 let lonely = freed.iter().all(|&c| {
                     let (cx, cy) = ((c % w) as isize, (c / w) as isize);
                     (cy - radius..=cy + radius).all(|y| {
@@ -508,7 +602,7 @@ impl Blob {
                         })
                     })
                 });
-                if lonely {
+                if split && lonely {
                     b.toggle(q);
                 }
             }
@@ -593,35 +687,48 @@ fn best_direction(w: usize, h: usize, kind: &[u8], i: usize, t: &InfoTables, rng
     best[rng.below(best.len())]
 }
 
-/// Each clue's number (0 for other cells), from prefix sums of the shading.
-fn clue_counts(w: usize, h: usize, kind: &[u8]) -> Vec<u32> {
-    let n = w * h;
-    // Shaded cells before x in row y, and before y in column x.
-    let mut row = vec![0u32; (w + 1) * h];
-    let mut col = vec![0u32; (h + 1) * w];
-    for y in 0..h {
-        for x in 0..w {
-            let s = (kind[y * w + x] == SHADED) as u32;
-            row[y * (w + 1) + x + 1] = row[y * (w + 1) + x] + s;
-            col[x * (h + 1) + y + 1] = col[x * (h + 1) + y] + s;
+/// Prefix sums of the shading, for the shaded count along any ray.
+struct Sums {
+    w: usize,
+    h: usize,
+    /// Shaded cells before x in row y, and before y in column x.
+    row: Vec<u32>,
+    col: Vec<u32>,
+}
+
+impl Sums {
+    fn new(w: usize, h: usize, kind: &[u8]) -> Sums {
+        let mut row = vec![0u32; (w + 1) * h];
+        let mut col = vec![0u32; (h + 1) * w];
+        for y in 0..h {
+            for x in 0..w {
+                let s = (kind[y * w + x] == SHADED) as u32;
+                row[y * (w + 1) + x + 1] = row[y * (w + 1) + x] + s;
+                col[x * (h + 1) + y + 1] = col[x * (h + 1) + y] + s;
+            }
         }
+        Sums { w, h, row, col }
     }
-    let mut want = vec![0u32; n];
-    for i in 0..n {
-        if !is_clue(kind[i]) {
-            continue;
-        }
+
+    /// The shaded cells seen from `i` in direction `d`.
+    fn count(&self, i: usize, d: usize) -> usize {
+        let (w, h) = (self.w, self.h);
         let (x, y) = (i % w, i / w);
-        let r = &row[y * (w + 1)..(y + 1) * (w + 1)];
-        let c = &col[x * (h + 1)..(x + 1) * (h + 1)];
-        want[i] = match kind[i] - CLUE {
+        let r = &self.row[y * (w + 1)..(y + 1) * (w + 1)];
+        let c = &self.col[x * (h + 1)..(x + 1) * (h + 1)];
+        (match d {
             0 => r[w] - r[x + 1],
             1 => c[h] - c[y + 1],
             2 => r[x],
             _ => c[y],
-        };
+        }) as usize
     }
-    want
+}
+
+/// Each clue's number (0 for other cells).
+fn clue_counts(w: usize, h: usize, kind: &[u8]) -> Vec<u32> {
+    let sums = Sums::new(w, h, kind);
+    (0..w * h).map(|i| if is_clue(kind[i]) { sums.count(i, (kind[i] - CLUE) as usize) as u32 } else { 0 }).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1940,29 +2047,44 @@ mod tests {
         assert!(load("yajilin", &bad).is_err());
     }
 
-    #[test]
-    fn clues_look_along_short_rays() {
-        let (w, h) = (100, 70);
-        let (kind, sol) = board(w, h, 1);
-        obeys_rules(w, h, &kind, &sol);
-        let want = clue_counts(w, h, &kind);
-        for i in [0, w - 1, w * (h - 1), w * h - 1] {
-            assert!(!is_clue(kind[i]), "a corner clue looks along a whole side");
-        }
-        let (mut near, mut far) = (0, 0);
+    /// How many clues show each number.
+    fn histogram(w: usize, h: usize, kind: &[u8]) -> Vec<usize> {
+        let want = clue_counts(w, h, kind);
+        let mut hist = vec![0; *want.iter().max().unwrap() as usize + 1];
         for i in (0..w * h).filter(|&i| is_clue(kind[i])) {
-            let len = ray_len(w, h, i, (kind[i] - CLUE) as usize);
-            let shortest = (0..4).map(|d| ray_len(w, h, i, d)).filter(|&l| l > 0).min().unwrap();
-            if shortest <= RAY_CAP {
-                assert!(len <= RAY_CAP, "clue {i} looks along {len}");
-                assert!(want[i] as usize <= RAY_CAP.div_ceil(2));
-                near += 1;
-            } else {
-                assert_eq!(len, shortest, "clue {i} does not look to the nearest edge");
-                far += 1;
-            }
+            hist[want[i] as usize] += 1;
         }
-        assert!(near > 0 && far > 0);
+        hist
+    }
+
+    #[test]
+    fn clue_numbers_stay_small() {
+        let presets = Yajilin.presets().iter().map(|(_, p)| {
+            let p = Params::parse(Yajilin.params(), p).unwrap();
+            (p.usize("w"), p.usize("h"))
+        });
+        for (w, h) in presets.chain([(15, 15), (40, 40), (37, 300), (38, 300), (300, 38), (3, 1000)]) {
+            let (kind, sol) = board(w, h, 1);
+            obeys_rules(w, h, &kind, &sol);
+            let hist = histogram(w, h, &kind);
+            let count = |k| kind.iter().filter(|&&c| c == k).count();
+            let (shaded, loops) = (count(SHADED), count(LOOP_CELL));
+            println!("{w}x{h}: {shaded} shaded, {} clues, counts {hist:?}", w * h - shaded - loops);
+            assert!(hist.len() <= CLUE_CAP + 1, "{w}x{h}: {hist:?}");
+            assert!(shaded * 20 >= w * h, "{w}x{h}: only {shaded} shaded");
+        }
+    }
+
+    #[test]
+    fn capping_turns_shaded_cells_into_clues() {
+        // A 41x1 line of alternate shading, the clue at its end.
+        let (w, h) = (41, 1);
+        let mut kind: Vec<u8> = (0..w).map(|x| if x % 2 == 1 { SHADED } else { LOOP_CELL }).collect();
+        kind[0] = CLUE;
+        cap_counts(w, h, &mut kind, &InfoTables::new(w), &mut Rng::new(1));
+        let want = clue_counts(w, h, &kind);
+        assert_eq!(want[0] as usize, CLUE_CAP);
+        assert!(want.iter().all(|&k| k as usize <= CLUE_CAP));
     }
 
     #[test]
