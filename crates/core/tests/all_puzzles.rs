@@ -779,7 +779,7 @@ fn every_first_preset_is_a_fair_first_board() {
 #[test]
 fn moves_have_names() {
     for (id, params) in cases() {
-        if id < "lits" || UNNAMED.contains(&id) {
+        if id < "lits" {
             continue;
         }
         let desc = generate(id, &params, "names").unwrap();
@@ -795,7 +795,7 @@ fn moves_have_names() {
             for row in game.history() {
                 let label = game.node_label(row.node);
                 assert!(!label.is_empty() && !label.starts_with("Move "), "{id} {params}: {label:?}");
-                assert!(label.len() <= 32, "{id} {params}: {label:?}");
+                assert!(label.chars().count() <= 32, "{id} {params}: {label:?}");
                 named += (label != "Start" && !label.starts_with("Solve")) as usize;
             }
         }
@@ -818,6 +818,3 @@ fn jump_about(play: &mut Play) {
         }
     }
 }
-
-/// Puzzles whose moves are "Move 17".
-const UNNAMED: [&str; 1] = ["untangle"];

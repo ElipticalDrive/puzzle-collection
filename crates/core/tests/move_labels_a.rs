@@ -59,9 +59,7 @@ fn every_move_of_random_play_has_a_short_label() {
                 for row in play.game().history().iter().skip(1) {
                     let label = play.game().node_label(row.node);
                     assert!(!label.is_empty() && !label.starts_with("Move "), "{id}: {label:?}");
-                    // A drag's entry adds how many moves follow the first.
-                    let first = label.split(" and ").next().unwrap();
-                    assert!(first.len() <= 32, "{id}: {label:?}");
+                    assert!(label.chars().count() <= 32, "{id}: {label:?}");
                     seen += 1;
                 }
                 // A fresh start once the game is won, where nothing moves.
