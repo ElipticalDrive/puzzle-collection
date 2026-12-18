@@ -45,6 +45,7 @@ pub mod nurikabe;
 pub mod pegs;
 pub mod pipes;
 pub mod raydeduction;
+pub mod ripple;
 pub mod rowshift;
 pub mod samegame;
 pub mod shikaku;
@@ -113,6 +114,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &pegs::Pegs,
         &pipes::Pipes,
         &raydeduction::RayDeduction,
+        &ripple::Ripple,
         &rowshift::RowShift,
         &samegame::SameGame,
         &shikaku::Shikaku,
