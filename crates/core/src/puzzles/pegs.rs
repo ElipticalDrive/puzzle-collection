@@ -13,7 +13,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, Tool, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    Tool, View, Writer, key,
 };
 
 pub struct Pegs;
@@ -61,7 +62,9 @@ impl Puzzle for Pegs {
          The jumped peg is removed; finish with a single peg. If no jump is left and several pegs stand, \
          undo. Every position is generated backwards from one peg, so it can always be solved; on the cross \
          and octagon boards it is a solvable position on the classic board, not the classic start. \
-         Any way of ending with one peg wins."
+         Any way of ending with one peg wins. \
+         Keys: the arrows move a frame, Enter picks up the peg in it or puts it down; with a peg picked up, an arrow \
+         jumps it that way and it stays picked up for the next jump; an arrow with no jump puts it down and moves on."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -304,11 +307,27 @@ struct PegGame {
     /// The jump last applied, for its motion: from cell, direction, and
     /// whether it was made (true) or taken back.
     hop: Option<(usize, usize, bool)>,
+    cursor: Cursor,
+    /// Where a peg jumped by keys lands, so that it stays picked up.
+    carry: Option<usize>,
 }
 
 impl PegGame {
     fn new(w: usize, h: usize, st: Vec<u8>, last: usize) -> PegGame {
-        let mut g = PegGame { w, h, st, last, pegs: 0, legal: 0, sel: None, press: None, toggle: false, hop: None };
+        let mut g = PegGame {
+            w,
+            h,
+            st,
+            last,
+            pegs: 0,
+            legal: 0,
+            sel: None,
+            press: None,
+            toggle: false,
+            hop: None,
+            cursor: Cursor::new(w, h),
+            carry: None,
+        };
         g.recount();
         g
     }
@@ -368,6 +387,69 @@ impl PegGame {
         cell_at(x, y, self.w, self.h).filter(|&i| self.st[i] != NONE)
     }
 
+    /// What a left press does on cell `c` of the board.
+    fn press_cell(&mut self, c: usize) -> Act<PegMove> {
+        if let Some(s) = self.sel
+            && self.st[c] == HOLE
+        {
+            return match self.jump_between(s, c) {
+                Some(mv) => Act::Move(mv),
+                None => {
+                    self.sel = None;
+                    Act::Redraw
+                }
+            };
+        }
+        if self.st[c] == PEG {
+            self.toggle = self.sel == Some(c);
+            self.press = Some(c);
+            if self.sel == Some(c) {
+                return Act::None;
+            }
+            self.sel = Some(c);
+            return Act::Redraw;
+        }
+        if self.sel.take().is_some() { Act::Redraw } else { Act::None }
+    }
+
+    /// A key. While the peg in the cursor's frame is picked up, the arrows
+    /// jump it.
+    fn key(&mut self, code: u32) -> Act<PegMove> {
+        let dir = match code {
+            key::RIGHT => Some(0),
+            key::LEFT => Some(1),
+            key::DOWN => Some(2),
+            key::UP => Some(3),
+            _ => None,
+        };
+        let held = self.sel.filter(|&s| self.cursor.cell() == Some(s));
+        if let (Some(from), Some(dir)) = (held, dir) {
+            if !self.can_jump(from, dir) {
+                self.sel = None;
+                self.cursor.key(code);
+                return Act::Redraw;
+            }
+            // The frame follows the peg, two cells on.
+            self.cursor.key(code);
+            self.cursor.key(code);
+            self.carry = step(self.w, self.h, from, dir, 2);
+            return Act::Move(PegMove::Jump { from, dir });
+        }
+        match self.cursor.key(code) {
+            // Enter: pick up or put down. X has nothing of its own to do.
+            Keyed::Press(i, Button::Left) if self.sel == Some(i) => {
+                self.sel = None;
+                Act::Redraw
+            }
+            Keyed::Press(i, Button::Left) if self.st[i] == PEG => {
+                self.sel = Some(i);
+                Act::Redraw
+            }
+            Keyed::Moved => Act::Redraw,
+            _ => Act::None,
+        }
+    }
+
     /// The board with the last jump `done` of the way shown (1: at rest).
     fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
         let (w, h) = (self.w, self.h);
@@ -384,6 +466,7 @@ impl PegGame {
                     c.rect(x as f32, y as f32, s.min(w - x) as f32, s.min(h - y) as f32, colour);
                 }
             }
+            self.cursor.draw(v, t, c);
             return;
         }
         // The board: one rectangle per horizontal run of cells.
@@ -442,6 +525,7 @@ impl PegGame {
             let (px, py) = (fx + (tx - fx) * along, fy + (ty - fy) * along - HOP * rise);
             c.disc(px, py, PEG_R * (1.0 + 0.15 * rise), peg_colour(if forward { to } else { from }));
         }
+        self.cursor.draw(v, t, c);
     }
 }
 
@@ -454,34 +538,24 @@ impl Rules for PegGame {
 
     fn input(&mut self, input: &Input) -> Act<PegMove> {
         match *input {
-            Input::Down { x, y, button: Button::Left } => {
-                self.toggle = false;
-                self.press = None;
-                let Some(c) = self.cell_of(x, y) else {
-                    return if self.sel.take().is_some() { Act::Redraw } else { Act::None };
-                };
-                if let Some(s) = self.sel
-                    && self.st[c] == HOLE
-                {
-                    return match self.jump_between(s, c) {
-                        Some(mv) => Act::Move(mv),
-                        None => {
-                            self.sel = None;
-                            Act::Redraw
+            Input::Down { x, y, button } => {
+                let hidden = self.cursor.pointer(cell_at(x, y, self.w, self.h));
+                let act = match button {
+                    Button::Left => {
+                        self.toggle = false;
+                        self.press = None;
+                        match self.cell_of(x, y) {
+                            Some(c) => self.press_cell(c),
+                            None if self.sel.take().is_some() => Act::Redraw,
+                            None => Act::None,
                         }
-                    };
-                }
-                if self.st[c] == PEG {
-                    self.toggle = self.sel == Some(c);
-                    self.press = Some(c);
-                    if self.sel == Some(c) {
-                        return Act::None;
                     }
-                    self.sel = Some(c);
-                    return Act::Redraw;
-                }
-                if self.sel.take().is_some() { Act::Redraw } else { Act::None }
+                    Button::Right if self.sel.take().is_some() => Act::Redraw,
+                    _ => Act::None,
+                };
+                act.or_redraw(hidden)
             }
+            Input::Key(code) => self.key(code),
             Input::Up { x, y, button: Button::Left } => {
                 let (press, toggle) = (self.press.take(), std::mem::take(&mut self.toggle));
                 let Some(p) = press else { return Act::None };
@@ -500,19 +574,12 @@ impl Rules for PegGame {
                     None => Act::None,
                 }
             }
-            Input::Down { button: Button::Right, .. } => {
-                if self.sel.take().is_some() {
-                    Act::Redraw
-                } else {
-                    Act::None
-                }
-            }
             _ => Act::None,
         }
     }
 
     fn apply(&mut self, mv: PegMove) -> PegMove {
-        self.sel = None;
+        self.sel = self.carry.take();
         match mv {
             PegMove::Jump { from, dir } | PegMove::Unjump { from, dir } => {
                 let forward = matches!(mv, PegMove::Jump { .. });
@@ -586,6 +653,7 @@ impl Rules for PegGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
 
     fn centre(w: usize, i: usize) -> (f32, f32) {
         ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5)
@@ -627,6 +695,51 @@ mod tests {
             while g.undo() {}
             assert!(!g.solved());
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("pegs", "", "keys").unwrap();
+        let d = parse(&desc).unwrap();
+        let mut g = crate::load("pegs", &desc).unwrap();
+        g.input(&Input::Key(key::RIGHT));
+        let (mut at, mut held) = (0, false);
+        for &(from, dir) in &d.sol {
+            let (from, dir) = (from as usize, dir as usize);
+            if !held || at != from {
+                if held {
+                    let here = at;
+                    press_at(g.as_mut(), d.w, &mut at, here, key::ENTER);
+                }
+                press_at(g.as_mut(), d.w, &mut at, from, key::ENTER);
+            }
+            assert!(g.input(&Input::Key([key::RIGHT, key::LEFT, key::DOWN, key::UP][dir])));
+            (at, held) = (target(d.w, d.h, from, dir), true);
+        }
+        assert!(g.solved(), "{}", g.status());
+    }
+
+    #[test]
+    fn a_picked_up_peg_is_jumped_in_a_chain_and_put_down() {
+        let mut st = vec![HOLE; 25];
+        (st[0], st[1], st[3]) = (PEG, PEG, PEG);
+        let mut g = PegGame::new(5, 5, st, 4);
+        let press = |g: &mut PegGame, code| match Rules::input(g, &Input::Key(code)) {
+            Act::Move(mv) => {
+                g.apply(mv);
+            }
+            Act::None | Act::Redraw => {}
+        };
+        press(&mut g, key::ENTER);
+        press(&mut g, key::ENTER);
+        assert_eq!(g.sel, Some(0));
+        press(&mut g, key::RIGHT);
+        assert_eq!((g.sel, g.cursor.cell()), (Some(2), Some(2)));
+        press(&mut g, key::RIGHT);
+        assert_eq!((g.sel, g.cursor.cell(), g.pegs), (Some(4), Some(4), 1));
+        // No jump that way: it is put down, and the frame moves on.
+        press(&mut g, key::LEFT);
+        assert_eq!((g.sel, g.cursor.cell()), (None, Some(3)));
     }
 
     #[test]

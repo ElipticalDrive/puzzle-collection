@@ -10,7 +10,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 
 pub struct Twiddle;
@@ -49,7 +50,8 @@ impl Puzzle for Twiddle {
          Put the tiles in order, row by row. With rows on, tiles carry only their row number and any order \
          within a row wins; with orientation on, a mark on each tile's edge shows which way is up and every \
          tile must also end upright. Every puzzle is scrambled by random turns, so it can always be solved; \
-         any arrangement that meets the goal wins."
+         any arrangement that meets the goal wins. \
+         Keys: the arrows move a frame around a block, Enter turns it as a left click does, X as a right click."
     }
     fn animated(&self) -> bool {
         true
@@ -113,7 +115,18 @@ impl Puzzle for Twiddle {
         if seen.iter().any(|&c| c != each) {
             return Err("puzzle description is corrupt".into());
         }
-        let mut game = TwiddleGame { w, h, k, rows, orient, tiles, right: 0, moves: 0, turned: None };
+        let mut game = TwiddleGame {
+            w,
+            h,
+            k,
+            rows,
+            orient,
+            tiles,
+            right: 0,
+            moves: 0,
+            turned: None,
+            cursor: Cursor::new(w - k + 1, h - k + 1),
+        };
         game.right = game.count_right();
         Ok(Session::boxed(game))
     }
@@ -212,6 +225,8 @@ struct TwiddleGame {
     moves: usize,
     /// Block and direction (clockwise) of the last turn, for its animation.
     turned: Option<(u32, u32, bool)>,
+    /// Over the top-left cells of the blocks, so `w - k + 1` wide.
+    cursor: Cursor,
 }
 
 impl TwiddleGame {
@@ -233,6 +248,40 @@ impl TwiddleGame {
             }
         }
         n
+    }
+
+    /// What a click with `button` does to block `i`, numbered as the cursor's
+    /// cells are.
+    fn click(&self, i: usize, button: Button) -> Act<Move> {
+        let cw = match button {
+            Button::Left => false,
+            Button::Right => true,
+            Button::Middle => return Act::None,
+        };
+        let across = self.w - self.k + 1;
+        Act::Move(Move::Turn { x: (i % across) as u32, y: (i / across) as u32, cw, undo: false })
+    }
+
+    /// The cursor's frame goes around its whole block, not one cell, so it is
+    /// drawn here: the shared cursor's two rings at the block's size.
+    fn draw_cursor(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let Some(i) = self.cursor.cell() else { return };
+        let (across, k) = (self.w - self.k + 1, self.k as f32);
+        let side = (9.0 / v.scale).max(k);
+        let x = (i % across) as f32 + (k - side) / 2.0;
+        let y = (i / across) as f32 + (k - side) / 2.0;
+        if x > v.x1 || y > v.y1 || x + side < v.x0 || y + side < v.y0 {
+            return;
+        }
+        // The lines are as thick as around one cell, unless drawn larger.
+        let unit = side / k;
+        for (inset, width, colour) in [(0.04, 0.07, t.accent), (0.105, 0.035, t.cell)] {
+            let (a, b, width) = (inset * unit, side - inset * unit, width * unit);
+            c.line(x + a - width / 2.0, y + a, x + b + width / 2.0, y + a, width, colour);
+            c.line(x + a - width / 2.0, y + b, x + b + width / 2.0, y + b, width, colour);
+            c.line(x + a, y + a, x + a, y + b, width, colour);
+            c.line(x + b, y + a, x + b, y + b, width, colour);
+        }
     }
 
     /// The board with the block of the last turn still `left` of its quarter
@@ -308,6 +357,7 @@ impl TwiddleGame {
                 }
             }
         }
+        self.draw_cursor(v, t, c);
     }
 }
 
@@ -319,18 +369,22 @@ impl Rules for TwiddleGame {
     }
 
     fn input(&mut self, input: &Input) -> Act<Move> {
-        let Input::Down { x, y, button } = *input else { return Act::None };
-        let cw = match button {
-            Button::Left => false,
-            Button::Right => true,
-            Button::Middle => return Act::None,
-        };
-        if cell_at(x, y, self.w, self.h).is_none() {
-            return Act::None;
+        match *input {
+            Input::Down { x, y, button } => {
+                let half = self.k as f32 / 2.0;
+                let pick = |p: f32, n: usize| ((p - half + 0.5).floor().max(0.0) as usize).min(n - self.k);
+                let block =
+                    cell_at(x, y, self.w, self.h).map(|_| pick(y, self.h) * (self.w - self.k + 1) + pick(x, self.w));
+                let hidden = self.cursor.pointer(block);
+                block.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
+            }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
+            _ => Act::None,
         }
-        let half = self.k as f32 / 2.0;
-        let pick = |p: f32, n: usize| ((p - half + 0.5).floor().max(0.0) as usize).min(n - self.k);
-        Act::Move(Move::Turn { x: pick(x, self.w) as u32, y: pick(y, self.h) as u32, cw, undo: false })
     }
 
     fn apply(&mut self, mv: Move) -> Move {
@@ -389,6 +443,8 @@ impl Rules for TwiddleGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
 
     fn describe(w: usize, h: usize, k: usize, rows: bool, orient: bool, tiles: &[u32]) -> Vec<u8> {
         let mut out = Writer::new();
@@ -463,6 +519,22 @@ mod tests {
         }
         undo_by_clicks(2, 2, 2, false, false, 1, 3);
         undo_by_clicks(2, 2, 2, false, true, 4, 3);
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        // The default puzzle's size, scrambled here so the turns are known.
+        let (w, h, k) = (3, 3, 2);
+        let mut log = Vec::new();
+        let tiles = scramble(w, h, k, false, false, 4 * w * h, &mut Rng::new(7), &mut |x, y, cw| log.push((x, y, cw)));
+        let mut g = Twiddle.load(&describe(w, h, k, false, false, &tiles.unwrap())).unwrap();
+        g.input(&Input::Key(key::RIGHT));
+        let (mut at, across) = (0, w - k + 1);
+        for (x, y, cw) in log.into_iter().rev() {
+            let press = if cw { key::ENTER } else { 'x' as u32 };
+            press_at(g.as_mut(), across, &mut at, y * across + x, press);
+        }
+        assert!(g.solved(), "{}", g.status());
     }
 
     #[test]

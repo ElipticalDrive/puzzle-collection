@@ -341,10 +341,12 @@ const WITH_CURSOR: &[&str] = &[
     "nurikabe",
     "pipes",
     "samegame",
+    "pegs",
     "slants",
     "slither",
     "starbattle",
     "tents",
+    "twiddle",
     "yajilin",
 ];
 
