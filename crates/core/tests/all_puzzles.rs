@@ -6,6 +6,8 @@ use efpc_core::{
     key, load, puzzles,
 };
 
+mod forms;
+
 fn snapshot(game: &dyn efpc_core::Game) -> (Vec<u32>, Vec<u8>) {
     snapshot_by(game, |view, theme, canvas| game.draw(view, theme, canvas))
 }
@@ -774,14 +776,14 @@ fn every_first_preset_is_a_fair_first_board() {
     }
 }
 
-/// The undo tree says what a move changed, for the puzzles from "lits" on that
-/// have words for it.
+/// The undo tree says what a move changed, in a form that `forms/mod.rs` lists
+/// (and `label_fit.rs` so measures at its longest).
 #[test]
 fn moves_have_names() {
+    let forms = forms::forms();
     for (id, params) in cases() {
-        if id < "lits" {
-            continue;
-        }
+        let (_, listed) = forms.iter().find(|(f, _)| *f == id).unwrap_or_else(|| panic!("{id}: no forms"));
+        let listed: Vec<String> = listed.iter().map(|f| forms::shape(f)).collect();
         let desc = generate(id, &params, "names").unwrap();
         let mut play = Play::new(id, &params, "names", &desc).unwrap();
         let (mut rng, mut named) = (Rng::new(7), 0);
@@ -796,7 +798,11 @@ fn moves_have_names() {
                 let label = game.node_label(row.node);
                 assert!(!label.is_empty() && !label.starts_with("Move "), "{id} {params}: {label:?}");
                 assert!(label.chars().count() <= 32, "{id} {params}: {label:?}");
-                named += (label != "Start" && !label.starts_with("Solve")) as usize;
+                if label != "Start" && !label.starts_with("Solve") {
+                    let shape = forms::shape(&label);
+                    assert!(listed.contains(&shape), "{id} {params}: {label:?} is not in forms/mod.rs");
+                    named += 1;
+                }
             }
         }
         assert!(named > 0, "{id} {params}: no move was played");
