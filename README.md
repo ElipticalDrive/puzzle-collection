@@ -53,6 +53,7 @@ rather than stored. It shares no code with it. What is different here:
 | Kurodoko | Blacken cells so that no two touch, the white cells stay connected, and every number sees that many white cells. |
 | Lights Off | Press cells to switch off every light; each press flips the cell and its four neighbours. |
 | LITS | Shade one tetromino in every region so that all shaded cells connect, no 2×2 block is shaded and equal shapes never touch. |
+| Longest Run | Colour every cell purple or yellow so that each number is the length of the longer of the two straight runs of its colour through its cell. |
 | Magnets | Mark each domino as a magnet (+ and −) or blank so the row and column counts match and equal poles never touch. |
 | Map Coloring | Colour every region so that no two regions sharing a border have the same colour. Drag from a coloured region to copy its colour. Borders can also run diagonally. |
 | Masyu | Draw one closed loop through the cell centres that passes through every circle: turning on black circles, going straight on white ones. |

@@ -32,6 +32,7 @@ pub mod knightstour;
 pub mod kurodoko;
 pub mod lights;
 pub mod lits;
+pub mod longestrun;
 pub mod magnets;
 pub mod map;
 pub mod masyu;
@@ -101,6 +102,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &kurodoko::Kurodoko,
         &lights::Lights,
         &lits::Lits,
+        &longestrun::LongestRun,
         &magnets::Magnets,
         &map::Map,
         &masyu::Masyu,
