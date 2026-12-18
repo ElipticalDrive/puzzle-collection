@@ -35,6 +35,7 @@ knightstour: knight to A | step back
 kurodoko: A {black,dot,cleared}
 lights: A pressed
 lits: A {shaded,dot,cleared}
+longestrun: A {purple,yellow,cleared}
 magnets: A {+,-,blank,cleared}
 map: A colour 64 | A cleared | 4500000 regions {painted,cleared}
 masyu: {line,cross,clear} A-{B,C} | 9999999 {lines drawn,crosses,edges cleared}

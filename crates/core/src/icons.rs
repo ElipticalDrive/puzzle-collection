@@ -90,6 +90,7 @@ pub const RECIPES: &[Recipe] = &[
     board("kurodoko", SHADING, "w=4,h=4", "b", "solve").crop(1.0, 1.0, 2.0, 2.0),
     board("lights", MOVING, "w=3,h=3", "a", ""),
     board("lits", SHADING, "w=5,h=5", "l", "solve"),
+    board("longestrun", SHADING, "w=4,h=4,diff=easy", "k", "solve").crop(0.0, 0.0, 3.0, 3.0),
     board("magnets", FINDING, "w=4,h=4,diff=easy,strip=off", "a", "solve").crop(1.0, 0.0, 2.2, 2.2),
     board("map", DIVIDING, "w=12,h=12,n=8,c=4,m=1", "a", "solve"),
     board("masyu", PATHS, "w=5,h=5,d=easy", "f", "solve"),
