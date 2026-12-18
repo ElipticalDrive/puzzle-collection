@@ -111,6 +111,22 @@ disk, compresses nothing at run time and keeps no state unless told to (next
 section), so it is at home on a very small virtual machine. Put it behind a TLS-terminating proxy for
 public use. `/healthz` answers `ok`.
 
+### On a static host
+
+The site needs no server of ours: any static host will do, and progress is then
+kept in each browser only.
+
+```sh
+cargo xtask pages        # ./target/pages: the site and a _headers file
+```
+
+On Cloudflare Pages (free): "Workers & Pages", "Create", "Pages", "Upload
+assets", name the project and drop the directory `target/pages` there; the
+site is then at `https://NAME.pages.dev`. Later versions: "Create deployment"
+in the project, or `npx wrangler pages deploy target/pages --project-name NAME`.
+`_headers` gives the headers `efpc-server` sends; a host that ignores it still
+serves a working site.
+
 ### Progress on the server
 
 Progress is kept in the browser. With a Google client ID the server also keeps
@@ -150,7 +166,7 @@ crates/core     the engine: puzzles, generators, rules, drawing (no dependencies
 crates/wasm     the engine's C ABI for WebAssembly
 crates/server   the host of the site, and of players' saves if asked
 web/            the client: plain ES modules, no build step, no dependencies
-xtask/          build tasks (cargo xtask web | run | dist)
+xtask/          build tasks (cargo xtask web | run | dist | pages)
 scripts/        check.py (the gate: fmt, clippy, tests, wasm build), shot.py (screenshots)
 docs/           how the pieces fit, how to add a puzzle
 ```

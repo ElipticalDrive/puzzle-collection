@@ -4,6 +4,8 @@
 //!   run    `web`, then run the server on the source tree (arguments are passed on)
 //!   dist   a deployable ./dist: the server binary and the site with
 //!          precompressed files
+//!   pages  ./target/pages: the site alone, for a static host that reads a
+//!          `_headers` file (Cloudflare Pages)
 
 use std::fs;
 use std::io::Write;
@@ -73,6 +75,35 @@ fn dist() {
     println!("dist/ is ready: copy it to the server and run `./{exe} --listen 0.0.0.0:8080` inside it");
 }
 
+/// The headers `efpc-server` sends, in the form static hosts read.
+const HEADERS: &str = "/*
+  Cache-Control: no-cache
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+";
+
+fn pages() {
+    web(true);
+    let out = root().join("target/pages");
+    let _ = fs::remove_dir_all(&out);
+    copy_tree(&root().join("web"), &out, &mut Vec::new());
+    // No server part there: the sign-in page would lead nowhere.
+    for name in ["signin.html", "signin.js"] {
+        let _ = fs::remove_file(out.join(name));
+    }
+    fs::write(out.join("_headers"), HEADERS).expect("write _headers");
+    // With a 404 page of its own the host answers unknown addresses (api/config) with 404,
+    // not with the index page.
+    fs::write(
+        out.join("404.html"),
+        "<!doctype html><title>Not found</title><p>Not found. <a href=\"/\">The puzzles</a>\n",
+    )
+    .expect("write 404.html");
+    println!("target/pages is ready: upload that directory to the static host");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -84,8 +115,9 @@ fn main() {
             cargo(&run);
         }
         Some("dist") => dist(),
+        Some("pages") => pages(),
         _ => {
-            eprintln!("usage: cargo xtask <web [--debug] | run [server arguments] | dist>");
+            eprintln!("usage: cargo xtask <web [--debug] | run [server arguments] | dist | pages>");
             exit(2);
         }
     }
