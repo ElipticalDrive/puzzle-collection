@@ -25,8 +25,6 @@
 //! way; Restart and Solve show at once.
 
 use crate::game::cell_at;
-use std::collections::HashSet;
-
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
     Writer,
@@ -341,6 +339,9 @@ struct FloodGame {
     far: usize,
     /// The last move's fill or its undoing, for showing it; `None` after Solve.
     spread: Option<Spread>,
+    /// One bit a cell, set for those in `spread.fresh`: a frame asks for every
+    /// cell in view, which hashing is too slow for.
+    fresh: Vec<u64>,
     /// Between moves nobody looks at, which need no `spread`.
     batch: bool,
 }
@@ -352,7 +353,7 @@ struct Spread {
     far: usize,
     /// The cells just absorbed: they wore the new colour before the move.
     /// Empty when the move undid a fill.
-    fresh: HashSet<u32>,
+    fresh: Vec<u32>,
 }
 
 /// Everything a move can change, for the bulk move behind "Solve".
@@ -377,7 +378,24 @@ impl FloodGame {
         let w = board.w;
         // Only here, at loading, is the whole board looked at.
         let far = (0..board.flag.len()).filter(|&i| board.flag[i] == OWNED).map(|i| i % w + i / w).max();
-        FloodGame { far: far.unwrap_or(0), board, limit, seq, spread: None, batch: false }
+        let fresh = vec![0; board.grid.len().div_ceil(64)];
+        FloodGame { far: far.unwrap_or(0), board, limit, seq, spread: None, fresh, batch: false }
+    }
+
+    /// Replace the wave to show, keeping the bits of its fresh cells: costs the
+    /// cells of the old one and the new one.
+    fn set_spread(&mut self, spread: Option<Spread>) {
+        for &i in self.spread.iter().flat_map(|s| &s.fresh) {
+            self.fresh[i as usize / 64] = 0;
+        }
+        for &i in spread.iter().flat_map(|s| &s.fresh) {
+            self.fresh[i as usize / 64] |= 1 << (i % 64);
+        }
+        self.spread = spread;
+    }
+
+    fn is_fresh(&self, i: usize) -> bool {
+        self.fresh[i / 64] & (1 << (i % 64)) != 0
     }
 
     /// The colour a cell shows right now.
@@ -419,14 +437,14 @@ impl Rules for FloodGame {
                 let absorbed = self.board.fill(k);
                 let w = self.board.w;
                 self.far = absorbed.iter().map(|&i| i as usize % w + i as usize / w).fold(far, usize::max);
-                self.spread = (!self.batch).then(|| Spread { from, far, fresh: absorbed.iter().copied().collect() });
+                self.set_spread((!self.batch).then(|| Spread { from, far, fresh: absorbed.clone() }));
                 FloodMove::Revert(from, far, absorbed)
             }
             FloodMove::Revert(prev, far, absorbed) => {
                 let was = self.board.cur;
                 self.board.revert(prev, &absorbed);
                 self.far = far;
-                self.spread = Some(Spread { from: was, far, fresh: HashSet::new() });
+                self.set_spread(Some(Spread { from: was, far, fresh: Vec::new() }));
                 FloodMove::Fill(was)
             }
             FloodMove::Restore(s) => {
@@ -440,7 +458,8 @@ impl Rules for FloodGame {
                     far: self.far,
                 };
                 (b.cur, b.owned, b.moves) = (s.cur, s.owned, s.moves);
-                (self.far, self.spread) = (s.far, None);
+                self.far = s.far;
+                self.set_spread(None);
                 FloodMove::Restore(Box::new(old))
             }
         }
@@ -521,13 +540,10 @@ impl FloodGame {
         // One rectangle per horizontal run of equal shown colour.
         for y in (y0..y1).step_by(s) {
             let colour = |x: usize| {
+                crate::work::tick(1);
                 let i = y * w + x;
                 match wave {
-                    Some((sp, front))
-                        if x + y >= front && self.board.flag[i] == OWNED && !sp.fresh.contains(&(i as u32)) =>
-                    {
-                        sp.from
-                    }
+                    Some((sp, front)) if x + y >= front && self.board.flag[i] == OWNED && !self.is_fresh(i) => sp.from,
                     _ => self.shown(i),
                 }
             };
@@ -552,6 +568,7 @@ impl FloodGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn make(params: &str, seed: &str) -> (Vec<u8>, FloodGame) {
         let desc = crate::generate("flood", params, seed).unwrap();
@@ -748,6 +765,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_frame_of_the_wave_on_the_largest_board_costs_what_is_in_view() {
+        let (_, mut g) = make("w=2000,h=1400,c=6", "wave");
+        let seq = g.seq.clone();
+        g.batch(true);
+        seq[..seq.len() - 1].iter().for_each(|&k| drop(g.apply(FloodMove::Fill(k))));
+        g.batch(false);
+        g.apply(FloodMove::Fill(seq[seq.len() - 1]));
+        assert_eq!(g.board.owned, g.board.grid.len());
+        let fit = View { x0: 0.0, y0: 0.0, x1: 2000.0, y1: 1400.0, scale: 0.7714 };
+        let near = View { x0: 900.0, y0: 600.0, x1: 996.0, y1: 654.0, scale: 20.0 };
+        for v in [fit, near] {
+            let (x0, y0, x1, y1, s) = v.cells(2000, 1400);
+            let samples = (x1 - x0).div_ceil(s) * (y1 - y0).div_ceil(s);
+            let mut c = Canvas::default();
+            for t in [0.0, 0.5, 0.99] {
+                c.clear();
+                let ((), done) = crate::work::counted(|| g.paint(&v, &Theme::LIGHT, &mut c, t));
+                // Every sampled cell once, and once more where a run ends.
+                crate::work::within(done, 1, samples + c.cmds.len() / 6);
+            }
+        }
+    }
+
     fn picture(g: &dyn Game, t: Option<f32>) -> Vec<f32> {
         let (w, h) = g.size();
         let view = View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 20.0 };
@@ -824,5 +865,53 @@ mod tests {
         let (desc, g) = make("w=6,h=6,c=3,slack=0", "late");
         let wasted = (0..40).map(|i| Input::Key(b'1' as u32 + i % 3));
         assert_eq!(solve_after("flood", "", &desc, &wasted.collect::<Vec<_>>()).0, 1 + g.seq.len());
+    }
+
+    /// `cargo test --release -p efpc-core wave_frame_times -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn wave_frame_times() {
+        let (_, mut g) = make("w=2000,h=1400,c=6", "wave");
+        let seq = g.seq.clone();
+        println!("{} moves", seq.len());
+        let views = [
+            ("fit 1920x1080", View { x0: -36.0 - 228.0, y0: 0.0, x1: 2264.0, y1: 1400.0, scale: 0.7714 }),
+            ("2 px a cell", View { x0: 500.0, y0: 400.0, x1: 1460.0, y1: 940.0, scale: 2.0 }),
+            ("20 px a cell", View { x0: 900.0, y0: 600.0, x1: 996.0, y1: 654.0, scale: 20.0 }),
+        ];
+        let mut c = Canvas::default();
+        let mut time = |g: &FloodGame, what: &str| {
+            for (name, v) in &views {
+                let mut ms = [0.0; 4];
+                for (slot, done) in ms.iter_mut().zip([1.0, 0.05, 0.5, 0.95]) {
+                    let start = std::time::Instant::now();
+                    for _ in 0..10 {
+                        c.clear();
+                        g.paint(v, &Theme::LIGHT, &mut c, done);
+                    }
+                    *slot = start.elapsed().as_secs_f64() * 100.0;
+                }
+                println!(
+                    "{what}, {name}: still {:.2} ms, moving {:.2} {:.2} {:.2} ms, {} commands",
+                    ms[0],
+                    ms[1],
+                    ms[2],
+                    ms[3],
+                    c.cmds.len() / 6
+                );
+            }
+        };
+        for (step, &k) in seq.iter().enumerate() {
+            let start = std::time::Instant::now();
+            let inverse = g.apply(FloodMove::Fill(k));
+            let took = start.elapsed();
+            if step + 3 >= seq.len() || step == seq.len() / 2 {
+                println!("move {step}: owned {}, applied in {took:.2?}", g.board.owned);
+                time(&g, "fill");
+                let redo = g.apply(inverse);
+                time(&g, "undo");
+                g.apply(redo);
+            }
+        }
     }
 }
