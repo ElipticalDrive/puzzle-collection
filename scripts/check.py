@@ -7,7 +7,8 @@
   fmt      cargo fmt --all --check
   clippy   cargo clippy on the whole workspace, warnings are errors; on stable (as CI) if installed
   test     cargo test on the whole workspace; with FILTERs (words after `test` that are not
-           check names), only efpc-core tests whose name contains one of them
+           check names), only efpc-core tests whose name contains one of them, each of which
+           must match a test, and the wasm crate's ABI test
   wasm     the engine builds for wasm32-unknown-unknown (release)
   page     the page and every puzzle of it run without an error in a headless Chromium
            (page_test.py, with drags, the wheel and leaving), and a built site moves to a new
@@ -30,7 +31,8 @@ LOGS = REPO / "target/logs"
 CHECKS = ("fmt", "clippy", "test", "wasm", "page")
 
 
-def run(name, *cmd):
+def run(name, *cmd, match=None):
+    """Runs `cmd`; with `match`, a test name filter of it, running no test is a failure."""
     LOGS.mkdir(parents=True, exist_ok=True)
     start = time.time()
     r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
@@ -46,6 +48,9 @@ def run(name, *cmd):
     if name.startswith("test"):
         passed = sum(int(l.split("ok. ")[1].split(" passed")[0]) for l in out.splitlines() if "test result: ok." in l)
         total = f", {passed} tests"
+        if match and not passed:
+            print(f"{name}: FAILED, no test matches '{match}'")
+            return False
     print(f"{name}: ok ({secs:.0f} s{total})")
     return True
 
@@ -102,7 +107,9 @@ def main():
             ok &= run("clippy", "cargo", *stable(), "clippy", "-q", "--workspace", "--all-targets", "--", "-D", "warnings")
         elif name == "test" and filters:
             for f in filters:
-                ok &= run(f"test-{f}", "cargo", "test", "-q", "-p", "efpc-core", f)
+                ok &= run(f"test-{f}", "cargo", "test", "-q", "-p", "efpc-core", f, match=f)
+            abi = "a_game_through_the_abi"
+            ok &= run("test-abi", "cargo", "test", "-q", "-p", "efpc-wasm", abi, match=abi)
         elif name == "test":
             ok &= run("test", "cargo", "test", "-q", "--workspace")
         elif name == "wasm":

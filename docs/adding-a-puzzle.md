@@ -160,7 +160,7 @@ it: `scripts/shot.py slide "sliding/w=4,h=4/a" --light --query
 ## Checking it
 
 ```sh
-scripts/check.py fmt clippy test        # the gate
+scripts/check.py fmt clippy test        # the gate; with `test FILTER`, each filter must match a test and the wasm ABI test runs too
 cargo run --release -p efpc-core --example gen -- <id> "w=2000,h=2000"   # time a big one
 scripts/shot.py mypuzzle "<id>/w=10,h=10/seed" --light                   # look at it
 ```
