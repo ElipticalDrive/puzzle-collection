@@ -67,11 +67,12 @@ had. Puzzles are listed under the common name of their genre.
 - Train Tracks
 - Tube Sort
 - Yajilin
+- Ripple Effect
 
 ## Next
 
-Ripple Effect (in work). After it: the feedback steps (drag-to-copy and more colours in Map
-Coloring, wrapping Pipes, an undo tree, a mobile layout).
+The feedback steps: drag-to-copy and more colours in Map Coloring, wrapping Pipes, an undo
+tree, a mobile layout, a tile atlas for the tile puzzles. Then more puzzles.
 
 ## Engine and client
 

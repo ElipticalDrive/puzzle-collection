@@ -60,6 +60,7 @@ rather than stored. It shares no code with it. What is different here:
 | Pipes | Rotate the pipe pieces until they all join into one network with no loose ends. |
 | Planar Untangle | Drag the points until no two lines cross. |
 | Ray Deduction | Fire rays into a box and deduce where the hidden balls are from how the rays come out. |
+| Ripple Effect | Fill each room with 1 to its size, keeping at least n cells between two n's in a row or column. |
 | Rolling Cube | Roll the solid over the painted squares until every one of its faces is painted. |
 | Rotating Blocks | Turn square blocks of tiles a quarter turn at a time until the numbers read in order. |
 | Row Shift | Shift whole rows and columns, tiles wrapping around, until the numbers are in reading order. |
