@@ -12,7 +12,7 @@
   wasm     the engine builds for wasm32-unknown-unknown (release)
   page     the page and every puzzle of it run without an error in a headless Chromium
            (page_test.py, with drags, the wheel and leaving), and a built site moves to a new
-           version (update_test.py: `pages` on a static host, `dist` on efpc-server), after cdp.py's self-test of its time limits and of how it ends a browser; skipped without
+           version (update_test.py: `pages` on a static host, `dist` on efpc-server), after cdp.py's self-test of its time limits and of how it ends a browser and time_wasm.py's (one board timed in the page's worker); skipped without
            a Chromium or the `websockets` module, unless CI is set: then it fails
 
 Exit 0 when everything named passed. Run it alone, never through a pipe: a pipe's exit code
@@ -76,6 +76,7 @@ def page():
         return not failed
     return (run("page-cdp", sys.executable, "scripts/cdp.py", "--self-test")
             and run("page-web", "cargo", "xtask", "web")
+            and run("page-wasm-time", sys.executable, "scripts/time_wasm.py", "--self-test")
             and run("page", sys.executable, "scripts/page_test.py")
             and run("page-pages", "cargo", "xtask", "pages")
             and run("page-update", sys.executable, "scripts/update_test.py")
