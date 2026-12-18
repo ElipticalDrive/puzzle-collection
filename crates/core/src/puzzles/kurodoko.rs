@@ -20,7 +20,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 
 pub struct Kurodoko;
@@ -51,7 +52,8 @@ impl Puzzle for Kurodoko {
         "Click or drag to blacken cells (click a black cell again to clear it); right-click or right-drag to mark \
          a cell as surely white with a dot. A number counts the white cells it sees in its row and column, itself \
          included, up to the nearest black cells; numbered cells cannot be blackened. Black cells must not touch \
-         by a side and the white cells must form one connected region. Numbers turn green when right and red when \
+         by a side and the white cells must form one connected region. Keys: the arrows move a frame, Enter clicks its cell, \
+         X right-clicks it. Numbers turn green when right and red when \
          they cannot be right any more. Up to 1600 cells the solution is unique and can be found by logic; \
          above that numbers are sparser and any valid answer wins."
     }
@@ -128,6 +130,7 @@ impl Puzzle for Kurodoko {
             conn: false,
             to: NO_STROKE,
             from: NO_STROKE,
+            cursor: Cursor::new(w, h),
         };
         game.recount();
         Ok(Session::boxed(game))
@@ -540,6 +543,7 @@ struct KGame {
     /// The state the current drag paints, and the one it replaces (`NO_STROKE`: any).
     to: u8,
     from: u8,
+    cursor: Cursor,
 }
 
 enum KMove {
@@ -597,12 +601,28 @@ impl KGame {
     }
 
     fn paint(&self, x: f32, y: f32) -> Act<KMove> {
-        let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
+        cell_at(x, y, self.w, self.h).map_or(Act::None, |i| self.paint_cell(i))
+    }
+
+    fn paint_cell(&self, i: usize) -> Act<KMove> {
         let cur = self.st[i];
         if self.to == NO_STROKE || self.num[i] > 0 || cur == self.to || (self.from != NO_STROKE && cur != self.from) {
             return Act::None;
         }
         Act::Move(KMove::Set(i as u32, self.to))
+    }
+
+    /// A press on cell `i`: picks what a drag goes on painting.
+    fn click(&mut self, i: usize, button: Button) -> Act<KMove> {
+        let cur = self.st[i];
+        (self.to, self.from) = match button {
+            Button::Left if cur == BLACK => (0, BLACK),
+            Button::Left => (BLACK, NO_STROKE),
+            Button::Right if cur == DOT => (0, DOT),
+            Button::Right => (DOT, NO_STROKE),
+            Button::Middle => (NO_STROKE, NO_STROKE),
+        };
+        self.paint_cell(i)
     }
 
     /// Smallest view the number at (x, y) can still have: its own cell plus the cells that are surely white.
@@ -634,21 +654,19 @@ impl Rules for KGame {
     fn input(&mut self, input: &Input) -> Act<KMove> {
         match *input {
             Input::Down { x, y, button } => {
-                let Some(i) = cell_at(x, y, self.w, self.h) else {
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                if cell.is_none() {
                     self.to = NO_STROKE;
-                    return Act::None;
-                };
-                let cur = self.st[i];
-                (self.to, self.from) = match button {
-                    Button::Left if cur == BLACK => (0, BLACK),
-                    Button::Left => (BLACK, NO_STROKE),
-                    Button::Right if cur == DOT => (0, DOT),
-                    Button::Right => (DOT, NO_STROKE),
-                    Button::Middle => (NO_STROKE, NO_STROKE),
-                };
-                self.paint(x, y)
+                }
+                cell.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
             }
             Input::Drag { x, y, .. } => self.paint(x, y),
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             _ => Act::None,
         }
     }
@@ -819,12 +837,15 @@ impl Rules for KGame {
             }
         }
         c.frame(t, w, h);
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
 
     fn make_desc(id_params: &str, seed: &str) -> Vec<u8> {
         crate::generate("kurodoko", id_params, seed).unwrap()
@@ -939,6 +960,20 @@ mod tests {
                 assert!(game.solved());
             }
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = make_desc("", "keys");
+        let (w, _, sol, _) = numbers(&desc);
+        let mut game = crate::load("kurodoko", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for i in (0..sol.len()).filter(|&i| sol[i] == BLACK) {
+            assert!(!game.solved());
+            press_at(&mut *game, w, &mut at, i, key::ENTER);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

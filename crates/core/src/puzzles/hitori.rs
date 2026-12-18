@@ -21,7 +21,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 
 pub struct Hitori;
@@ -53,7 +54,7 @@ impl Puzzle for Hitori {
          Drag to repeat the action across cells. Every row and column may show each number only once among \
          the white cells, black cells may not touch by a side, and all white cells must form one connected \
          area. Red marks a mistake: touching blacks, or two circled cells with the same number in a row or \
-         column. Up to 700,000 cells (1000×700) the answer is unique (every \
+         column. Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. Up to 700,000 cells (1000×700) the answer is unique (every \
          black cell hides a repeat); on larger boards any valid answer wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -530,6 +531,7 @@ struct HitoriGame {
     connected: bool,
     /// The state the current drag paints.
     stroke: u8,
+    cursor: Cursor,
 }
 
 enum HitoriMove {
@@ -556,6 +558,7 @@ impl HitoriGame {
             nwhite: 0,
             connected: false,
             stroke: 0,
+            cursor: Cursor::new(w, h),
         };
         game.recount();
         game
@@ -671,10 +674,28 @@ impl HitoriGame {
     }
 
     fn paint(&self, x: f32, y: f32) -> Act<HitoriMove> {
-        match cell_at(x, y, self.w, self.h) {
-            Some(i) if self.st[i] != self.stroke => Act::Move(HitoriMove::Set(i as u32, self.stroke)),
-            _ => Act::None,
-        }
+        cell_at(x, y, self.w, self.h).map_or(Act::None, |i| self.paint_cell(i))
+    }
+
+    fn paint_cell(&self, i: usize) -> Act<HitoriMove> {
+        if self.st[i] == self.stroke { Act::None } else { Act::Move(HitoriMove::Set(i as u32, self.stroke)) }
+    }
+
+    /// A press on cell `i`: picks what a drag goes on painting.
+    fn click(&mut self, i: usize, button: Button) -> Act<HitoriMove> {
+        let here = self.st[i];
+        self.stroke = match button {
+            Button::Left => (here != 1) as u8,
+            Button::Right => {
+                if here == 2 {
+                    0
+                } else {
+                    2
+                }
+            }
+            Button::Middle => return Act::None,
+        };
+        self.paint_cell(i)
     }
 
     /// A mistake the player made: a black cell beside a black one, or a
@@ -711,22 +732,16 @@ impl Rules for HitoriGame {
     fn input(&mut self, input: &Input) -> Act<HitoriMove> {
         match *input {
             Input::Down { x, y, button } => {
-                let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                let here = self.st[i];
-                self.stroke = match button {
-                    Button::Left => (here != 1) as u8,
-                    Button::Right => {
-                        if here == 2 {
-                            0
-                        } else {
-                            2
-                        }
-                    }
-                    Button::Middle => return Act::None,
-                };
-                self.paint(x, y)
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                cell.map_or(Act::None, |i| self.click(i, button)).or_redraw(hidden)
             }
             Input::Drag { x, y, button } if button != Button::Middle => self.paint(x, y),
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             _ => Act::None,
         }
     }
@@ -812,6 +827,7 @@ impl Rules for HitoriGame {
             }
         }
         c.frame(t, w, h);
+        self.cursor.draw(v, t, c);
     }
 }
 
@@ -825,6 +841,8 @@ impl HitoriGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
 
     fn sample(w: usize, h: usize, seed: &str) -> Decoded {
         let desc = crate::generate("hitori", &format!("w={w},h={h}"), seed).unwrap();
@@ -952,6 +970,20 @@ mod tests {
             assert!(!game.solved());
             let _ = h;
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("hitori", "", "keys").unwrap();
+        let (w, _, _, black) = decode(&desc).unwrap();
+        let mut game = crate::load("hitori", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for i in (0..black.len()).filter(|&i| black[i]) {
+            assert!(!game.solved());
+            press_at(&mut *game, w, &mut at, i, key::ENTER);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
