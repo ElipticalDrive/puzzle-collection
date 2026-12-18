@@ -1179,6 +1179,11 @@ impl Rules for MasyuGame {
         mv
     }
 
+    fn solve_steps(&self) -> Option<Vec<MasyuMove>> {
+        // The lines of an unfinished stroke are no move yet.
+        self.path.is_empty().then(|| crate::game::pieces(self.solve_move()))
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} of {} circles satisfied; ", self.ncirc - self.bad_circ, self.ncirc);
         s.push_str(if self.lines == 0 {

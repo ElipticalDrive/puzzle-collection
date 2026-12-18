@@ -28,7 +28,7 @@ mod work;
 pub use codec::{Reader, Writer};
 pub use cursor::{Cursor, Keyed};
 pub use draw::{Canvas, PALETTE, Theme, View};
-pub use game::{Act, Button, Game, Input, Puzzle, Rules, Session, Tool, key};
+pub use game::{Act, Button, Game, Input, Puzzle, Rules, SOLVE_ENTRIES, Session, Tool, key};
 pub use params::{Kind, ParamSpec, Params};
 pub use rng::Rng;
 pub use save::{Command, Play, Saved};

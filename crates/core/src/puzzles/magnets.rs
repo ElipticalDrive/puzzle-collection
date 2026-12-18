@@ -900,6 +900,11 @@ impl Rules for MagGame {
         MagMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<MagMove>> {
+        let first = (0..self.st.len()).filter(|&a| self.t.partner(a) > a && self.st[a] != self.sol[a]);
+        Some(first.map(|a| MagMove::Set(a as u32, self.sol[a])).collect())
+    }
+
     fn status(&self) -> String {
         if self.solved() {
             return "Solved.".into();

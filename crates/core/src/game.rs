@@ -83,6 +83,18 @@ pub trait Rules: 'static {
     fn solved(&self) -> bool;
     /// A single move that takes the current state to a solved one.
     fn solve_move(&self) -> Self::Move;
+    /// The way from the current state to a solved one in ordinary moves, as
+    /// few as can be found cheaply: each becomes an undo step of its own.
+    /// `None`: there is only [`Rules::solve_move`]. It depends on nothing but
+    /// the state, since saved games are replayed; a puzzle that has had it
+    /// once keeps it. See [`cell_steps`] and [`pieces`].
+    fn solve_steps(&self) -> Option<Vec<Self::Move>> {
+        None
+    }
+    /// `true` before several moves are applied with nobody looking in
+    /// between, `false` after them: what `apply` finds out by going over the
+    /// whole board can wait until then.
+    fn batch(&mut self, _on: bool) {}
     fn draw(&self, view: &View, theme: &Theme, canvas: &mut Canvas);
     /// One line for the status bar.
     fn status(&self) -> String;
@@ -136,7 +148,15 @@ pub trait Game {
     fn undo(&mut self) -> bool;
     fn redo(&mut self) -> bool;
     fn restart(&mut self) -> bool;
-    fn solve(&mut self) -> bool;
+    /// To a solution, step by step where the puzzle knows how, else at once.
+    fn solve(&mut self) -> bool {
+        self.solve_by_steps() || self.solve_at_once()
+    }
+    /// Solve by [`Rules::solve_steps`], each step (above [`SOLVE_ENTRIES`] of
+    /// them: each run of them) to be undone on its own. False if there are none.
+    fn solve_by_steps(&mut self) -> bool;
+    /// Solve by [`Rules::solve_move`]. False if already solved.
+    fn solve_at_once(&mut self) -> bool;
     fn can_undo(&self) -> bool;
     fn can_redo(&self) -> bool;
     fn solved(&self) -> bool;
@@ -177,6 +197,41 @@ pub trait Puzzle: Sync {
     /// everything `load` needs, including the solution.
     fn generate(&self, params: &Params, rng: &mut Rng) -> Result<Vec<u8>, String>;
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String>;
+}
+
+/// The most undo entries one solve adds: with more steps than this, each
+/// entry holds several. Never change it: the history of saved games is made
+/// again when they are loaded.
+pub const SOLVE_ENTRIES: usize = 1000;
+
+/// [`Rules::solve_steps`] for a board of cells: a move for each cell whose
+/// state is not the one wanted, `want(cell, state)`, in reading order.
+pub fn cell_steps<T: Copy + PartialEq, M>(
+    now: &[T],
+    want: impl Fn(usize, T) -> T,
+    set: impl Fn(usize, T) -> M,
+) -> Option<Vec<M>> {
+    let wrong = now.iter().enumerate().map(|(i, &s)| (i, s, want(i, s))).filter(|(_, s, to)| s != to);
+    Some(wrong.map(|(i, _, to)| set(i, to)).collect())
+}
+
+/// What [`cell_steps`] wants of a cell that is `on` in the solution or not,
+/// where notes of the player's are no mistakes: `off` only in place of `on`.
+pub fn mark<T: PartialEq>(in_solution: bool, now: T, on: T, off: T) -> T {
+    if in_solution {
+        on
+    } else if now == on {
+        off
+    } else {
+        now
+    }
+}
+
+/// [`Rules::solve_steps`] for a puzzle whose moves are lists of changes: each
+/// change a move, or an even share of them when there are very many.
+pub fn pieces<T: Clone>(changes: Vec<T>) -> Vec<Vec<T>> {
+    let share = changes.len().div_ceil(SOLVE_ENTRIES).max(1);
+    changes.chunks(share).map(<[T]>::to_vec).collect()
 }
 
 /// Undo history around a [`Rules`]. Moves made during one press-drag-release
@@ -263,6 +318,10 @@ impl<R: Rules> Game for Session<R> {
 
     fn undo(&mut self) -> bool {
         let before = self.epoch;
+        let several = self.undo.last().is_some_and(|(_, joined)| *joined);
+        if several {
+            self.rules.batch(true);
+        }
         while let Some((mv, joined)) = self.undo.pop() {
             let inverse = self.apply(mv);
             self.redo.push((inverse, joined));
@@ -270,11 +329,18 @@ impl<R: Rules> Game for Session<R> {
                 break;
             }
         }
+        if several {
+            self.rules.batch(false);
+        }
         self.changed_since(before)
     }
 
     fn redo(&mut self) -> bool {
         let before = self.epoch;
+        let several = self.redo.len() > 1 && self.redo[self.redo.len() - 2].1;
+        if several {
+            self.rules.batch(true);
+        }
         while let Some((mv, joined)) = self.redo.pop() {
             let inverse = self.apply(mv);
             self.undo.push((inverse, joined));
@@ -282,19 +348,48 @@ impl<R: Rules> Game for Session<R> {
                 break;
             }
         }
+        if several {
+            self.rules.batch(false);
+        }
         self.changed_since(before)
     }
 
     fn restart(&mut self) -> bool {
         let before = self.epoch;
-        while self.undo() {}
+        self.rules.batch(true);
+        while let Some((mv, joined)) = self.undo.pop() {
+            let inverse = self.apply(mv);
+            self.redo.push((inverse, joined));
+        }
+        self.rules.batch(false);
         // Even a single move taken back this way has no motion.
         let changed = self.changed_since(before);
         self.at_rest |= changed;
         changed
     }
 
-    fn solve(&mut self) -> bool {
+    fn solve_by_steps(&mut self) -> bool {
+        if self.rules.solved() {
+            return false;
+        }
+        let Some(steps) = self.rules.solve_steps().filter(|steps| !steps.is_empty()) else { return false };
+        let share = steps.len().div_ceil(SOLVE_ENTRIES);
+        self.in_stroke = false;
+        self.stroke_moved = true;
+        self.redo.clear();
+        self.undo.reserve(steps.len());
+        self.rules.batch(true);
+        for (i, mv) in steps.into_iter().enumerate() {
+            let inverse = self.apply(mv);
+            self.undo.push((inverse, i % share != 0));
+        }
+        self.rules.batch(false);
+        self.at_rest = true;
+        debug_assert!(self.rules.solved(), "the steps do not solve");
+        true
+    }
+
+    fn solve_at_once(&mut self) -> bool {
         if self.rules.solved() {
             return false;
         }

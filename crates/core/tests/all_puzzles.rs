@@ -2,8 +2,8 @@
 //! covered the moment it is registered in `puzzles::all`.
 
 use efpc_core::{
-    Button, Canvas, Command, Input, Params, Play, Rng, Saved, Theme, View, catalog_json, find, generate, key, load,
-    puzzles,
+    Button, Canvas, Command, Input, Params, Play, Rng, SOLVE_ENTRIES, Saved, Theme, View, catalog_json, find, generate,
+    key, load, puzzles,
 };
 
 fn snapshot(game: &dyn efpc_core::Game) -> (Vec<u32>, Vec<u8>) {
@@ -99,16 +99,230 @@ fn solve_undo_redo_restart() {
             let solved = snapshot(&*game);
             assert!(!game.solve(), "{ctx}: solving twice");
 
-            assert!(game.undo(), "{ctx}");
+            let mut entries = 0;
+            while game.undo() {
+                entries += 1;
+            }
+            assert!((1..=SOLVE_ENTRIES).contains(&entries), "{ctx}: {entries} entries");
+            assert!(entries == 1 || STEPWISE.contains(&id), "{ctx}: not in STEPWISE");
             assert!(!game.solved(), "{ctx}");
             assert_eq!(snapshot(&*game), start, "{ctx}: undo of solve");
-            assert_eq!(game.anim_ms(), 0, "{ctx}: undoing a solve has no motion");
-            assert!(game.redo(), "{ctx}");
-            assert!(game.solved(), "{ctx}");
+            assert!(
+                entries > 1 || STEPWISE.contains(&id) || game.anim_ms() == 0,
+                "{ctx}: undoing a solve has no motion"
+            );
+            for _ in 0..entries {
+                assert!(!game.solved() && game.redo(), "{ctx}");
+            }
+            assert!(game.solved() && !game.can_redo(), "{ctx}");
             assert_eq!(snapshot(&*game), solved, "{ctx}: redo of solve");
             assert!(game.restart(), "{ctx}");
             assert_eq!(snapshot(&*game), start, "{ctx}: restart");
         }
+    }
+}
+
+/// The puzzles that solve step by step (`Rules::solve_steps`).
+/// One id per line, sorted: workers add lines and the file merges by union.
+#[rustfmt::skip]
+const STEPWISE: &[&str] = &[
+    "akari",
+    "aquarium",
+    "battleships",
+    "binairo",
+    "bridges",
+    "calcudoku",
+    "dominosa",
+    "fillomino",
+    "fivecells",
+    "futoshiki",
+    "galaxies",
+    "grouptable",
+    "hanoi",
+    "haunted",
+    "heyawake",
+    "hitori",
+    "kakurasu",
+    "kakuro",
+    "killer",
+    "kurodoko",
+    "lights",
+    "lits",
+    "magnets",
+    "map",
+    "masyu",
+    "mosaic",
+    "nonogram",
+    "norinori",
+    "numberpath",
+    "nurikabe",
+    "pipes",
+    "ripple",
+    "skyscrapers",
+    "slants",
+    "sliding",
+    "slither",
+    "starbattle",
+    "sudoku",
+    "suguru",
+    "tents",
+    "thermometers",
+    "tracks",
+    "yajilin",
+];
+
+/// How many times undo can be pressed, found out on a copy.
+fn entries(play: &Play, desc: &[u8]) -> usize {
+    let mut copy = Saved::parse(&play.save()).unwrap().resume(desc).unwrap();
+    std::iter::from_fn(|| copy.command(Command::Undo).then_some(())).count()
+}
+
+fn click(play: &mut Play, rng: &mut Rng) {
+    let (w, h) = play.game().size();
+    let (x, y) = (rng.below(1000) as f32 / 1000.0 * w, rng.below(1000) as f32 / 1000.0 * h);
+    let button = if rng.below(3) == 0 { Button::Right } else { Button::Left };
+    play.input(&Input::Down { x, y, button });
+    play.input(&Input::Up { x, y, button });
+}
+
+/// Solving goes from where the player is: what is right stays, and what is
+/// wrong is put right in a step each.
+#[test]
+fn solving_is_a_step_for_each_thing_wrong() {
+    for &id in STEPWISE {
+        let desc = generate(id, "", "steps").unwrap();
+        let mut play = Play::new(id, "", "steps", &desc).unwrap();
+        let mut rng = Rng::new(3);
+        assert!(play.command(Command::Solve) && play.game().solved(), "{id}");
+        let all = entries(&play, &desc);
+        assert!(all > 1, "{id}: {all} step");
+        assert_eq!(play.game().epoch() as usize, all, "{id}: a step is more than a move");
+
+        // Half the way back there is half the way to go, by the same steps.
+        let solved = snapshot(play.game());
+        for _ in 0..all / 2 {
+            play.command(Command::Undo);
+        }
+        let moving = ["sliding", "hanoi"].contains(&id);
+        assert!(play.command(Command::Solve), "{id}");
+        assert!(moving || entries(&play, &desc) == all, "{id}: {} and not {all}", entries(&play, &desc));
+        assert!(moving || snapshot(play.game()) == solved, "{id}: another solution");
+
+        // A click that spoils the solution spoils one thing, or the two a domino lies on.
+        let mut spoilt = 0;
+        for _ in 0..300 {
+            if moving {
+                break;
+            }
+            let before = entries(&play, &desc);
+            click(&mut play, &mut rng);
+            let after = entries(&play, &desc);
+            if !play.game().solved() && after == before + 1 {
+                assert!(play.command(Command::Solve) && play.game().solved(), "{id}");
+                let steps = entries(&play, &desc) - after;
+                assert!(steps == 1 || (id == "dominosa" && steps == 2), "{id}: {steps} steps for one click");
+                spoilt += 1;
+            }
+            if spoilt == 8 {
+                break;
+            }
+        }
+        assert!(moving || spoilt > 0, "{id}: no click spoilt the solution");
+
+        // Half played, some of it wrong.
+        for seed in 0..6 {
+            let ctx = format!("{id} {seed}");
+            let mut play = Play::new(id, "", "steps", &desc).unwrap();
+            play.command(Command::Solve);
+            for _ in 0..all / 2 {
+                play.command(Command::Undo);
+            }
+            let mut rng = Rng::new(seed);
+            for _ in 0..12 {
+                click(&mut play, &mut rng);
+            }
+            // Leaves nothing selected or lifted, which is no part of a move.
+            assert!(play.command(Command::Undo) && play.command(Command::Redo), "{ctx}");
+            if play.game().solved() {
+                continue;
+            }
+            let (shown, status, before) = (snapshot(play.game()), play.game().status(), entries(&play, &desc));
+            let epoch = play.game().epoch();
+            assert!(play.command(Command::Solve) && play.game().solved(), "{ctx}");
+            let steps = (play.game().epoch() - epoch) as usize;
+            assert_eq!(entries(&play, &desc), before + steps, "{ctx}");
+            assert!(moving || steps <= all / 2 + 2 * 12, "{ctx}: {steps} steps");
+            assert_eq!(play.game().anim_ms(), 0, "{ctx}");
+
+            let mut back = Saved::parse(&play.save()).unwrap().resume(&desc).unwrap();
+            assert_eq!(face(&back), face(&play), "{ctx}: resumed");
+            for k in 0..steps {
+                assert!(play.command(Command::Undo) && back.command(Command::Undo), "{ctx}");
+                assert!(!play.game().solved() || k + 1 < steps, "{ctx}");
+                if k % 5 == 0 {
+                    assert_eq!(face(&back), face(&play), "{ctx}: {k} undone");
+                }
+            }
+            assert_eq!((snapshot(play.game()), play.game().status()), (shown, status), "{ctx}: all undone");
+            assert_eq!(face(&back), face(&play), "{ctx}: all undone");
+        }
+    }
+}
+
+/// With more steps than entries each entry holds its share of them.
+#[test]
+fn long_ways_are_undone_in_runs() {
+    for (id, params) in [
+        ("nonogram", "w=80,h=60"),
+        ("sudoku", "bw=8,bh=8"),
+        ("mosaic", "w=70,h=50"),
+        ("slither", "w=60,h=60"),
+        ("pipes", "w=60,h=50"),
+        ("sliding", "w=12,h=12"),
+        ("hanoi", "discs=12"),
+    ] {
+        let desc = generate(id, params, "long").unwrap();
+        let mut play = Play::new(id, params, "long", &desc).unwrap();
+        let start = snapshot(play.game());
+        assert!(play.command(Command::Solve) && play.game().solved(), "{id}");
+        let solved = snapshot(play.game());
+        let n = entries(&play, &desc);
+        assert!((SOLVE_ENTRIES / 2..=SOLVE_ENTRIES).contains(&n), "{id}: {n} entries");
+        // Half back, saved there and come back: the way on is the same.
+        for _ in 0..n / 2 {
+            play.command(Command::Undo);
+        }
+        let mut back = Saved::parse(&play.save()).unwrap().resume(&desc).unwrap();
+        assert_eq!(face(&back), face(&play), "{id}");
+        assert_eq!((0..n).filter(|_| back.command(Command::Redo)).count(), n / 2, "{id}");
+        assert!(back.game().solved() && snapshot(back.game()) == solved, "{id}");
+        assert_eq!((0..n).filter(|_| play.command(Command::Undo)).count(), n - n / 2, "{id}");
+        assert_eq!(snapshot(play.game()), start, "{id}");
+    }
+}
+
+/// What solving the largest preset costs. Run with `--release -- --ignored --nocapture solving_the_largest`.
+#[test]
+#[ignore = "a measurement"]
+fn solving_the_largest() {
+    let largest = STEPWISE.iter().map(|&id| {
+        let presets = find(id).unwrap().presets().iter().map(|p| p.1);
+        (id, presets.max_by_key(|p| generate(id, p, "big").unwrap().len()).unwrap())
+    });
+    for (id, params) in largest.chain([("sliding", "w=100,h=100"), ("hanoi", "discs=20")]) {
+        let mut game = load(id, &generate(id, params, "big").unwrap()).unwrap();
+        let time = |f: &mut dyn FnMut()| {
+            let start = std::time::Instant::now();
+            f();
+            start.elapsed().as_secs_f64() * 1e3
+        };
+        let solve = time(&mut || assert!(game.solve() && game.solved()));
+        let steps = game.epoch();
+        let undo = time(&mut || assert!(game.undo()));
+        let restart = time(&mut || assert!(game.restart() || steps == 1));
+        println!(
+            "{id:>14} {steps:9} steps: solve {solve:8.1} ms, undo {undo:6.1} ms, restart {restart:8.1} ms  {params}"
+        );
     }
 }
 

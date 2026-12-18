@@ -928,6 +928,7 @@ fn parse(desc: &[u8]) -> Result<FiveGame, String> {
         walls: vec![0; n],
         off: 0,
         won: false,
+        batch: false,
         cursor: Cursor::new(w, h),
         stroke: NONE,
     };
@@ -950,6 +951,8 @@ struct FiveGame {
     /// Numbered cells whose border count differs from the number.
     off: usize,
     won: bool,
+    /// Several moves are being applied: whether they solve is looked at after the last.
+    batch: bool,
     cursor: Cursor,
     /// What the current drag sets edges to, [`NONE`] outside a drag.
     stroke: u8,
@@ -971,6 +974,9 @@ impl FiveGame {
     }
 
     fn refresh(&mut self) {
+        if self.batch {
+            return;
+        }
         self.won = self.off == 0 && valid(self.w, self.h, self.k, |e| self.edge[e] == WALL);
     }
 
@@ -1088,6 +1094,19 @@ impl Rules for FiveGame {
 
     fn solve_move(&self) -> FiveMove {
         FiveMove::All(self.sol.clone())
+    }
+
+    fn solve_steps(&self) -> Option<Vec<FiveMove>> {
+        crate::game::cell_steps(
+            &self.edge,
+            |i, s| crate::game::mark(self.sol[i] == WALL, s, WALL, UNKNOWN),
+            |i, v| FiveMove::Set(i as u32, v),
+        )
+    }
+
+    fn batch(&mut self, on: bool) {
+        self.batch = on;
+        self.refresh();
     }
 
     fn status(&self) -> String {

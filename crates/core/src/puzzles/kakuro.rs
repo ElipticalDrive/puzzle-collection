@@ -907,6 +907,10 @@ impl Rules for KakuroGame {
         KakuroMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<KakuroMove>> {
+        crate::game::cell_steps(&self.ent, |i, _| self.sol[i], |i, v| KakuroMove::Set(i as u32, v))
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} cell{} empty.", self.empty, if self.empty == 1 { "" } else { "s" });
         let bad = self.dups + self.wrongs;

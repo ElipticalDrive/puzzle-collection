@@ -173,7 +173,7 @@ fn act(play: &mut Play, step: &str) -> Option<()> {
         play.input(&Input::Up { x: to.0, y: to.1, button });
     };
     match (word, at[..].as_ref()) {
-        ("solve", []) => _ = play.command(Command::Solve),
+        ("solve", []) => _ = play.command(Command::SolveAtOnce),
         ("undo", []) => _ = play.command(Command::Undo),
         ("tool", &[i]) => play.set_tool(i as usize),
         ("click", &[x, y]) => press(x, y, (x, y), Button::Left),

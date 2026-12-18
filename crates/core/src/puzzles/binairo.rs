@@ -1003,6 +1003,10 @@ impl Rules for BinairoGame {
         BinairoMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<BinairoMove>> {
+        crate::game::cell_steps(&self.cur, |i, _| self.sol[i], |i, v| BinairoMove::Set(i as u32, v))
+    }
+
     fn status(&self) -> String {
         if self.empty > 0 {
             format!("{} cell{} empty.", self.empty, if self.empty == 1 { "" } else { "s" })

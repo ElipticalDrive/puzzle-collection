@@ -539,6 +539,14 @@ impl Rules for Board {
         Move::All(self.sol.iter().map(|&on| if on { SHADED } else { CLEAR }).collect())
     }
 
+    fn solve_steps(&self) -> Option<Vec<Move>> {
+        crate::game::cell_steps(
+            &self.cells,
+            |i, s| crate::game::mark(self.sol[i], s, SHADED, UNKNOWN),
+            |i, v| Move::Set(i as u32, v),
+        )
+    }
+
     fn status(&self) -> String {
         format!(
             "Rows {} of {}, columns {} of {} match.",

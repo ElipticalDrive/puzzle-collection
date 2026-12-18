@@ -1147,6 +1147,14 @@ impl Rules for NuriGame {
         NuriMove::All(self.sol.iter().map(|&s| if s { SHADED } else { EMPTY }).collect())
     }
 
+    fn solve_steps(&self) -> Option<Vec<NuriMove>> {
+        crate::game::cell_steps(
+            &self.st,
+            |i, s| crate::game::mark(self.sol[i], s, SHADED, EMPTY),
+            |i, v| NuriMove::Set(i as u32, v),
+        )
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} of {} sea cells", self.shaded, self.expected);
         if self.pools > 0 {

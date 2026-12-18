@@ -22,7 +22,8 @@ every part below in about 600 lines.
 | `load` | A description to `Session::boxed(your_rules)`. |
 
 `Rules` (one game) on your state struct: `size`, `input`, `apply`, `solved`,
-`solve_move`, `draw`, `status`, and optionally `tools` / `tool` / `set_tool`
+`solve_move`, `draw`, `status`, and optionally `solve_steps` (solve step by
+step, see rule 3), `tools` / `tool` / `set_tool`
 and `anim_ms` / `draw_anim` (see "Animating a move"). If every cell shows one of
 a few pictures, `tiles` makes huge views quick to paint: see `tiles.rs`, and
 Pipes for an example.
@@ -41,6 +42,18 @@ Pipes for an example.
    ordinary move; keep "is it solved" as counters you update. A bulk move
    (such as the one `solve_move` returns, holding a whole new state) may be
    linear, and its inverse holds the old state.
+   "Solve" is undone step by step if you also give `solve_steps`: the
+   ordinary moves from the current state to the solution, one for each thing
+   that is wrong and none for what is right (`cell_steps` and `mark` in
+   `game.rs` make them for a board of cells, `pieces` for moves that are
+   lists). For a puzzle of movement, a good way if one is cheap to find (say
+   in `help` that it is not proven shortest), and `None` where it would be
+   too long: then `solve_move` is used. `Session` keeps at most 1000 undo
+   entries per solve, with several steps in each if need be. If `apply` ends
+   in a look at the whole board, put that off while `batch` is on. The steps
+   may depend on the state only: a save replays them. Changing them later
+   changes what old saves replay to, so get them right at once, and add the
+   id to `STEPWISE` in `tests/all_puzzles.rs`.
 4. **Undo is exact.** After undoing everything, `draw` must emit exactly
    what it did at the start. Selection or cursor state that is not part of a
    move is fine as long as it is not drawn differently after a full undo

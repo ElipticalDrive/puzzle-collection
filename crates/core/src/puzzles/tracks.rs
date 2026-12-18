@@ -1324,6 +1324,15 @@ impl Rules for TracksGame {
         mv
     }
 
+    fn solve_steps(&self) -> Option<Vec<TracksMove>> {
+        // Cell marks are the player's notes: they neither win nor lose.
+        let wrong = (0..2 * self.n()).filter(|&e| !self.locked(e)).filter_map(|e| {
+            let want = crate::game::mark(self.sol[e] == YES, self.edge[e], YES, UNK);
+            (want != self.edge[e]).then_some((e as u32, want))
+        });
+        Some(crate::game::pieces(wrong.collect()))
+    }
+
     fn status(&self) -> String {
         let rows = (0..self.h).filter(|&y| self.rc[y] == self.rt[y]).count();
         let cols = (0..self.w).filter(|&x| self.cc[x] == self.ct[x]).count();

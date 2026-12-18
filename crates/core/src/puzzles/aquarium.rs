@@ -796,6 +796,14 @@ impl Rules for Tank {
         Move::All(self.sol.clone(), cap)
     }
 
+    fn solve_steps(&self) -> Option<Vec<Move>> {
+        crate::game::cell_steps(
+            &self.level,
+            |i, _| self.sol[i],
+            |t, level| Move::Set { tank: t as u32, level, cap: self.cap[t].max(level) },
+        )
+    }
+
     fn status(&self) -> String {
         format!("Rows {} of {}, columns {} of {} match.", self.rows_met, self.h, self.cols_met, self.w)
     }

@@ -859,6 +859,10 @@ impl Rules for StarGame {
         StarMove::All(self.sol.iter().map(|&s| if s { STAR } else { EMPTY }).collect())
     }
 
+    fn solve_steps(&self) -> Option<Vec<StarMove>> {
+        crate::game::cell_steps(&self.mark, |i, s| crate::game::mark(self.sol[i], s, STAR, EMPTY), StarMove::Set)
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} of {} stars", self.stars, self.n * self.k);
         if self.touching > 0 {

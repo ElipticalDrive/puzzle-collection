@@ -678,6 +678,10 @@ impl Rules for Hg {
         Mv::All(self.t.code.iter().map(|&c| if c >= 2 { c - 1 } else { 0 }).collect())
     }
 
+    fn solve_steps(&self) -> Option<Vec<Mv>> {
+        crate::game::cell_steps(&self.cur, |i, _| self.t.code[i].saturating_sub(1), |i, k| Mv::Set(i as u32, k))
+    }
+
     fn status(&self) -> String {
         let t = self.t.target;
         format!(

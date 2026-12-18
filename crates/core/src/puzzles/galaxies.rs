@@ -1252,6 +1252,10 @@ impl Rules for GalaxiesGame {
         GalaxiesMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<GalaxiesMove>> {
+        crate::game::cell_steps(&self.walls, |i, _| self.sol[i], |e, _| GalaxiesMove::Toggle(e as u32))
+    }
+
     fn status(&self) -> String {
         format!("{} of {} galaxies complete", self.complete, self.b.dots.len())
     }

@@ -51,7 +51,9 @@ impl Puzzle for Hanoi {
         "Click a peg to lift its top disc, then click another peg to drop it, or drag from peg to peg. \
          Clicking the same peg (or right-clicking) puts the disc back. Keys 1-9 and 0 (the tenth) act as clicks on the pegs. \
          The goal is the last peg, with the green base. The status compares your moves with the least \
-         needed: exact on three pegs, the best known number for a tower on more pegs."
+         needed: exact on three pegs, the best known number for a tower on more pegs. \
+         Solve moves one disc at a time from where you are, unless that takes over a million moves; \
+         the way is good but not proven shortest."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -141,6 +143,82 @@ fn least_text(pegs: usize, at: &[u8]) -> Option<String> {
         return Some(if least == u64::MAX as u128 { "least 2^64 \u{2212} 1".into() } else { format!("least {least}") });
     }
     tower.then(|| format!("best known {}", frame_stewart(n, pegs)))
+}
+
+/// The longest way that is shown step by step.
+const MAX_WAY: usize = 1 << 20;
+
+/// `[p][n]`: how many of the smallest of n discs to park when a tower moves
+/// with p pegs to use, for the fewest moves known (Frame-Stewart).
+fn splits(discs: usize, pegs: usize) -> Vec<Vec<usize>> {
+    let mut cost: Vec<u128> = (0..=discs).map(|n| (1u128 << n) - 1).collect();
+    let mut table = vec![Vec::new(); MIN_PEGS];
+    table.push((0..=discs).map(|n| n.saturating_sub(1)).collect());
+    for _ in MIN_PEGS..pegs {
+        let mut next = vec![0u128, 1];
+        let mut row = vec![0, 0];
+        for n in 2..=discs {
+            let (least, t) = (1..n).map(|t| (2 * next[t] + cost[n - t], t)).min().unwrap_or((1, 0));
+            next.push(least);
+            row.push(t);
+        }
+        cost = next;
+        table.push(row);
+    }
+    table
+}
+
+/// Finds a way to the last peg from any position. Pegs holding only larger
+/// discs are as good as empty.
+struct Way {
+    pegs: usize,
+    split: Vec<Vec<usize>>,
+    /// The peg of every disc, smallest first.
+    at: Vec<usize>,
+    steps: Vec<HanoiMove>,
+}
+
+impl Way {
+    /// Like all here: false if the way gets longer than [`MAX_WAY`].
+    fn step(&mut self, disc: usize, to: usize) -> bool {
+        let from = std::mem::replace(&mut self.at[disc], to);
+        self.steps.push(HanoiMove::Step { from: from as u8, to: to as u8, back: false });
+        self.steps.len() <= MAX_WAY
+    }
+
+    fn others(&self, a: usize, b: usize) -> Vec<usize> {
+        (0..self.pegs).filter(|&p| p != a && p != b).collect()
+    }
+
+    /// Move the discs `lo..hi`, a tower on `from`, to `to` by way of `spare`.
+    fn tower(&mut self, lo: usize, hi: usize, from: usize, to: usize, spare: &[usize]) -> bool {
+        if hi - lo <= 1 {
+            return hi == lo || self.step(lo, to);
+        }
+        let mid = lo + self.split[spare.len() + 2][hi - lo];
+        let (park, rest) = (spare[0], &spare[1..]);
+        self.tower(lo, mid, from, park, &[rest, &[to]].concat())
+            && self.tower(mid, hi, from, to, rest)
+            && self.tower(lo, mid, park, to, &[rest, &[from]].concat())
+    }
+
+    /// Bring the `n` smallest discs, wherever they are, together on `to`.
+    fn gather(&mut self, mut n: usize, to: usize) -> bool {
+        while n > 0 && self.at[n - 1] == to {
+            n -= 1;
+        }
+        if n == 0 {
+            return true;
+        }
+        let from = self.at[n - 1];
+        if self.at[..n].iter().all(|&p| p == from) {
+            return self.tower(0, n, from, to, &self.others(from, to));
+        }
+        // Park the smaller ones where the largest of them is, if it is out of the way.
+        let spare = self.others(from, to);
+        let park = if spare.contains(&self.at[n - 2]) { self.at[n - 2] } else { spare[0] };
+        self.gather(n - 1, park) && self.step(n - 1, to) && self.tower(0, n - 1, park, to, &self.others(park, to))
+    }
 }
 
 enum HanoiMove {
@@ -362,6 +440,19 @@ impl Rules for HanoiGame {
         HanoiMove::All(all)
     }
 
+    fn solve_steps(&self) -> Option<Vec<HanoiMove>> {
+        // The peg of every disc, smallest first.
+        let mut at = vec![0; self.discs];
+        for (p, stack) in self.pegs.iter().enumerate() {
+            for &d in stack {
+                at[d as usize - 1] = p;
+            }
+        }
+        let pegs = self.pegs.len();
+        let mut way = Way { pegs, split: splits(self.discs, pegs), at, steps: Vec::new() };
+        way.gather(self.discs, pegs - 1).then_some(way.steps)
+    }
+
     fn status(&self) -> String {
         let plural = if self.moves == 1 { "" } else { "s" };
         match &self.least {
@@ -513,6 +604,49 @@ mod tests {
         assert_eq!(g.anim_ms(), 0);
         assert!(g.solve());
         assert_eq!(g.anim_ms(), 0);
+    }
+
+    #[test]
+    fn solve_finds_the_way_disc_by_disc() {
+        let count = |g: &mut dyn Game| {
+            let mut n = 0;
+            while g.undo() {
+                n += 1;
+            }
+            n
+        };
+        for (discs, pegs) in [(1, 3), (5, 3), (8, 4), (9, 5), (12, 10)] {
+            let mut g = game(discs, pegs, "tower");
+            assert!(g.solve() && g.solved());
+            assert_eq!(count(&mut *g) as u128, frame_stewart(discs, pegs), "{discs} on {pegs}");
+        }
+        for (discs, pegs) in [(6, 3), (9, 3), (9, 4), (10, 6)] {
+            for seed in 0..20 {
+                let params = format!("discs={discs},pegs={pegs},start=random");
+                let d = crate::generate("hanoi", &params, &seed.to_string()).unwrap();
+                let mut g = crate::load("hanoi", &d).unwrap();
+                assert!(g.solve() && g.solved());
+                assert!(count(&mut *g) < 1 << discs);
+            }
+        }
+        // Far too long a way: one move, as ever.
+        let mut g = game(64, 3, "tower");
+        assert!(g.solve() && g.solved() && g.undo() && !g.can_undo());
+    }
+
+    #[test]
+    fn the_way_keeps_the_rules() {
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let at: Vec<u8> = (0..9).map(|_| rng.below(4) as u8).collect();
+            let mut g = HanoiGame::new(4, &at);
+            for mv in g.solve_steps().unwrap() {
+                let HanoiMove::Step { from, to, .. } = mv else { panic!() };
+                assert!(g.legal(from as usize, to as usize), "seed {seed}");
+                g.apply(mv);
+            }
+            assert!(g.solved());
+        }
     }
 
     #[test]

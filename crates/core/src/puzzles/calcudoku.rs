@@ -885,6 +885,10 @@ impl Rules for CalcGame {
         CalcMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<CalcMove>> {
+        crate::game::cell_steps(&self.val, |i, _| self.sol[i], |i, v| CalcMove::Set(i as u32, v))
+    }
+
     fn status(&self) -> String {
         let plural = |k: usize| if k == 1 { "" } else { "s" };
         let mut parts = Vec::new();

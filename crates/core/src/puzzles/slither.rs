@@ -837,6 +837,10 @@ impl Rules for SlitherGame {
         SlitherMove(changes)
     }
 
+    fn solve_steps(&self) -> Option<Vec<SlitherMove>> {
+        Some(crate::game::pieces(self.solve_move().0).into_iter().map(SlitherMove).collect())
+    }
+
     fn status(&self) -> String {
         let lines = if self.line_list.is_empty() {
             "no lines yet"

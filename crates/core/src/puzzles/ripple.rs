@@ -881,6 +881,10 @@ impl Rules for RippleGame {
         RippleMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<RippleMove>> {
+        crate::game::cell_steps(&self.val, |i, _| self.sol[i], |i, v| RippleMove::Set(i as u32, v))
+    }
+
     fn status(&self) -> String {
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         let mut s = format!("{} cell{} empty", self.empty, plural(self.empty));

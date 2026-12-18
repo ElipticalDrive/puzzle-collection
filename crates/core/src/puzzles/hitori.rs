@@ -768,6 +768,14 @@ impl Rules for HitoriGame {
         HitoriMove::All(self.sol.iter().map(|&b| b as u8).collect())
     }
 
+    fn solve_steps(&self) -> Option<Vec<HitoriMove>> {
+        crate::game::cell_steps(
+            &self.st,
+            |i, s| crate::game::mark(self.sol[i], s, 1, 0),
+            |i, v| HitoriMove::Set(i as u32, v),
+        )
+    }
+
     fn status(&self) -> String {
         let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         let mut s = format!(

@@ -746,6 +746,10 @@ impl Rules for FutoGame {
         Move::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<Move>> {
+        crate::game::cell_steps(&self.val, |i, _| self.sol[i], |i, v| Move::Set(i as u32, v))
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} cell{} empty", self.empty, if self.empty == 1 { "" } else { "s" });
         let bad = self.dup + self.viol;

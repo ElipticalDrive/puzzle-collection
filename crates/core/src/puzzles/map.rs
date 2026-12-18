@@ -750,6 +750,10 @@ impl Rules for MapGame {
         MapMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<MapMove>> {
+        crate::game::cell_steps(&self.col, |i, _| self.sol[i], |i, v| MapMove::Set(i as u32, v))
+    }
+
     fn status(&self) -> String {
         let n = self.col.len();
         let mut s = format!("{} of {} regions coloured", n - self.blank, n);

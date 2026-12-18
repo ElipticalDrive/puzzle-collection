@@ -821,6 +821,11 @@ impl Rules for MosaicGame {
         )
     }
 
+    fn solve_steps(&self) -> Option<Vec<MosaicMove>> {
+        let MosaicMove::Many(cells) = self.solve_move() else { return None };
+        Some(crate::game::pieces(cells).into_iter().map(MosaicMove::Many).collect())
+    }
+
     fn status(&self) -> String {
         if self.solved() {
             return "Solved.".into();

@@ -97,7 +97,8 @@ impl Puzzle for Nonogram {
         let ok: Vec<bool> = vec![false; w + h];
         let cur = vec![UNKNOWN; w * h];
         let cursor = Cursor::new(w, h);
-        let mut game = NonoGame { w, h, sol, cur, clues, ok, wrong: 0, mx: 0.0, my: 0.0, stroke: 0, cursor };
+        let mut game =
+            NonoGame { w, h, sol, cur, clues, ok, wrong: 0, stale: None, mx: 0.0, my: 0.0, stroke: 0, cursor };
         game.margins();
         game.cursor = Cursor::new(w, h).corner(game.mx, game.my);
         game.recount();
@@ -331,6 +332,8 @@ struct NonoGame {
     /// Per line (rows, then columns): do its current runs equal its clue?
     ok: Vec<bool>,
     wrong: usize,
+    /// While several moves are applied: the lines to look at after the last.
+    stale: Option<Vec<bool>>,
     /// Space left of and above the grid for the clues.
     mx: f32,
     my: f32,
@@ -403,6 +406,10 @@ impl NonoGame {
     }
 
     fn refresh(&mut self, l: usize) {
+        if let Some(stale) = &mut self.stale {
+            stale[l] = true;
+            return;
+        }
         let now = self.line_matches(l);
         if now != self.ok[l] {
             self.ok[l] = now;
@@ -488,6 +495,22 @@ impl Rules for NonoGame {
 
     fn solve_move(&self) -> NonoMove {
         NonoMove::All(self.sol.iter().map(|&b| if b == 1 { FILLED } else { UNKNOWN }).collect())
+    }
+
+    fn solve_steps(&self) -> Option<Vec<NonoMove>> {
+        crate::game::cell_steps(
+            &self.cur,
+            |i, s| crate::game::mark(self.sol[i] == 1, s, FILLED, UNKNOWN),
+            |i, v| NonoMove::Set(i as u32, v),
+        )
+    }
+
+    fn batch(&mut self, on: bool) {
+        if on {
+            self.stale = Some(vec![false; self.w + self.h]);
+        } else if let Some(stale) = self.stale.take() {
+            (0..stale.len()).filter(|&l| stale[l]).for_each(|l| self.refresh(l));
+        }
     }
 
     fn status(&self) -> String {

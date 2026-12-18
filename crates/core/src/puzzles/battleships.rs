@@ -949,6 +949,10 @@ impl Rules for ShipsGame {
         Move::All(self.solution())
     }
 
+    fn solve_steps(&self) -> Option<Vec<Move>> {
+        crate::game::cell_steps(&self.cells, |i, s| crate::game::mark(self.sol[i], s, SHIP, UNKNOWN), Move::Set)
+    }
+
     fn draw(&self, view: &View, t: &Theme, canvas: &mut Canvas) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = view.cells(w, h);

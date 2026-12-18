@@ -123,6 +123,7 @@ impl Puzzle for Heyawake {
             touch: 0,
             off: 0,
             verdict: Verdict::Open,
+            batch: false,
             stroke: 0,
             cursor: Cursor::new(d.w, d.h),
         };
@@ -1066,6 +1067,8 @@ struct HeyGame {
     /// Numbered rooms whose count is off.
     off: usize,
     verdict: Verdict,
+    /// Several moves are being applied: whether they solve is looked at after the last.
+    batch: bool,
     stroke: u8,
     cursor: Cursor,
 }
@@ -1121,6 +1124,9 @@ impl HeyGame {
 
     /// The full checks, only when the counters allow a win.
     fn refresh(&mut self) {
+        if self.batch {
+            return;
+        }
         self.verdict = if self.touch > 0 || self.off > 0 {
             Verdict::Open
         } else if !line_ok(self.w, self.h, &self.room, |i| self.st[i] == 1) {
@@ -1239,6 +1245,19 @@ impl Rules for HeyGame {
 
     fn solve_move(&self) -> HeyMove {
         HeyMove::All(self.sol.iter().map(|&b| b as u8).collect())
+    }
+
+    fn solve_steps(&self) -> Option<Vec<HeyMove>> {
+        crate::game::cell_steps(
+            &self.st,
+            |i, s| crate::game::mark(self.sol[i], s, 1, 0),
+            |i, v| HeyMove::Set(i as u32, v),
+        )
+    }
+
+    fn batch(&mut self, on: bool) {
+        self.batch = on;
+        self.refresh();
     }
 
     fn status(&self) -> String {

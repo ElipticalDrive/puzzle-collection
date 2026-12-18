@@ -278,6 +278,7 @@ fn parse(desc: &[u8]) -> Result<PipesGame, String> {
         powered,
         lit: 0,
         solved: false,
+        batch: false,
         source,
         turned: None,
         cursor: Cursor::new(w, h).wrapping(wrap),
@@ -301,6 +302,8 @@ struct PipesGame {
     powered: Vec<bool>,
     lit: usize,
     solved: bool,
+    /// Several moves are being applied: whether they solve is looked at after the last.
+    batch: bool,
     source: usize,
     /// The cell last turned and its quarter turns, clockwise positive, for
     /// the animation.
@@ -330,6 +333,9 @@ impl PipesGame {
 
     /// Recompute the powered set and the cached solved flag.
     fn refresh(&mut self) {
+        if self.batch {
+            return;
+        }
         let n = self.w * self.h;
         if self.tracked() {
             self.powered.fill(false);
@@ -575,6 +581,17 @@ impl Rules for PipesGame {
 
     fn solve_move(&self) -> PipesMove {
         PipesMove::All(self.sol.clone())
+    }
+
+    fn solve_steps(&self) -> Option<Vec<PipesMove>> {
+        let turn = |i: usize| (1..4).find(|&q| rot(self.cur[i], q) == self.sol[i]);
+        let wrong = (0..self.cur.len()).filter(|&i| self.cur[i] != self.sol[i]);
+        wrong.map(|i| turn(i).map(|q| PipesMove::Turn(i as u32, q))).collect()
+    }
+
+    fn batch(&mut self, on: bool) {
+        self.batch = on;
+        self.refresh();
     }
 
     fn status(&self) -> String {

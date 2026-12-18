@@ -742,6 +742,14 @@ impl Rules for ThermoGame {
         ThermoMove::All(self.sol.clone(), (0..self.tubes.len()).map(|t| self.tubes.size(t)).collect())
     }
 
+    fn solve_steps(&self) -> Option<Vec<ThermoMove>> {
+        crate::game::cell_steps(
+            &self.level,
+            |i, _| self.sol[i],
+            |t, level| ThermoMove::Set { tube: t as u32, level, cap: self.cap[t].max(level) },
+        )
+    }
+
     fn status(&self) -> String {
         format!("Rows {} of {}, columns {} of {} match.", self.rows_met, self.h, self.cols_met, self.w)
     }

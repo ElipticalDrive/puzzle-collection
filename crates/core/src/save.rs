@@ -17,7 +17,7 @@
 //!
 //! ```text
 //! 1xxxxxxx dy       pointer dragged by x - 64, dy steps
-//! 0..=3             undo, redo, restart, solve
+//! 0..=3             undo, redo, restart, solve in one move
 //! 4 tool, 7 key     a tool chosen, a key the game took (var)
 //! 5 key             before 7: any key, also one the game had no use for
 //! 6 f32             the scale the board is drawn at, when a press finds it changed
@@ -25,6 +25,7 @@
 //! 12 + b dx dy      dragged, when the short form cannot say it
 //! 16 + b dx dy      released
 //! 20 + b            released where the pointer last was
+//! 24                solve step by step
 //! ```
 //!
 //! `dx` and `dy` are zigzag `var`s: steps from the pointer's last position.
@@ -81,6 +82,7 @@ const DOWN: u8 = 8;
 const DRAG: u8 = 12;
 const UP: u8 = 16;
 const UP_HERE: u8 = 20;
+const SOLVE: u8 = 24;
 const SHORT_DRAG: u8 = 0x80;
 
 /// A player's command that is not an input to the puzzle itself.
@@ -89,10 +91,13 @@ pub enum Command {
     Undo,
     Redo,
     Restart,
+    /// Solve in one move, as every solve was before there were steps.
+    SolveAtOnce,
+    /// Solve step by step if the puzzle can, else as `SolveAtOnce`.
     Solve,
 }
 
-const COMMANDS: [Command; 4] = [Command::Undo, Command::Redo, Command::Restart, Command::Solve];
+const COMMANDS: [Command; 4] = [Command::Undo, Command::Redo, Command::Restart, Command::SolveAtOnce];
 const BUTTONS: [Button; 3] = [Button::Left, Button::Right, Button::Middle];
 
 /// FNV-1a. Guards against accidents, not against forgery.
@@ -242,7 +247,15 @@ impl Play {
             Command::Undo => self.game.undo(),
             Command::Redo => self.game.redo(),
             Command::Restart => self.game.restart(),
-            Command::Solve => self.game.solve(),
+            Command::SolveAtOnce => self.game.solve_at_once(),
+            Command::Solve => {
+                if self.game.solve_by_steps() {
+                    self.journal.u8(SOLVE);
+                    return true;
+                }
+                // Written as what it was, so that it stays so if the puzzle learns steps.
+                return self.command(Command::SolveAtOnce);
+            }
         };
         if changed {
             self.journal.u8(command as u8);
@@ -296,6 +309,7 @@ impl Play {
                 continue;
             }
             match op {
+                SOLVE => _ = self.command(Command::Solve),
                 TOOL => self.set_tool(r.range(0, u32::MAX as usize).map_err(|_| CORRUPT)?),
                 KEY | OLD_KEY => {
                     let code = r.range(0, u32::MAX as usize).map_err(|_| CORRUPT)?;
@@ -425,6 +439,25 @@ mod tests {
             if !acts {
                 assert_eq!(Saved::parse(&play.save()).unwrap().resume(&desc).unwrap().game().epoch(), moves);
             }
+        }
+    }
+
+    #[test]
+    fn a_solve_saved_before_there_were_steps_is_one_move() {
+        for id in ["sudoku", "nonogram", "sliding", "pegs"] {
+            let desc = generate(id, "", "old").unwrap();
+            let start = Play::new(id, "", "old", &desc).unwrap().game().status();
+            // As written then: the whole journal is the byte 3, and one move was made.
+            let blank = Play::new(id, "", "old", &desc).unwrap().save();
+            let mut save = blank[..blank.len() - 2].to_vec();
+            save.extend([1, 1, 3]);
+            let sum = hash(&[&save[5..]]);
+            save[1..5].copy_from_slice(&sum.to_le_bytes());
+            let mut back = Saved::parse(&save).unwrap().resume(&desc).unwrap();
+            assert!(back.game().solved() && back.game().epoch() == 1, "{id}");
+            assert_eq!(back.save(), save, "{id}: saved again");
+            assert!(back.command(Command::Undo) && !back.game().can_undo(), "{id}");
+            assert_eq!(back.game().status(), start, "{id}");
         }
     }
 

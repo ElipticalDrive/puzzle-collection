@@ -25,6 +25,9 @@ const MAX_TEXT: f32 = 0.55;
 const MIN_TEXT_PX: f32 = 6.0;
 /// How long a slide takes to show, in milliseconds.
 const SLIDE_MS: u32 = 120;
+/// Solving goes tile by tile up to this many cells times width plus height,
+/// about what the number of slides grows with.
+const MAX_WAY: usize = 2_000_000;
 
 static SPEC: [ParamSpec; 2] =
     [ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 4), ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 4)];
@@ -42,7 +45,9 @@ impl Puzzle for Sliding {
     fn help(&self) -> &'static str {
         "Click a cell in the gap's row or column: every tile between it and the gap slides toward the gap, \
          as one move. The arrow keys slide the neighbouring tile in that direction into the gap. \
-         Tiles in their home cell are shaded green."
+         Tiles in their home cell are shaded green. Solve slides the tiles home from where they are, one slide \
+         to an undo step, or many to one on larger boards (beyond 100×100: all at once); the way is a plain one, not the \
+         shortest."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -224,6 +229,179 @@ impl SlidingGame {
     }
 }
 
+/// Finds a way home: row by row from the top, the last two rows column by
+/// column from the left. Tiles in place stay there.
+struct Way {
+    w: usize,
+    h: usize,
+    tiles: Vec<u32>,
+    /// The cell of every tile.
+    at: Vec<usize>,
+    gap: usize,
+    /// Cells that are done.
+    done: Vec<bool>,
+    /// The gap's way: where it turns, and where it is now.
+    turns: Vec<usize>,
+    /// For the search: the round that last saw a cell, and from where.
+    seen: Vec<(u32, usize)>,
+    round: u32,
+}
+
+impl Way {
+    fn new(g: &SlidingGame) -> Way {
+        let n = g.tiles.len();
+        let mut at = vec![0; n];
+        for (i, &t) in g.tiles.iter().enumerate() {
+            at[t as usize] = i;
+        }
+        Way {
+            w: g.w,
+            h: g.h,
+            tiles: g.tiles.clone(),
+            at,
+            gap: g.gap,
+            done: vec![false; n],
+            turns: vec![g.gap],
+            seen: vec![(0, 0); n],
+            round: 0,
+        }
+    }
+
+    fn beside(&self, i: usize) -> impl Iterator<Item = usize> + use<> {
+        let (w, n, x) = (self.w, self.tiles.len(), i % self.w);
+        let all = [(i >= w, i.wrapping_sub(w)), (x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (i + w < n, i + w)];
+        all.into_iter().filter(|(on, _)| *on).map(|(_, j)| j)
+    }
+
+    fn far(&self, a: usize, b: usize) -> usize {
+        (a % self.w).abs_diff(b % self.w) + (a / self.w).abs_diff(b / self.w)
+    }
+
+    /// Move the gap to the cell `to` beside it.
+    fn slip(&mut self, to: usize) {
+        let t = self.tiles[to];
+        self.tiles.swap(self.gap, to);
+        self.at[t as usize] = self.gap;
+        // Straight on is one slide.
+        if let [.., a, b] = self.turns[..]
+            && (a < b) == (b < to)
+            && ((a / self.w == to / self.w && b / self.w == to / self.w)
+                || (a % self.w == to % self.w && b % self.w == to % self.w))
+        {
+            self.turns.pop();
+        }
+        self.turns.push(to);
+        self.gap = to;
+    }
+
+    /// Move the gap to the nearest cell that is an `end`, leaving alone what
+    /// is done and the tiles `keep`.
+    fn go(&mut self, keep: &[u32], end: impl Fn(usize) -> bool) {
+        self.round += 1;
+        let mut queue = vec![self.gap];
+        self.seen[self.gap] = (self.round, self.gap);
+        let mut next = 0;
+        while let Some(&i) = queue.get(next) {
+            next += 1;
+            if end(i) {
+                let mut way = vec![i];
+                while way[way.len() - 1] != self.gap {
+                    way.push(self.seen[way[way.len() - 1]].1);
+                }
+                way.iter().rev().skip(1).for_each(|&j| self.slip(j));
+                return;
+            }
+            for j in self.beside(i) {
+                if self.seen[j].0 != self.round && !self.done[j] && !keep.contains(&self.tiles[j]) {
+                    self.seen[j] = (self.round, i);
+                    queue.push(j);
+                }
+            }
+        }
+    }
+
+    /// Bring `tile` nearer its home until it is in one of `cells`.
+    fn bring(&mut self, tile: u32, cells: &[usize]) {
+        let home = tile as usize - 1;
+        while !cells.contains(&self.at[tile as usize]) {
+            let from = self.at[tile as usize];
+            let (w, left) = (self.w, self.far(from, home));
+            let far = move |i: usize| (i % w).abs_diff(home % w) + (i / w).abs_diff(home / w);
+            let near: Vec<usize> = self.beside(from).filter(|&j| far(j) < left).collect();
+            self.go(&[tile], |i| near.contains(&i));
+            self.slip(from);
+        }
+    }
+
+    /// Bring the tiles `keep` home within the few `cells`, by trying every way.
+    fn settle(&mut self, cells: &[usize], keep: &[u32]) {
+        self.go(keep, |i| cells.contains(&i));
+        // Tiles that do not matter are all alike.
+        let start: Vec<u32> = cells
+            .iter()
+            .map(|&i| self.tiles[i])
+            .map(|t| if t == 0 || keep.contains(&t) { t } else { u32::MAX })
+            .collect();
+        let home = |b: &[u32]| keep.iter().all(|&t| cells.iter().zip(b).any(|(&i, &u)| u == t && i + 1 == t as usize));
+        let mut found = vec![(start, 0)];
+        let mut k = 0;
+        while k < found.len() && !home(&found[k].0) {
+            let board = found[k].0.clone();
+            let gap = board.iter().position(|&t| t == 0).unwrap_or(0);
+            for to in self.beside(cells[gap]).filter_map(|j| cells.iter().position(|&c| c == j)) {
+                let mut moved = board.clone();
+                moved.swap(gap, to);
+                if found.iter().all(|(b, _)| *b != moved) {
+                    found.push((moved, k));
+                }
+            }
+            k += 1;
+        }
+        let mut way = Vec::new();
+        while k > 0 && k < found.len() {
+            way.extend(found[k].0.iter().position(|&t| t == 0).map(|g| cells[g]));
+            k = found[k].1;
+        }
+        way.iter().rev().for_each(|&j| self.slip(j));
+    }
+
+    /// Bring home the tiles of the cells `a` and `b`, the last of their line;
+    /// `cells` is the corner of 2x3 they are in.
+    fn pair(&mut self, a: usize, b: usize, cells: &[usize]) {
+        let (ta, tb) = (a as u32 + 1, b as u32 + 1);
+        if self.tiles[a] != ta || self.tiles[b] != tb {
+            self.bring(ta, &[a]);
+            self.done[a] = true;
+            self.bring(tb, cells);
+            self.done[a] = false;
+            self.settle(cells, &[ta, tb]);
+        }
+        (self.done[a], self.done[b]) = (true, true);
+    }
+
+    /// The cells the gap goes to, slide by slide.
+    fn find(mut self) -> Vec<usize> {
+        let (w, h) = (self.w, self.h);
+        for y in 0..h - 2 {
+            for x in 0..w - 2 {
+                let i = y * w + x;
+                self.bring(i as u32 + 1, &[i]);
+                self.done[i] = true;
+            }
+            let a = y * w + w - 2;
+            self.pair(a, a + 1, &[a, a + 1, a + w, a + w + 1, a + 2 * w, a + 2 * w + 1]);
+        }
+        for x in 0..w - 2 {
+            let a = (h - 2) * w + x;
+            self.pair(a, a + w, &[a, a + 1, a + 2, a + w, a + w + 1, a + w + 2]);
+        }
+        let a = (h - 2) * w + w - 2;
+        self.settle(&[a, a + 1, a + w, a + w + 1], &[a as u32 + 1, a as u32 + 2, (a + w) as u32 + 1]);
+        self.turns.remove(0);
+        self.turns
+    }
+}
+
 impl Rules for SlidingGame {
     type Move = SlidingMove;
 
@@ -285,6 +463,13 @@ impl Rules for SlidingGame {
     fn solve_move(&self) -> SlidingMove {
         let n = self.tiles.len();
         SlidingMove::All((1..n as u32).chain([0]).collect(), self.moves)
+    }
+
+    fn solve_steps(&self) -> Option<Vec<SlidingMove>> {
+        if self.tiles.len() * (self.w + self.h) > MAX_WAY {
+            return None;
+        }
+        Some(Way::new(self).find().into_iter().map(|to| SlidingMove::Gap(to, true)).collect())
     }
 
     fn status(&self) -> String {
@@ -474,6 +659,30 @@ mod tests {
         assert_eq!(shot(&*g, Some(0.5), 40.0, 0.0), shot(&*g, None, 40.0, 0.0));
         g.solve();
         assert_eq!(g.anim_ms(), 0);
+    }
+
+    #[test]
+    fn the_way_home_is_one_of_slides() {
+        for (w, h) in [(2, 2), (2, 3), (3, 2), (2, 9), (9, 2), (3, 3), (4, 4), (7, 5), (20, 15)] {
+            for seed in 0..60 {
+                let desc = crate::generate("sliding", &format!("w={w},h={h}"), &seed.to_string()).unwrap();
+                let mut r = Reader::new(&desc[2..]);
+                let tiles: Vec<u32> = (0..w * h).map(|_| r.range(0, w * h - 1).unwrap() as u32).collect();
+                let mut g = game(w, h, &tiles);
+                let steps = g.solve_steps().unwrap();
+                assert!(steps.len() < 8 * w * h * (w + h), "{w}x{h} seed {seed}: {} slides", steps.len());
+                for mv in steps {
+                    assert!(matches!(mv, SlidingMove::Gap(to, true) if g.in_line(to)), "{w}x{h} seed {seed}");
+                    g.apply(mv);
+                }
+                assert!(g.solved(), "{w}x{h} seed {seed}");
+            }
+        }
+        // Too large a board is solved at once.
+        let n = 150 * 150;
+        let mut tiles: Vec<u32> = (1..n as u32).chain([0]).collect();
+        tiles.swap(n - 2, n - 1);
+        assert!(game(150, 150, &tiles).solve_steps().is_none());
     }
 
     #[test]

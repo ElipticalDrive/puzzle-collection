@@ -722,6 +722,14 @@ impl Rules for AkariGame {
         AkariMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<AkariMove>> {
+        crate::game::cell_steps(
+            &self.mark,
+            |i, s| crate::game::mark(self.sol[i] == 1, s, 1, 0),
+            |i, v| AkariMove::Set(i as u32, v),
+        )
+    }
+
     fn status(&self) -> String {
         if self.solved() {
             return "Solved: every cell is lit.".into();

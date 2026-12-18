@@ -497,6 +497,10 @@ impl Rules for SlantsGame {
         SlantsMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<SlantsMove>> {
+        crate::game::cell_steps(&self.cell, |i, _| self.sol[i], |i, v| SlantsMove::Set(i as u32, v))
+    }
+
     fn status(&self) -> String {
         let plural =
             |n: usize, one: &str, many: &str| if n == 1 { format!("{n} {one}") } else { format!("{n} {many}") };

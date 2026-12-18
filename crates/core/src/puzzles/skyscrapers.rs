@@ -697,6 +697,10 @@ impl Rules for SkGame {
         SkMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<SkMove>> {
+        crate::game::cell_steps(&self.val, |i, _| self.sol[i], |i, v| SkMove::Set(i as u32, v))
+    }
+
     fn status(&self) -> String {
         let mut parts = Vec::new();
         if self.empty > 0 {

@@ -537,11 +537,14 @@ mod tests {
 
         assert_eq!(efpc_command(3), 1);
         assert_eq!(efpc_flags(), 0b011);
+        // One step back of several, then all.
         assert_eq!(efpc_command(0), 1);
+        assert_eq!(efpc_flags(), 0b110);
+        assert_eq!(efpc_command(2), 1);
         assert_eq!(efpc_flags(), 0b100);
         efpc_status();
         assert!(String::from_utf8(out()).unwrap().contains("regions coloured"));
-        assert_eq!((efpc_anim_ms(), efpc_epoch()), (0, 2));
+        assert!(efpc_anim_ms() == 0 && efpc_epoch() > 2);
 
         // An animated move. (In this test, not its own: there is one game per instance.)
         let (id, id_len) = give(b"sliding");

@@ -120,6 +120,10 @@ Pointer positions are rounded to 1/64 unit before the game sees them, so that
 playing and replaying are the same; a drag step takes two bytes, a tap about
 five. 100 000 pointer events are 110 to 290 KB and replay in about 10 ms.
 
+A solve is one byte: 3 for a solve in one move, 24 for one by the puzzle's own
+steps (`Rules::solve_steps`), which replaying makes again. Saves from before
+there were steps hold a 3 and stay as they were.
+
 This rests on one rule: an input may depend on nothing outside the game, not
 the time, nor what was drawn. The one exception, the scale the board is drawn
 at (for grab distances), is told through `Rules::set_scale` and is in the

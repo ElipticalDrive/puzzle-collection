@@ -845,6 +845,10 @@ impl Rules for PathGame {
         Mv::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<Mv>> {
+        crate::game::cell_steps(&self.val, |i, _| self.sol[i], |i, v| Mv::Set(i as u32, v))
+    }
+
     fn status(&self) -> String {
         let n = self.val.len();
         // Every number counts once, however often it is written.

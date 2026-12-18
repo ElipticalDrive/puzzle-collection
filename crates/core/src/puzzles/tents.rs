@@ -718,6 +718,14 @@ impl Rules for TentsGame {
         TentsMove::All(self.sol.iter().map(|&b| b as u8).collect())
     }
 
+    fn solve_steps(&self) -> Option<Vec<TentsMove>> {
+        crate::game::cell_steps(
+            &self.st,
+            |i, s| crate::game::mark(self.sol[i], s, 1, 0),
+            |i, v| TentsMove::Set(i as u32, v),
+        )
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} of {} tents placed.", self.tents, self.trees);
         if self.touch > 0 {

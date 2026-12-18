@@ -1087,6 +1087,14 @@ impl Rules for LitsGame {
         LitsMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<LitsMove>> {
+        crate::game::cell_steps(
+            &self.state,
+            |i, s| crate::game::mark(self.sol[i] == 1, s, 1, 0),
+            |i, v| LitsMove::Set(i as u32, v),
+        )
+    }
+
     fn status(&self) -> String {
         format!("{} of {} regions done.", self.done, self.nreg)
     }

@@ -773,6 +773,27 @@ impl Rules for DomGame {
         Mv::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<Mv>> {
+        let mut mate = self.mate.clone();
+        let mut steps = Vec::new();
+        for (a, &b) in self.sol.iter().enumerate() {
+            if (b as usize) < a || mate[a] == b {
+                continue;
+            }
+            // The dominoes in the way go with the step that needs their cells.
+            let mut del = [NONE; 3];
+            for (k, x) in [a, b as usize].into_iter().enumerate() {
+                let y = mate[x];
+                if y != NONE {
+                    del[k] = self.edge_of(x, y as usize);
+                    (mate[x], mate[y as usize]) = (NONE, NONE);
+                }
+            }
+            steps.push(Mv::Edit { add: [self.edge_of(a, b as usize), NONE, NONE], del });
+        }
+        Some(steps)
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} of {} dominoes placed.", self.placed, self.nn() / 2);
         if self.dup > 0 {

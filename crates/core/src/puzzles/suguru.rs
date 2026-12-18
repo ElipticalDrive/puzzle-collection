@@ -849,6 +849,10 @@ impl Rules for SuguruGame {
         Mv::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<Mv>> {
+        crate::game::cell_steps(&self.val, |i, _| self.sol[i], |i, v| Mv::Set(i as u32, v, None))
+    }
+
     fn status(&self) -> String {
         let s = |n: usize| if n == 1 { "" } else { "s" };
         let mut out = format!("{} cell{} empty", self.empty, s(self.empty));

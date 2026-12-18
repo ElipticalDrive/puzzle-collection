@@ -566,6 +566,10 @@ impl Rules for SudokuGame {
         SudokuMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<SudokuMove>> {
+        crate::game::cell_steps(&self.val, |i, _| self.sol[i], |i, v| SudokuMove::Set(i as u32, v))
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} of {} cells filled", self.filled, self.to_fill);
         let clashing = (0..self.val.len()).filter(|&i| self.clashes(i)).count();

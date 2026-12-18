@@ -757,6 +757,10 @@ impl Rules for GroupGame {
         GroupMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<GroupMove>> {
+        crate::game::cell_steps(&self.val, |i, _| self.sol[i], GroupMove::Set)
+    }
+
     fn status(&self) -> String {
         if self.latin() {
             return if self.associative() { "Solved" } else { "Latin, but not associative" }.into();
@@ -949,9 +953,12 @@ mod tests {
         }
         assert!(!game.solved());
         assert_eq!(game.status(), "Latin, but not associative");
+        let before = game.epoch();
         game.solve();
         assert!(game.solved());
-        game.undo();
+        for _ in before..game.epoch() {
+            game.undo();
+        }
         assert_eq!(game.status(), "Latin, but not associative");
     }
 

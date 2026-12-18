@@ -870,6 +870,14 @@ impl Rules for BridgesGame {
         BMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<BMove>> {
+        // Taken away before any is added: bridges never cross on the way.
+        let of = |more: bool| {
+            (0..self.sol.len()).filter(move |&l| self.sol[l] != self.cnt[l] && (self.sol[l] > self.cnt[l]) == more)
+        };
+        Some(of(false).chain(of(true)).map(|l| BMove::Set(l as u32, self.sol[l])).collect())
+    }
+
     fn status(&self) -> String {
         let n = self.lay.cells.len();
         if self.bad == 0 && !self.won {

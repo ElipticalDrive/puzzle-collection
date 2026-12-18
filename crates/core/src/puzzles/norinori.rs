@@ -888,6 +888,10 @@ impl Rules for NoriGame {
         NoriMove::All(self.answer())
     }
 
+    fn solve_steps(&self) -> Option<Vec<NoriMove>> {
+        crate::game::cell_steps(&self.val, |i, s| crate::game::mark(self.sol[i], s, FILL, EMPTY), NoriMove::Set)
+    }
+
     fn status(&self) -> String {
         let n = self.count.len();
         format!("{} of {} regions done.", n - self.wrong_regions, n)

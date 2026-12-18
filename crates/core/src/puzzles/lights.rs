@@ -308,6 +308,11 @@ impl Rules for LightsGame {
         LightsMove::PressAll(cells, false)
     }
 
+    fn solve_steps(&self) -> Option<Vec<LightsMove>> {
+        let cells = (0..self.todo.len()).filter(|&i| self.todo[i] != 0);
+        Some(cells.map(|i| LightsMove::Press(i as u32, false)).collect())
+    }
+
     fn status(&self) -> String {
         format!(
             "{} light{} on, {} press{}",
@@ -487,10 +492,9 @@ mod tests {
         let mut g = load("lights", &generate("lights", "w=5,h=5", "s").unwrap()).unwrap();
         assert!(g.solve());
         assert_eq!(g.anim_ms(), 0);
+        // Its steps are presses, and fade when undone one by one; a restart is at rest.
         g.undo();
-        assert_eq!(g.anim_ms(), 0);
-        // So is restarting a solve, which is one move.
-        g.redo();
+        assert_eq!(g.anim_ms(), FADE_MS);
         assert!(g.restart());
         assert_eq!(g.anim_ms(), 0);
     }

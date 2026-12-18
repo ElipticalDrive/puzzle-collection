@@ -128,6 +128,7 @@ impl Puzzle for Kurodoko {
             pairs: 0,
             bad: 0,
             conn: false,
+            batch: false,
             to: NO_STROKE,
             from: NO_STROKE,
             cursor: Cursor::new(w, h),
@@ -540,6 +541,8 @@ struct KGame {
     bad: usize,
     /// Whether the whites are connected; only meaningful when `pairs` and `bad` are 0.
     conn: bool,
+    /// Several moves are being applied: the counters are made again after the last.
+    batch: bool,
     /// The state the current drag paints, and the one it replaces (`NO_STROKE`: any).
     to: u8,
     from: u8,
@@ -676,7 +679,7 @@ impl Rules for KGame {
             KMove::Set(i, new) => {
                 let i = i as usize;
                 let old = self.st[i];
-                if (old == BLACK) != (new == BLACK) {
+                if (old == BLACK) != (new == BLACK) && !self.batch {
                     let (x, y) = (i % self.w, i / self.w);
                     let touching = (x > 0 && self.st[i - 1] == BLACK) as usize
                         + (x + 1 < self.w && self.st[i + 1] == BLACK) as usize
@@ -711,6 +714,21 @@ impl Rules for KGame {
 
     fn solve_move(&self) -> KMove {
         KMove::All(self.sol.clone())
+    }
+
+    fn solve_steps(&self) -> Option<Vec<KMove>> {
+        crate::game::cell_steps(
+            &self.st,
+            |i, s| crate::game::mark(self.sol[i] == BLACK, s, BLACK, 0),
+            |i, v| KMove::Set(i as u32, v),
+        )
+    }
+
+    fn batch(&mut self, on: bool) {
+        self.batch = on;
+        if !on {
+            self.recount();
+        }
     }
 
     fn status(&self) -> String {
@@ -990,8 +1008,11 @@ mod tests {
         // Replay the same state through a fresh load by restart + recount is not possible;
         // check against the solve/undo round trip instead.
         let before = game.status();
+        let moves = game.epoch();
         game.solve();
-        game.undo();
+        for _ in moves..game.epoch() {
+            game.undo();
+        }
         assert_eq!(game.status(), before);
         assert_eq!(status, before);
     }

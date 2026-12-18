@@ -1691,6 +1691,20 @@ impl Rules for YajilinGame {
         mv
     }
 
+    fn solve_steps(&self) -> Option<Vec<YajilinMove>> {
+        let n = self.n();
+        let edges = (0..2 * n).filter(|&e| !self.locked(e)).map(|e| {
+            let want = crate::game::mark(self.sol[e] == YES, self.edge[e], YES, UNK);
+            (e, self.edge[e], want)
+        });
+        let cells = (0..n).filter(|&i| !is_clue(self.kind[i])).map(|i| {
+            let want = crate::game::mark(self.kind[i] == SHADED, self.mark[i], 1, 0);
+            (2 * n + i, self.mark[i], want)
+        });
+        let wrong = edges.chain(cells).filter(|(_, now, want)| now != want);
+        Some(crate::game::pieces(wrong.map(|(id, _, want)| (id as u32, want)).collect()))
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} of {} clues right", self.clues - self.wrong, self.clues);
         if self.touching > 0 {

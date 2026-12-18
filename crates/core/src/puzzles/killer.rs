@@ -987,6 +987,10 @@ impl Rules for KillerGame {
         KillerMove::All(self.sol.clone())
     }
 
+    fn solve_steps(&self) -> Option<Vec<KillerMove>> {
+        crate::game::cell_steps(&self.val, |i, _| self.sol[i], |i, v| KillerMove::Cell(i as u32, v, self.marks[i]))
+    }
+
     fn status(&self) -> String {
         let mut s = format!("{} cell{} empty.", self.empty, if self.empty == 1 { "" } else { "s" });
         if self.pencil && self.digit() != 0 {
