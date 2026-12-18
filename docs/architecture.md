@@ -19,7 +19,8 @@ The server never computes a puzzle. It hands out the page and one
 WebAssembly module, and can be any static host; `efpc-server` exists so that
 a deployment is one small binary with the right headers.
 
-The browser runs the engine twice. A worker generates (which may take
+The browser runs the engine twice (and for a moment a third time, for the
+icons, see below). A worker generates (which may take
 seconds for a huge board, and may be cancelled by terminating the worker);
 the page plays. They exchange one thing: the puzzle **description**, a
 compact byte string holding the instance and its solution.
@@ -105,6 +106,14 @@ so following a link or looking at a new puzzle loses nothing. An address that
 names the saved puzzle, or only its kind, resumes it; no address, the game
 last on screen. Storage that fails is silent. A server could keep the same
 bytes: they need nothing beside them.
+
+Puzzles are chosen from a grid of pictures (the button with the puzzle's
+name, or `/`). Each is a tiny game drawn by the engine: a table
+(`crates/core/src/icons.rs`) gives its parameters, seed, the play that brings
+it to a telling state and the part to show, and the group the puzzle is
+listed under. A third engine instance draws them (`web/icons.js`) once the
+board is up, a few at a time while the page is idle, again when the theme or
+the pixel ratio changes, and is then dropped.
 
 ## The server (crates/server)
 

@@ -3,15 +3,19 @@
 
 const WASM_URL = new URL('./pkg/efpc.wasm', import.meta.url);
 
+/** The compiled module, kept for further instances. */
+let compiled = null;
+
 export async function loadEngine() {
+  if (compiled) return new Engine((await WebAssembly.instantiate(compiled, {})).exports);
   let instance;
   try {
-    ({ instance } = await WebAssembly.instantiateStreaming(fetch(WASM_URL), {}));
+    ({ instance, module: compiled } = await WebAssembly.instantiateStreaming(fetch(WASM_URL), {}));
   } catch (err) {
     // Hosts that serve .wasm with the wrong content type refuse to stream.
     const response = await fetch(WASM_URL);
     if (!response.ok) throw new Error(`could not load the puzzle engine (HTTP ${response.status})`);
-    ({ instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {}));
+    ({ instance, module: compiled } = await WebAssembly.instantiate(await response.arrayBuffer(), {}));
   }
   return new Engine(instance.exports);
 }
@@ -73,6 +77,12 @@ export class Engine {
   /** Show the puzzle generated from these three; a save will name them. */
   load(id, params, seed, desc) {
     this.#call(this.#x.efpc_load, id, params, seed, desc);
+  }
+
+  /** Show a puzzle's icon; returns the part of its board to draw and the scale to ask for: [x, y, width, height, scale]. */
+  icon(id) {
+    this.#call(this.#x.efpc_icon, id);
+    return this.#outText().split(' ').map(Number);
   }
 
   /** The game's progress: one self-contained string of bytes (a copy). */

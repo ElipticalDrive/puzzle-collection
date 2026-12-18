@@ -16,6 +16,7 @@
 pub mod codec;
 pub mod draw;
 pub mod game;
+pub mod icons;
 pub mod params;
 pub mod puzzles;
 pub mod rng;
@@ -139,10 +140,16 @@ fn json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Everything the client needs to build its menus, as JSON.
+/// Everything the client needs to build its menus, as JSON: the puzzles in the order they are
+/// shown, by group and then by name.
 pub fn catalog_json() -> String {
+    let mut shown = puzzles::all().to_vec();
+    shown.sort_by_cached_key(|p| {
+        let group = icons::group(p.id());
+        (icons::GROUPS.iter().position(|g| *g == group), p.name().to_lowercase())
+    });
     let mut o = String::from("[");
-    for (i, p) in puzzles::all().iter().enumerate() {
+    for (i, p) in shown.iter().enumerate() {
         if i > 0 {
             o.push(',');
         }
@@ -150,6 +157,8 @@ pub fn catalog_json() -> String {
         json_str(&mut o, p.id());
         o.push_str(",\"name\":");
         json_str(&mut o, p.name());
+        o.push_str(",\"group\":");
+        json_str(&mut o, icons::group(p.id()));
         o.push_str(",\"aka\":[");
         for (j, n) in aka(p.id()).iter().enumerate() {
             if j > 0 {

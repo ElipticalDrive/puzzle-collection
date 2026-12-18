@@ -121,5 +121,13 @@ that `solved()` is true exactly when it should be. A handy pattern is to
 play real moves through `efpc_core::load` and `Game::input` at known
 coordinates.
 
+Give it a picture for the chooser: a row in `crates/core/src/icons.rs` with
+its group, the parameters of a tiny board (3 to 6 cells across), a seed, the
+play that shows what the puzzle is about (usually `solve`) and, if the whole
+board is too busy, the part to show. Look at it among the others with
+`scripts/shot.py icons "<id>" --light --query "open=puzzles" --size
+1000x1400`, also with `&icon=40`. Without a row the puzzle shows its smallest
+preset, solved, in the last group.
+
 Finally, list the puzzle in the table in `README.md` and move it to "Done"
 in `ROADMAP.md`.

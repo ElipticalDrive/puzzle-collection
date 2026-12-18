@@ -12,7 +12,8 @@
 //! takes it back.
 //!
 //! The browser runs two instances: one in a worker that only generates, and
-//! one on the main thread that only plays. The crate also builds natively so
+//! one on the main thread that only plays; a third draws the icons and is
+//! dropped. The crate also builds natively so
 //! the same entry points are covered by ordinary tests.
 
 use efpc_core::{Button, Canvas, Command, Game, Input, Play, Saved, Theme, View};
@@ -151,6 +152,23 @@ pub unsafe extern "C" fn efpc_load(
     seat((|| unsafe {
         Play::new(text(id, id_len)?, text(params, params_len)?, text(seed, seed_len)?, bytes(desc, desc_len))
     })())
+}
+
+/// Make a puzzle's icon the current game: a tiny board in a telling state. Into
+/// the output buffer, the part of it to show (x, y, width and height in world
+/// units) and the scale to draw it for, separated by spaces.
+///
+/// # Safety
+/// The pointer/length pair must be valid (see [`efpc_alloc`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn efpc_icon(id: *const u8, id_len: usize) -> u32 {
+    let icon = unsafe { text(id, id_len) }.and_then(efpc_core::icons::icon);
+    let mut s = state();
+    let result = icon.map(|(play, [x, y, w, h], scale)| {
+        s.play = Some(play);
+        format!("{x} {y} {w} {h} {scale}").into_bytes()
+    });
+    finish(&mut s, result)
 }
 
 /// The current game's progress into the output buffer: one self-contained
@@ -408,6 +426,11 @@ mod tests {
         assert!(half != before && half != after && before != after);
 
         saved_and_resumed();
+
+        let (id, id_len) = give(b"akari");
+        assert_eq!(unsafe { efpc_icon(id, id_len) }, 0);
+        assert_eq!(out(), b"0 0 5 5 48");
+        assert_eq!(efpc_flags() & 1, 1, "the icon is of a solved game");
     }
 
     fn info(save: &[u8]) -> (u32, String) {

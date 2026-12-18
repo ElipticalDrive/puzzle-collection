@@ -3,6 +3,7 @@
 
 import { loadEngine } from './engine.js';
 import { paint, css } from './paint.js';
+import { Icons } from './icons.js';
 import { KEEP_DESC, getSave, putSave, putView, unfinished } from './saves.js';
 
 const $ = (id) => document.getElementById(id);
@@ -224,6 +225,8 @@ function resize() {
   const cy = view.oy + canvas.height / dpr / (2 * view.scale);
   canvas.width = w;
   canvas.height = h;
+  // The pixel ratio may have changed with the zoom of the browser.
+  if (iconsBegun) icons.make(isDark());
   view.ox = cx - canvas.clientWidth / (2 * view.scale);
   view.oy = cy - canvas.clientHeight / (2 * view.scale);
   if (current) {
@@ -602,7 +605,7 @@ function saveSoon() {
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
 window.addEventListener('pagehide', saveNow);
 
-/** The dot in the menu. */
+/** The dot on the tile. */
 function markUnfinished(id, on) {
   const link = $(`puzzle-${id}`);
   if (!link) return;
@@ -646,16 +649,14 @@ function describe({ puzzle, params }) {
 function showPuzzle() {
   const { puzzle } = current;
   document.title = `${puzzle.name} · Elijah Furrer's Puzzle Collection`;
-  $('title').textContent = puzzle.name;
+  $('name').textContent = puzzle.name;
+  icons.place(puzzle.id, $('pick-icon'), 36, true);
+  if (iconsBegun) icons.make(isDark());
   $('blurb').textContent = puzzle.blurb;
   $('help').textContent = puzzle.help;
-  for (const link of $('puzzles').children) {
-    if (link.dataset.id === puzzle.id) {
-      link.setAttribute('aria-current', 'page');
-      link.scrollIntoView({ block: 'nearest' });
-    } else {
-      link.removeAttribute('aria-current');
-    }
+  for (const link of tiles()) {
+    if (link.dataset.id === puzzle.id) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
   }
   claimed.clear();
   filterPuzzles();
@@ -965,7 +966,7 @@ const SHORTCUTS = [
   },
   { keys: ['['], does: 'Previous tool', run: () => stepTool(-1) },
   { keys: [']'], does: 'Next tool', run: () => stepTool(1) },
-  { keys: ['/'], button: 'menu', does: 'Find a puzzle by name', run: () => openFilter() },
+  { keys: ['/'], button: 'pick', does: 'Choose another puzzle, or find one by name', once: true, run: () => openChooser() },
   { keys: ['?'], button: 'how-summary', does: 'How to play', once: true, run: () => toggleHelp() },
   { keys: ['Escape'], does: 'Close what is open and return to the board', run: () => closeAll() },
 ];
@@ -1039,17 +1040,14 @@ function toggleHelp(open = !$('how').open) {
   else focusBoard();
 }
 
-/** The puzzle list is a drawer over the page only on narrow screens, where its button shows. */
-const drawerOpen = () => document.body.classList.contains('drawer') && $('menu').offsetParent !== null;
-
 /**
  * A gesture on the board closes what is open over the page. True if a press doing so is then not
- * also the board's: after the menu or the drawer, which are modal; not after "How to play", a panel
+ * also the board's: after the menu or the chooser, which are modal; not after "How to play", a panel
  * to read beside the board while playing.
  */
 function closePopups() {
-  const modal = !$('new-menu').hidden || drawerOpen();
-  if (drawerOpen()) closeList();
+  const modal = !$('new-menu').hidden || !$('chooser').hidden;
+  closeChooser();
   closeMenu();
   $('how').open = false;
   return modal;
@@ -1058,7 +1056,7 @@ function closePopups() {
 function closeAll() {
   if (pending && current) abandon();
   closeMenu();
-  closeList();
+  closeChooser();
   $('how').open = false;
   focusBoard();
 }
@@ -1076,14 +1074,14 @@ window.addEventListener('keydown', (e) => {
       menuKey(e, target);
       return;
     }
-    if (target && target.closest('#sidebar') && listKey(e)) {
+    if (target && target.closest('#chooser') && chooserKey(e)) {
       e.preventDefault();
       return;
     }
   }
   if (target && target.closest('input, select, textarea')) return;
   // In a panel to read or scroll, the arrows and Space are the browser's and the game gets nothing.
-  const reading = target && target.closest('#sidebar, #how-text');
+  const reading = target && target.closest('#chooser, #how-text');
   if (reading && (e.code === 'Space' || e.key.startsWith('Arrow'))) return;
   const onControl = target && target.closest('button, a, summary');
 
@@ -1164,7 +1162,7 @@ function placeMenu() {
 
 function openMenu() {
   if (!basis()) return false;
-  closeList();
+  closeChooser();
   showChoices();
   return true;
 }
@@ -1306,7 +1304,7 @@ $('custom').addEventListener('submit', async (e) => {
 
 // ------------------------------------------------------------------ gestures
 
-const PANELS = '#sidebar, #puzzles, #bar, #tools, #new-menu, #how-text, #foot';
+const PANELS = '#chooser, #puzzles, #bar, #tools, #new-menu, #how-text, #foot';
 const FOCUSABLE = 'button:not(:disabled), a[href], input, select, textarea, summary, [tabindex]';
 
 const focusOn = (element) => element?.focus({ preventScroll: true });
@@ -1321,8 +1319,9 @@ document.addEventListener('pointerdown', (e) => {
     }
     return;
   }
-  // Leaving the popover closes it.
+  // Leaving a popover closes it.
   if (!e.target.closest('#new-menu, #new')) closeMenu();
+  if (!e.target.closest('#chooser, #pick')) closeChooser();
   const panel = e.target.closest(PANELS);
   if (!panel) return;
   let item = e.target.closest('label')?.control ?? e.target.closest(FOCUSABLE);
@@ -1339,14 +1338,62 @@ document.addEventListener('wheel', (e) => {
 $('new-menu').addEventListener('focusout', (e) => {
   if (e.relatedTarget && !e.relatedTarget.closest('#new-menu, #new')) closeMenu();
 });
-window.addEventListener('resize', placeMenu);
+$('chooser').addEventListener('focusout', (e) => {
+  if (e.relatedTarget && !e.relatedTarget.closest('#chooser, #pick')) closeChooser();
+});
+window.addEventListener('resize', () => {
+  placeMenu();
+  placeChooser();
+});
 
-// ------------------------------------------------------------ puzzle list
+// ---------------------------------------------------------------- chooser
 
-/** The link the arrow keys are on while the filter field has the focus. */
+const icons = new Icons();
+/** The pictures wait until the first board is up, or until they are to be seen. */
+let iconsBegun = false;
+
+/** The tile the arrow keys are on while the filter field has the focus. */
 let active = null;
 
-const shownLinks = () => Array.from($('puzzles').children).filter((link) => !link.hidden);
+const tiles = () => Array.from($('puzzles').querySelectorAll('a'));
+const shownTiles = () => tiles().filter((link) => !link.hidden);
+
+function buildChooser() {
+  const size = Number(query.get('icon')) || 64;
+  $('puzzles').style.setProperty('--icon', `${size}px`);
+  let group = null;
+  let row = null;
+  for (const puzzle of catalog) {
+    if (puzzle.group !== group) {
+      group = puzzle.group;
+      const section = document.createElement('section');
+      const heading = document.createElement('h2');
+      heading.textContent = group;
+      row = document.createElement('div');
+      row.className = 'tiles';
+      section.append(heading, row);
+      $('puzzles').append(section);
+    }
+    const link = document.createElement('a');
+    link.href = `#${puzzle.id}`;
+    link.dataset.id = puzzle.id;
+    link.id = `puzzle-${puzzle.id}`;
+    link.title = puzzle.blurb;
+    const picture = document.createElement('canvas');
+    picture.setAttribute('aria-hidden', 'true');
+    picture.width = picture.height = 1;
+    const name = document.createElement('span');
+    name.textContent = puzzle.name;
+    link.append(picture, name);
+    row.append(link);
+    icons.place(puzzle.id, picture, size);
+  }
+}
+
+function beginIcons(hurry) {
+  iconsBegun = true;
+  return icons.make(isDark(), hurry);
+}
 
 function setActive(link) {
   if (active) active.classList.remove('active');
@@ -1362,12 +1409,12 @@ function setActive(link) {
 
 /**
  * Show the puzzles whose name, or one of whose other names, has every word typed; the other name
- * is shown when the puzzle's own did not match. One link at a time is a Tab stop.
+ * is shown when the puzzle's own did not match. One tile at a time is a Tab stop.
  */
 function filterPuzzles() {
   const words = $('filter').value.toLowerCase().split(/\s+/).filter(Boolean);
   const matches = (name) => words.every((word) => name.toLowerCase().includes(word));
-  for (const link of $('puzzles').children) {
+  for (const link of tiles()) {
     const { name, aka } = catalog.find((puzzle) => puzzle.id === link.dataset.id);
     const other = matches(name) ? undefined : aka.find(matches);
     link.hidden = !matches(name) && other === undefined;
@@ -1378,22 +1425,50 @@ function filterPuzzles() {
       link.append(small);
     }
   }
-  const links = shownLinks();
+  for (const section of $('puzzles').children) section.hidden = !section.querySelector('a:not([hidden])');
+  if (words.length) $('puzzles').scrollTop = 0;
+  const links = shownTiles();
   $('no-match').hidden = links.length > 0;
   const here = links.find((link) => link.hasAttribute('aria-current'));
   for (const link of links) link.tabIndex = link === (here ?? links[0]) ? 0 : -1;
   if (document.activeElement === $('filter')) setActive(words.length ? links[0] : here ?? links[0]);
 }
 
-function openFilter() {
-  closeMenu();
-  document.body.classList.add('drawer');
-  $('filter').focus();
-  $('filter').select();
+/** On wide screens, under its button. */
+function placeChooser() {
+  const { style, hidden } = $('chooser');
+  if (hidden) return;
+  if (matchMedia('(max-width: 760px)').matches) {
+    style.top = style.left = style.maxHeight = '';
+    return;
+  }
+  const button = $('pick').getBoundingClientRect();
+  style.top = `${button.bottom + 4}px`;
+  style.left = `${button.left}px`;
+  style.maxHeight = `${Math.max(240, innerHeight - button.bottom - 16)}px`;
 }
 
-function closeList() {
-  document.body.classList.remove('drawer');
+/** `typing`: the search field takes the focus, which on a touch screen raises the keyboard. */
+function openChooser(typing = true) {
+  closeMenu();
+  $('how').open = false;
+  $('chooser').hidden = false;
+  $('pick').setAttribute('aria-expanded', 'true');
+  placeChooser();
+  beginIcons(true);
+  if (typing) {
+    $('filter').focus();
+    $('filter').select();
+  } else {
+    $('chooser').focus();
+  }
+  $('puzzles').querySelector('[aria-current]')?.scrollIntoView({ block: 'center' });
+}
+
+function closeChooser() {
+  if ($('chooser').hidden) return;
+  $('chooser').hidden = true;
+  $('pick').setAttribute('aria-expanded', 'false');
   if ($('filter').value) {
     $('filter').value = '';
     filterPuzzles();
@@ -1401,33 +1476,68 @@ function closeList() {
   setActive(null);
 }
 
-/** A key in the side menu. Returns true if it was used. */
-function listKey(e) {
+/** Back to the board; a puzzle being generated goes on (Escape gives it up too). */
+function leaveChooser() {
+  closeChooser();
+  focusBoard();
+}
+
+/** The tile an arrow key leads to from `from`: the next one, or the nearest of the row above or below. */
+function neighbour(links, from, key) {
+  const at = links.indexOf(from);
+  if (at < 0) return links[0];
+  if (key === 'ArrowLeft') return links[Math.max(0, at - 1)];
+  if (key === 'ArrowRight') return links[Math.min(links.length - 1, at + 1)];
+  const here = from.getBoundingClientRect();
+  const down = key === 'ArrowDown';
+  let best = null;
+  for (const link of links) {
+    const box = link.getBoundingClientRect();
+    const rows = down ? box.top - here.top : here.top - box.top;
+    if (rows < 1) continue;
+    const distance = [rows, Math.abs(box.left - here.left)];
+    if (!best || distance[0] < best.distance[0] - 1
+      || (distance[0] < best.distance[0] + 1 && distance[1] < best.distance[1])) best = { link, distance };
+  }
+  return best?.link ?? from;
+}
+
+/** A key in the chooser. Returns true if it was used. */
+function chooserKey(e) {
   if (e.key === 'Escape') {
     closeAll();
     return true;
   }
   // The list itself has the focus after being scrolled: the arrows go on scrolling it.
   if (e.target === $('puzzles')) return false;
+  const tile = e.target.closest('#puzzles a');
   const inFilter = e.target === $('filter');
   if (inFilter && e.key === 'Enter') {
     if (active) active.click();
     return true;
   }
-  const by = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-  if (!by || !(inFilter || e.target.closest('#puzzles'))) return false;
-  const links = shownLinks();
+  // With Shift they select text.
+  if (!e.key.startsWith('Arrow') || e.shiftKey || !(inFilter || tile || e.target === $('chooser'))) return false;
+  const links = shownTiles();
   if (!links.length) return true;
-  const at = links.indexOf(inFilter ? active : e.target);
-  const next = links[Math.min(links.length - 1, Math.max(0, at + by))];
-  if (inFilter) setActive(next);
-  else next.focus();
+  if (inFilter) {
+    setActive(neighbour(links, active, e.key));
+  } else {
+    const here = links.find((link) => link.hasAttribute('aria-current')) ?? links[0];
+    (tile ? neighbour(links, tile, e.key) : here).focus();
+  }
   return true;
 }
 
 $('filter').addEventListener('input', filterPuzzles);
 $('filter').addEventListener('focus', filterPuzzles);
 $('filter').addEventListener('blur', () => setActive(null));
+
+$('pick').addEventListener('click', () => {
+  if ($('chooser').hidden) openChooser(!matchMedia('(pointer: coarse)').matches);
+  else leaveChooser();
+});
+$('chooser-close').addEventListener('click', leaveChooser);
 
 $('puzzles').addEventListener('click', (e) => {
   const link = e.target.closest('a');
@@ -1437,7 +1547,7 @@ $('puzzles').addEventListener('click', (e) => {
     e.preventDefault();
     abandon();
   }
-  closeList();
+  closeChooser();
   focusBoard();
 });
 
@@ -1467,12 +1577,14 @@ $('theme').addEventListener('click', () => {
   const next = isDark() ? 'light' : 'dark';
   document.documentElement.dataset.theme = next;
   store.set('efpc.theme', next);
-  requestRender();
+  themeChanged();
 });
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', requestRender);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', themeChanged);
 
-$('menu').addEventListener('click', () => document.body.classList.toggle('drawer'));
-$('stage').addEventListener('pointerdown', closeList);
+function themeChanged() {
+  requestRender();
+  if (iconsBegun) icons.make(isDark(), !$('chooser').hidden);
+}
 
 window.addEventListener('hashchange', () => {
   const { id, params, seed } = parseHash();
@@ -1544,16 +1656,7 @@ async function boot() {
   }
   spawnWorker();
 
-  const nav = $('puzzles');
-  for (const puzzle of catalog) {
-    const link = document.createElement('a');
-    link.href = `#${puzzle.id}`;
-    link.dataset.id = puzzle.id;
-    link.id = `puzzle-${puzzle.id}`;
-    link.textContent = puzzle.name;
-    link.title = puzzle.blurb;
-    nav.append(link);
-  }
+  buildChooser();
 
   new ResizeObserver(resize).observe(canvas);
   resize();
@@ -1562,6 +1665,7 @@ async function boot() {
   // Without an address: the game last on screen.
   const { id, params, seed } = location.hash.length > 1 ? parseHash() : parseHash(store.get('efpc.last') ?? '');
   await start(id, params, seed);
+  const pictures = beginIcons(false);
 
   // For looking at the page without a hand on it (scripts/shot.py --query).
   if (query.has('press') && current) pressAll(query.get('press').split(','), query.get('t'));
@@ -1584,11 +1688,18 @@ async function boot() {
     showCustom();
   } else if (query.get('open') === 'help') {
     toggleHelp(true);
+  } else if (query.get('open') === 'puzzles') {
+    openChooser();
   }
   if (query.has('gesture')) gestures(query.get('gesture').split(','));
   if (query.has('find')) {
     $('filter').value = query.get('find');
     filterPuzzles();
+  }
+  if (query.has('time')) {
+    await pictures;
+    const { total, longest, slowest } = icons.spent;
+    showStatus(`icons: ${total.toFixed(0)} ms in all, at most ${longest.toFixed(0)} ms at once (${slowest})`);
   }
 }
 

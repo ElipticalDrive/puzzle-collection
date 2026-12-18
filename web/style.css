@@ -50,8 +50,6 @@ html, body { height: 100%; }
 
 body {
   margin: 0;
-  display: grid;
-  grid-template-columns: 15rem minmax(0, 1fr);
   background: var(--bg);
   color: var(--ink);
   font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -81,32 +79,38 @@ button.primary:hover:not(:disabled) { background: var(--accent); filter: brightn
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* Panels take the focus when pressed, without a ring of their own. */
-#sidebar:focus, #puzzles:focus, #bar:focus, #tools:focus, #new-menu:focus, #foot:focus { outline: none; }
+#chooser:focus, #puzzles:focus, #bar:focus, #tools:focus, #new-menu:focus, #foot:focus { outline: none; }
 
-/* Sidebar */
+/* The chooser: a pop-over that app.js places under the button with the puzzle's
+   name; on narrow screens, the whole window. */
 
-#sidebar {
+#chooser {
+  position: fixed;
+  z-index: 20;
   display: flex;
   flex-direction: column;
-  min-height: 0;
+  width: min(58rem, calc(100vw - 1rem));
+  overflow: hidden;
   background: var(--panel);
-  border-right: 1px solid var(--line);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 0.5rem 1.8rem rgb(0 0 0 / 0.28);
 }
 
-#sidebar header {
+#chooser header {
   display: flex;
   align-items: center;
   gap: 0.6rem;
-  padding: 0.9rem 1rem;
+  padding: 0.6rem 0.8rem;
   border-bottom: 1px solid var(--line);
 }
+#chooser header p { display: flex; align-items: center; gap: 0.6rem; margin: 0 auto 0 0; white-space: nowrap; }
+#chooser header span { color: var(--ink-soft); font-size: 0.85rem; }
+#chooser-close { padding: 0 0.7rem; }
 
-#sidebar header div { display: flex; flex-direction: column; line-height: 1.2; }
-#sidebar header span { color: var(--ink-soft); font-size: 0.85rem; }
-
-#find { padding: 0.5rem 0.5rem 0; }
 #filter {
-  width: 100%;
+  flex: 0 1 18rem;
+  min-width: 0;
   height: 2.1rem;
   padding: 0 0.6rem;
   border: 1px solid var(--line);
@@ -116,43 +120,54 @@ button.primary:hover:not(:disabled) { background: var(--accent); filter: brightn
 #no-match { margin: 0; padding: 0.5rem 1rem 1rem; color: var(--ink-soft); }
 
 #puzzles {
+  --icon: 64px;
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 0.5rem;
+  overscroll-behavior: contain;
+  padding: 0 0.6rem 0.6rem;
+}
+#puzzles h2 { margin: 0.8rem 0.3rem 0.2rem; color: var(--ink-soft); font-size: 0.85rem; font-weight: 600; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(max(92px, var(--icon) + 16px), 1fr)); gap: 2px; }
+
+.tiles a {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-}
-
-#puzzles a {
-  display: block;
-  padding: 0.45rem 0.6rem;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 72px;
+  padding: 0.45rem 0 0.35rem;
   border-radius: 6px;
   color: inherit;
+  font-size: 0.75rem;
+  line-height: 1.2;
+  text-align: center;
   text-decoration: none;
+  overflow-wrap: anywhere;
 }
+.tiles canvas { width: var(--icon); height: var(--icon); background: var(--bg); }
+.tiles canvas, #pick canvas { flex: none; border-radius: 6px; box-shadow: 0 0 0 1px var(--line); }
+.tiles small { color: var(--ink-soft); font-size: 0.72rem; }
+
+.tiles a:hover { background: var(--hover); }
+.tiles a.active, .tiles a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tiles a[aria-current="page"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.tiles a[aria-current="page"] small { color: inherit; }
+.tiles a[aria-current="page"].active, .tiles a[aria-current="page"]:focus-visible { outline-color: var(--ink); }
 
 /* A game in progress. */
-#puzzles a[data-unfinished] { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
-#puzzles a[data-unfinished]::after {
+.tiles a[data-unfinished]::after {
   content: "";
-  flex: none;
-  width: 0.45rem;
-  height: 0.45rem;
+  position: absolute;
+  top: calc(0.45rem - 5px);
+  left: calc(50% + var(--icon) / 2 - 9px);
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--panel);
   border-radius: 50%;
   background: var(--accent);
 }
-#puzzles a[data-unfinished][aria-current="page"]::after { background: currentColor; }
-#puzzles a:hover { background: var(--hover); }
-#puzzles a.active { outline: 2px solid var(--accent); outline-offset: -2px; }
-#puzzles a[aria-current="page"].active { outline-color: var(--ink); }
-#puzzles a[aria-current="page"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
-
-#puzzles a small { margin-left: 0.5rem; color: var(--ink-soft); font-size: 0.78rem; font-weight: 400; }
-#puzzles a[aria-current="page"] small { color: inherit; }
-
-#sidebar footer { padding: 0.6rem; border-top: 1px solid var(--line); }
-#sidebar footer button { width: 100%; }
 
 /* Main column */
 
@@ -212,7 +227,21 @@ main {
   background: radial-gradient(circle at 1.225em 50%, var(--panel) 0.3em, transparent 0.34em) var(--accent);
 }
 
-#menu { display: none; padding: 0 0.6rem; }
+#title { display: flex; }
+#pick {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  padding: 0.25rem 0.7rem 0.25rem 0.3rem;
+  font-weight: inherit;
+}
+#pick canvas { width: 36px; height: 36px; background: var(--bg); }
+#pick span { overflow: hidden; text-overflow: ellipsis; }
+#pick::after { content: "▾"; color: var(--ink-soft); }
+#pick[aria-expanded="true"] { background: var(--hover); }
 .group { display: flex; gap: 0.35rem; }
 
 /* New puzzle: a popover that app.js places under its button. */
@@ -358,33 +387,23 @@ kbd { padding: 0 0.3rem; border: 1px solid var(--line); border-radius: 4px; back
 
 /* ?shot=full: the page is only the picture. */
 body.shot { display: block; overflow: auto; }
-body.shot > *, body.shot > #sidebar { display: none; }
+body.shot > * { display: none; }
 body.shot > canvas { display: block; }
 
-/* Narrow screens: the puzzle list becomes a drawer. */
+/* Narrow screens: the chooser takes the window. */
 @media (max-width: 760px) {
-  body { grid-template-columns: minmax(0, 1fr); }
-  #menu { display: inline-block; }
-  #sidebar {
-    position: fixed;
-    inset: 0 auto 0 0;
-    width: min(17rem, 85vw);
-    z-index: 10;
-    transform: translateX(-100%);
-    visibility: hidden;
-    transition: transform 0.18s ease, visibility 0s 0.18s;
-    box-shadow: 0 0 2rem rgb(0 0 0 / 0.3);
-  }
-  body.drawer #sidebar { transform: none; visibility: visible; transition: transform 0.18s ease; }
+  #chooser { inset: 0; width: auto; border: 0; border-radius: 0; }
+  #chooser header p { display: none; }
+  #puzzles { padding: 0 0.4rem 0.6rem; }
+  #chooser header { padding: 0.5rem 0.6rem; }
+  #filter { flex: 1; font-size: 16px; /* smaller, and iOS zooms in */ }
+  #filter, #chooser-close { height: 2.6rem; }
+  #chooser-close { width: 2.6rem; padding: 0; }
   #bar { gap: 0.4rem 0.6rem; padding: 0.4rem 0.6rem; }
-  #bar button:not(.chip) { height: 1.9rem; padding: 0 0.55rem; }
+  #bar button:not(.chip, #pick) { height: 1.9rem; padding: 0 0.55rem; }
   .chip { font-size: 0.8rem; }
-  #title { flex-basis: calc(100% - 3.5rem); }
+  #title { flex-basis: 100%; }
   #chips { order: 0; }
   #foot { flex-direction: column; gap: 0.3rem; }
   #how summary { text-align: left; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  #sidebar { transition: none; }
 }
