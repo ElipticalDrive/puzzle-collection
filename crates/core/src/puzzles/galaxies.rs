@@ -21,11 +21,12 @@
 //!    solver runs again, until everything is decided.
 //! 3. Above the limit any valid division wins.
 //!
-//! Play: the player draws walls on edges. Each move keeps the wall count,
-//! the number of wall ends left dangling and the number of walls through
-//! dots. Only when both of the latter are zero can the board be a valid
-//! division; then the regions are flooded (explicit stack) and checked, and
-//! the result is kept until the next move.
+//! Play: the player draws walls on edges. A region closed by walls that holds
+//! one dot, is symmetric about it and has no wall inside is shaded as
+//! complete, whatever the rest of the board looks like. A move floods (with an
+//! explicit stack) only the regions beside the toggled edge; a flood gives up
+//! at a second dot or beyond [`MAX_GALAXY`] cells (the solution's largest
+//! galaxy, if that is bigger). Solved: every cell is in a shaded region.
 
 use crate::{
     Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
@@ -48,6 +49,8 @@ const DEAD: (u32, u32) = (0, 0);
 /// Largest region the merging step makes.
 const MAX_MERGE: usize = 40;
 const MERGE_PASSES: usize = 6;
+/// Regions beyond this many cells are not examined during play.
+const MAX_GALAXY: usize = 4096;
 
 static DIFF: [&str; 2] = ["easy", "hard"];
 static SPEC: [ParamSpec; 3] = [
@@ -116,53 +119,62 @@ impl Puzzle for Galaxies {
     }
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
-        let corrupt = || "puzzle description is corrupt".to_string();
-        let mut r = Reader::new(desc);
-        let w = r.range(3, MAX_SIDE)?;
-        let h = r.range(3, MAX_SIDE)?;
-        let n = w * h;
-        let nd = r.range(2, n)?;
-        let mut dots = Vec::with_capacity(nd);
-        for _ in 0..nd {
-            let dx = r.range(1, 2 * w - 1)? as u32;
-            let dy = r.range(1, 2 * h - 1)? as u32;
-            dots.push((dx, dy));
-        }
-        if dots.windows(2).any(|p| (p[0].1, p[0].0) >= (p[1].1, p[1].0)) {
-            return Err(corrupt());
-        }
-        let mut owner = Vec::with_capacity(n);
-        while owner.len() < n {
-            let id = r.range(0, nd - 1)? as u32;
-            let run = r.range(1, n - owner.len())?;
-            owner.resize(owner.len() + run, id);
-        }
-        let b = Board::new(w, h, dots);
-        for (d, &p) in b.dots.iter().enumerate() {
-            if core(p).any(|(x, y)| owner[y * w + x] != d as u32) {
-                return Err(corrupt());
-            }
-        }
-        let sol = b.walls_of(&owner);
-        let mut chk = Check::default();
-        if !chk.run(&b, &sol) {
-            return Err(corrupt());
-        }
-        let mut game = GalaxiesGame {
-            walls: vec![0; b.edges()],
-            deg: Vec::new(),
-            b,
-            sol,
-            nwalls: 0,
-            loose: 0,
-            crossings: 0,
-            chk,
-            known: false,
-            stroke: None,
-        };
-        game.recount();
-        Ok(Session::boxed(game))
+        Ok(Session::boxed(decode(desc)?))
     }
+}
+
+fn decode(desc: &[u8]) -> Result<GalaxiesGame, String> {
+    let corrupt = || "puzzle description is corrupt".to_string();
+    let mut r = Reader::new(desc);
+    let w = r.range(3, MAX_SIDE)?;
+    let h = r.range(3, MAX_SIDE)?;
+    let n = w * h;
+    let nd = r.range(2, n)?;
+    let mut dots = Vec::with_capacity(nd);
+    for _ in 0..nd {
+        let dx = r.range(1, 2 * w - 1)? as u32;
+        let dy = r.range(1, 2 * h - 1)? as u32;
+        dots.push((dx, dy));
+    }
+    if dots.windows(2).any(|p| (p[0].1, p[0].0) >= (p[1].1, p[1].0)) {
+        return Err(corrupt());
+    }
+    let mut owner = Vec::with_capacity(n);
+    while owner.len() < n {
+        let id = r.range(0, nd - 1)? as u32;
+        let run = r.range(1, n - owner.len())?;
+        owner.resize(owner.len() + run, id);
+    }
+    let b = Board::new(w, h, dots);
+    for (d, &p) in b.dots.iter().enumerate() {
+        if core(p).any(|(x, y)| owner[y * w + x] != d as u32) {
+            return Err(corrupt());
+        }
+    }
+    let sol = b.walls_of(&owner);
+    let mut chk = Check::default();
+    if !chk.run(&b, &sol) {
+        return Err(corrupt());
+    }
+    let mut size = vec![0usize; nd];
+    for &o in &owner {
+        size[o as usize] += 1;
+    }
+    let limit = size.into_iter().fold(MAX_GALAXY, usize::max);
+    Ok(GalaxiesGame {
+        walls: vec![0; b.edges()],
+        shaded: vec![false; n],
+        seen: vec![0; n],
+        stamp: 0,
+        region: Vec::new(),
+        stack: Vec::new(),
+        complete: 0,
+        covered: 0,
+        limit,
+        b,
+        sol,
+        stroke: None,
+    })
 }
 
 /// The cells touching a dot: 1, 2 or 4 of them.
@@ -967,16 +979,18 @@ struct GalaxiesGame {
     /// The generator's walls, what Solve draws.
     sol: Vec<u8>,
     walls: Vec<u8>,
-    nwalls: usize,
-    /// Walls (and border edges) meeting at each vertex of the grid.
-    deg: Vec<u8>,
-    /// Vertices where exactly one wall ends.
-    loose: usize,
-    /// Walls through dots: on an edge dot, or touching a corner dot.
-    crossings: usize,
-    chk: Check,
-    /// Whether `chk` describes the current walls.
-    known: bool,
+    /// Cells of complete galaxies.
+    shaded: Vec<bool>,
+    /// The number of complete galaxies and of the cells in them.
+    complete: usize,
+    covered: usize,
+    /// The largest region examined.
+    limit: usize,
+    /// The last flood: `seen[c] == stamp` for its cells, listed in `region`.
+    seen: Vec<u32>,
+    stamp: u32,
+    region: Vec<u32>,
+    stack: Vec<u32>,
     /// The wall state a drag sets.
     stroke: Option<u8>,
 }
@@ -987,52 +1001,120 @@ enum GalaxiesMove {
 }
 
 impl GalaxiesGame {
-    fn recount(&mut self) {
+    /// The neighbours of `c` with the edge towards each.
+    fn around(&self, c: usize) -> impl Iterator<Item = (usize, usize)> + use<> {
         let (w, h) = (self.b.w, self.b.h);
-        let v = w + 1;
-        self.deg = vec![0; v * (h + 1)];
-        for x in 0..w {
-            for y in [0, h] {
-                self.deg[y * v + x] += 1;
-                self.deg[y * v + x + 1] += 1;
-            }
-        }
-        for y in 0..h {
-            for x in [0, w] {
-                self.deg[y * v + x] += 1;
-                self.deg[(y + 1) * v + x] += 1;
-            }
-        }
-        self.nwalls = 0;
-        self.crossings = 0;
-        for e in 0..self.walls.len() {
-            if self.walls[e] != 0 {
-                let ((mx, my), a, b) = self.b.geometry(e);
-                self.nwalls += 1;
-                self.deg[a] += 1;
-                self.deg[b] += 1;
-                self.crossings += self.b.has_dot(mx, my) as usize;
-            }
-        }
-        for &(dx, dy) in &self.b.dots {
-            if dx % 2 == 0 && dy % 2 == 0 {
-                self.crossings += self.deg[dy as usize / 2 * v + dx as usize / 2] as usize;
-            }
-        }
-        self.loose = self.deg.iter().filter(|&&d| d == 1).count();
-        self.refresh();
+        let (x, y) = (c % w, c / w);
+        [
+            (x > 0).then(|| (c - 1, self.b.ve(x - 1, y))),
+            (x + 1 < w).then(|| (c + 1, self.b.ve(x, y))),
+            (y > 0).then(|| (c - w, self.b.he(x, y - 1))),
+            (y + 1 < h).then(|| (c + w, self.b.he(x, y))),
+        ]
+        .into_iter()
+        .flatten()
     }
 
-    fn refresh(&mut self) {
-        self.known = self.loose == 0 && self.crossings == 0;
-        if self.known {
-            self.chk.run(&self.b, &self.walls);
+    /// Flood the region of `start` into `region`. Returns whether it is a
+    /// complete galaxy; gives up as soon as it cannot be one.
+    fn flood(&mut self, start: usize) -> bool {
+        let (w, h) = (self.b.w, self.b.h);
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.seen.fill(0);
+            self.stamp = 1;
+        }
+        self.region.clear();
+        self.stack.clear();
+        self.stack.push(start as u32);
+        self.seen[start] = self.stamp;
+        let mut dot = None;
+        while let Some(c) = self.stack.pop() {
+            self.region.push(c);
+            if self.region.len() > self.limit {
+                return false;
+            }
+            let c = c as usize;
+            // The dots touching this cell: all must be the same one.
+            for k in 0..9 {
+                let (dx, dy) = (2 * (c % w) + k % 3, 2 * (c / w) + k / 3);
+                if self.b.has_dot(dx, dy) && *dot.get_or_insert((dx as u32, dy as u32)) != (dx as u32, dy as u32) {
+                    return false;
+                }
+            }
+            for (j, e) in self.around(c) {
+                if self.walls[e] == 0 && self.seen[j] != self.stamp {
+                    self.seen[j] = self.stamp;
+                    self.stack.push(j as u32);
+                }
+            }
+        }
+        let Some(p) = dot else { return false };
+        let inside = |c: usize| self.seen[c] == self.stamp;
+        core(p).all(|(x, y)| inside(y * w + x))
+            && self.region.iter().all(|&c| {
+                let c = c as usize;
+                mirror(w, h, p, c).is_some_and(inside) && self.around(c).all(|(j, e)| self.walls[e] == 0 || !inside(j))
+            })
+    }
+
+    /// Shade the region of `c` if it is a complete galaxy.
+    fn examine(&mut self, c: usize) {
+        if self.flood(c) {
+            for &c in &self.region {
+                self.shaded[c as usize] = true;
+            }
+            self.complete += 1;
+            self.covered += self.region.len();
         }
     }
 
-    fn vertex_dot(&self, vtx: usize) -> bool {
-        let v = self.b.w + 1;
-        self.b.has_dot(2 * (vtx % v), 2 * (vtx / v))
+    /// Take the shading off the galaxy holding `c`, if it has any. Called
+    /// before the walls change, so the flood finds exactly that galaxy.
+    fn unshade(&mut self, c: usize) {
+        if self.shaded[c] {
+            self.flood(c);
+            for &c in &self.region {
+                self.shaded[c as usize] = false;
+            }
+            self.complete -= 1;
+            self.covered -= self.region.len();
+        }
+    }
+
+    /// Judge the whole board, for a move that replaces every wall.
+    fn judge_all(&mut self) {
+        let mut chk = Check::default();
+        chk.run(&self.b, &self.walls);
+        let mut size = vec![0usize; chk.ok.len()];
+        for &r in &chk.comp {
+            size[r as usize] += 1;
+        }
+        self.complete = 0;
+        self.covered = 0;
+        for (r, &n) in size.iter().enumerate() {
+            chk.ok[r] &= n <= self.limit;
+            if chk.ok[r] {
+                self.complete += 1;
+                self.covered += n;
+            }
+        }
+        for (s, &r) in self.shaded.iter_mut().zip(&chk.comp) {
+            *s = chk.ok[r as usize];
+        }
+    }
+
+    /// Whether a wall ends at the grid corner `(x, y)`, the border included.
+    fn corner_walled(&self, x: usize, y: usize) -> bool {
+        let (w, h) = (self.b.w, self.b.h);
+        x == 0
+            || y == 0
+            || x == w
+            || y == h
+            || self.walls[self.b.ve(x - 1, y - 1)] != 0
+            || self.walls[self.b.ve(x - 1, y)] != 0
+            || self.walls[self.b.he(x - 1, y - 1)] != 0
+            || self.walls[self.b.he(x, y - 1)] != 0
     }
 
     fn edge_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -1057,12 +1139,8 @@ impl GalaxiesGame {
         }
     }
 
-    fn good(&self, c: usize) -> bool {
-        self.known && self.chk.ok[self.chk.comp[c] as usize]
-    }
-
     fn fill(&self, c: usize, t: &Theme) -> u32 {
-        if self.good(c) { t.good_bg } else { t.cell }
+        if self.shaded[c] { t.good_bg } else { t.cell }
     }
 
     /// 0: no wall, 1: a wall, 2: a wall through a dot.
@@ -1117,41 +1195,27 @@ impl Rules for GalaxiesGame {
         match mv {
             GalaxiesMove::Toggle(e) => {
                 let i = e as usize;
-                let on = self.walls[i] == 0;
-                self.walls[i] = on as u8;
-                let ((mx, my), a, b) = self.b.geometry(i);
-                let dot = self.b.has_dot(mx, my) as usize;
-                let mut through = dot;
-                for vtx in [a, b] {
-                    self.loose -= (self.deg[vtx] == 1) as usize;
-                    if on {
-                        self.deg[vtx] += 1;
-                    } else {
-                        self.deg[vtx] -= 1;
-                    }
-                    self.loose += (self.deg[vtx] == 1) as usize;
-                    through += self.vertex_dot(vtx) as usize;
+                let (a, b) = self.b.cells(i);
+                self.unshade(a);
+                self.unshade(b);
+                self.walls[i] ^= 1;
+                self.examine(a);
+                // The same region, unless the flood from `a` did not reach `b`.
+                if self.seen[b] != self.stamp {
+                    self.examine(b);
                 }
-                if on {
-                    self.nwalls += 1;
-                    self.crossings += through;
-                } else {
-                    self.nwalls -= 1;
-                    self.crossings -= through;
-                }
-                self.refresh();
                 GalaxiesMove::Toggle(e)
             }
             GalaxiesMove::All(walls) => {
                 let old = std::mem::replace(&mut self.walls, walls);
-                self.recount();
+                self.judge_all();
                 GalaxiesMove::All(old)
             }
         }
     }
 
     fn solved(&self) -> bool {
-        self.known && self.chk.good == self.chk.ok.len()
+        self.covered == self.b.w * self.b.h
     }
 
     fn solve_move(&self) -> GalaxiesMove {
@@ -1159,11 +1223,7 @@ impl Rules for GalaxiesGame {
     }
 
     fn status(&self) -> String {
-        if self.known {
-            format!("{} of {} galaxies complete", self.chk.good, self.b.dots.len())
-        } else {
-            format!("{} wall{} drawn", self.nwalls, if self.nwalls == 1 { "" } else { "s" })
-        }
+        format!("{} of {} galaxies complete", self.complete, self.b.dots.len())
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
@@ -1171,7 +1231,7 @@ impl Rules for GalaxiesGame {
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         if s > 1 {
             let colour = |i: usize| {
-                if self.good(i) {
+                if self.shaded[i] {
                     t.good_bg
                 } else if self.cell_walled(i) {
                     t.accent_bg
@@ -1238,7 +1298,6 @@ impl Rules for GalaxiesGame {
             }
         }
         if v.scale >= 3.0 {
-            let vw = w + 1;
             for dy in (2 * y0).max(1)..=(2 * y1).min(2 * h - 1) {
                 let row = self.b.row_dots(dy);
                 let from = row.partition_point(|p| (p.0 as usize) < 2 * x0);
@@ -1248,7 +1307,7 @@ impl Rules for GalaxiesGame {
                         break;
                     }
                     let crossed = match (dx % 2, dy % 2) {
-                        (0, 0) => self.deg[dy / 2 * vw + dx / 2] > 0,
+                        (0, 0) => self.corner_walled(dx / 2, dy / 2),
                         (0, _) => self.walls[self.b.ve(dx / 2 - 1, dy / 2)] != 0,
                         (_, 0) => self.walls[self.b.he(dx / 2, dy / 2 - 1)] != 0,
                         _ => false,
@@ -1454,7 +1513,7 @@ mod tests {
         // Moving the wall to the column line is right.
         click(&mut game, 2.0, 0.5);
         click(&mut game, 1.5, 1.0);
-        assert_eq!(game.status(), "2 walls drawn");
+        assert_eq!(game.status(), "0 of 2 galaxies complete");
         click(&mut game, 1.0, 0.5);
         assert!(game.solved());
         assert_eq!(game.status(), "2 of 2 galaxies complete");
@@ -1472,6 +1531,69 @@ mod tests {
         assert!(game.undo());
         assert_eq!(game.status(), "0 of 2 galaxies complete");
         assert!(!game.can_undo());
+    }
+
+    /// Which galaxy each cell of a description's solution belongs to.
+    fn owners(desc: &[u8]) -> Vec<u32> {
+        let mut r = Reader::new(desc);
+        let (w, h) = (r.var().unwrap() as usize, r.var().unwrap() as usize);
+        for _ in 0..2 * r.var().unwrap() {
+            r.var().unwrap();
+        }
+        let mut owner = Vec::new();
+        while owner.len() < w * h {
+            let id = r.var().unwrap() as u32;
+            let run = r.var().unwrap() as usize;
+            owner.resize(owner.len() + run, id);
+        }
+        owner
+    }
+
+    #[test]
+    fn complete_galaxies_are_shaded_while_others_are_open() {
+        for params in ["w=7,h=7,diff=easy", "w=10,h=8,diff=hard", "w=60,h=40,diff=easy"] {
+            let desc = crate::generate("galaxies", params, "shade").unwrap();
+            let owner = owners(&desc);
+            let mut game = decode(&desc).unwrap();
+            let walls: Vec<usize> = (0..game.sol.len()).filter(|&e| game.sol[e] != 0).collect();
+            // Every wall but one: the two galaxies beside it are one open region.
+            let open = walls[walls.len() / 2];
+            for &e in walls.iter().filter(|&&e| e != open) {
+                game.apply(GalaxiesMove::Toggle(e as u32));
+            }
+            let shaded = |g: &GalaxiesGame, gone: &[u32]| {
+                for (c, o) in owner.iter().enumerate() {
+                    assert_eq!(g.shaded[c], !gone.contains(o), "{params}: cell {c}");
+                }
+            };
+            let beside = |g: &GalaxiesGame, e: usize| {
+                let (a, b) = g.b.cells(e);
+                [owner[a], owner[b]]
+            };
+            let gone = beside(&game, open);
+            shaded(&game, &gone);
+            assert!(!game.solved());
+            game.apply(GalaxiesMove::Toggle(open as u32));
+            shaded(&game, &[]);
+            assert!(game.solved(), "{params}");
+            // Removing a wall unshades its two sides and nothing else.
+            for &e in walls.iter().step_by(7) {
+                game.apply(GalaxiesMove::Toggle(e as u32));
+                shaded(&game, &beside(&game, e));
+                game.apply(GalaxiesMove::Toggle(e as u32));
+                shaded(&game, &[]);
+            }
+            // A stray wall inside a galaxy unshades only that one.
+            if let Some(e) = (0..game.sol.len()).find(|&e| game.sol[e] == 0) {
+                game.apply(GalaxiesMove::Toggle(e as u32));
+                shaded(&game, &beside(&game, e));
+                assert!(!game.solved());
+                // A whole new wall state is judged the same way.
+                let walls = game.walls.clone();
+                game.apply(GalaxiesMove::All(walls));
+                shaded(&game, &beside(&game, e));
+            }
+        }
     }
 
     #[test]
