@@ -58,7 +58,7 @@ static SPEC: [ParamSpec; 5] = [
     ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 20),
     ParamSpec::int("n", "Regions", 2, (MAX_SIDE * MAX_SIDE / 2) as i64, 40),
     ParamSpec::int("c", "Colours", 3, MAX_COLOURS as i64, 4),
-    ParamSpec::int("m", "Border directions in 90°", 1, 2, 1).added(),
+    ParamSpec::int("m", "Borders (1 square, 2 diagonal too)", 1, 2, 1).added(),
 ];
 
 impl Puzzle for Map {
@@ -76,7 +76,7 @@ impl Puzzle for Map {
          then click a region to paint it. \
          Click it again, or right-click it, to clear it. Drag from a coloured region to copy its colour onto \
          the regions you pass; drag from an empty one to clear them. Dotted regions are given and cannot change. \
-         With 2 border directions in 90°, borders also run diagonally; regions that only touch at a corner \
+         With Borders set to 2, borders also run diagonally. Regions that only touch at a corner \
          are not neighbours. \
          With 3 or 4 colours there is exactly one solution; with more, any proper colouring wins. \
          The map can always be coloured with the colours offered, but need not use them all. \
@@ -104,11 +104,18 @@ impl Puzzle for Map {
         let (w, h, c) = (p.usize("w"), p.usize("h"), p.usize("c"));
         let n = p.usize("n").clamp(2, w * h / 2);
         let grid = Lattice { w, h, m: p.usize("m") };
-        let mut cells = grow(&grid, n, rng);
-        if grid.m > 1 {
-            smooth(&grid, &mut cells);
-        }
-        let (cells, sol) = colour(&grid, cells, n, c, rng);
+        let (cells, sol) = loop {
+            let mut cells = grow(&grid, n, rng);
+            if grid.m > 1 {
+                smooth(&grid, &mut cells);
+            }
+            let (mut cells, mut sol) = colour(&grid, cells, n, c, rng);
+            // Colouring may have merged regions. Square maps stay as old seeds
+            // made them; the others get their count back, or are grown anew.
+            if grid.m == 1 || split(&grid, &mut cells, &mut sol, n, c, rng) {
+                break (cells, sol);
+            }
+        };
         let adj = Adj::build(&grid, &cells, sol.len());
         let clue = clues(&adj, &sol, c, rng);
 
@@ -392,6 +399,70 @@ fn smooth(grid: &Lattice, cells: &mut [u32]) {
             }
         }
     }
+}
+
+/// Cut regions of half squares in two until there are `n`, keeping each in one
+/// piece and the colouring proper; false if no region can be cut any more.
+///
+/// The part cut off is a branch of a spanning tree of its region, so both it
+/// and the rest are whole; it takes a colour that none of its neighbours has.
+fn split(grid: &Lattice, cells: &mut [u32], sol: &mut Vec<u8>, n: usize, c: usize, rng: &mut Rng) -> bool {
+    while sol.len() < n {
+        let before = sol.len();
+        let mut tiles = vec![Vec::new(); before];
+        for (t, &r) in cells.iter().enumerate() {
+            tiles[r as usize].push(t);
+        }
+        // The largest first.
+        let mut order: Vec<usize> = (0..before).collect();
+        order.sort_by_key(|&r| std::cmp::Reverse(tiles[r].len()));
+        for r in order {
+            let size = tiles[r].len();
+            if sol.len() == n || size < 2 {
+                break;
+            }
+            // The tree, breadth first: each tile with its parent's place.
+            let mut tree = vec![(tiles[r][rng.below(size)], 0)];
+            let mut seen = std::collections::HashSet::from([tree[0].0]);
+            // The colours a branch may not take: its region's and its neighbours'.
+            let mut taken = vec![1u64 << (sol[r] - 1); size];
+            let mut head = 0;
+            while head < tree.len() {
+                for t in grid.triangle(tree[head].0).1.into_iter().flatten() {
+                    let other = cells[t] as usize;
+                    if other != r {
+                        taken[head] |= 1 << (sol[other] - 1);
+                    } else if seen.insert(t) {
+                        tree.push((t, head));
+                    }
+                }
+                head += 1;
+            }
+            let mut weight = vec![1usize; size];
+            for i in (1..size).rev() {
+                let up = tree[i].1;
+                weight[up] += weight[i];
+                taken[up] |= taken[i];
+            }
+            let Some(top) =
+                (1..size).filter(|&i| all(c) & !taken[i] != 0).min_by_key(|&i| (2 * weight[i]).abs_diff(size))
+            else {
+                continue;
+            };
+            let id = sol.len() as u32;
+            sol.push(rng.bit(all(c) & !taken[top]) as u8 + 1);
+            cells[tree[top].0] = id;
+            for &(t, up) in &tree[top + 1..] {
+                if cells[tree[up].0] == id {
+                    cells[t] = id;
+                }
+            }
+        }
+        if sol.len() == before {
+            return false;
+        }
+    }
+    true
 }
 
 /// Region adjacency in compressed sparse row form.
@@ -1228,6 +1299,44 @@ mod tests {
                 }
                 if seed == 0 {
                     println!("c={c}: {} regions, {given} given", sol.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_maps_have_the_regions_asked_for() {
+        let sizes = [(2, 2), (3, 2), (2, 9), (7, 5), (20, 15), (30, 20), (64, 41)];
+        for (w, h) in sizes {
+            for n in [2, 3, w * h / 10, w * h / 5, w * h / 2] {
+                let n = n.clamp(2, w * h / 2);
+                for c in [3, 4, 5, 64] {
+                    for seed in 0..8 {
+                        let params = format!("w={w},h={h},n={n},c={c},m=2");
+                        let game = parse(&crate::generate("map", &params, &seed.to_string()).unwrap()).unwrap();
+                        assert_eq!(game.sol.len(), n, "{params} seed {seed}");
+                        for r in 0..n {
+                            assert!(game.adj.of(r).iter().all(|&o| game.sol[o as usize] != game.sol[r]), "{params}");
+                        }
+                        // Every region is in one piece.
+                        let mut left: Vec<bool> = vec![true; game.cells.len()];
+                        let mut pieces = 0;
+                        for start in 0..left.len() {
+                            if !std::mem::take(&mut left[start]) {
+                                continue;
+                            }
+                            pieces += 1;
+                            let mut stack = vec![start];
+                            while let Some(t) = stack.pop() {
+                                for o in game.grid.triangle(t).1.into_iter().flatten() {
+                                    if game.cells[o] == game.cells[start] && std::mem::take(&mut left[o]) {
+                                        stack.push(o);
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(pieces, n, "{params} seed {seed}");
+                    }
                 }
             }
         }
