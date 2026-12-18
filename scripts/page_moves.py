@@ -203,6 +203,56 @@ async def greys(board):
     return "a colour switched off leaves no pixel of it on Map Coloring, the others stay, All restores"
 
 
+async def triangles(board):
+    """Filled triangles as the page paints them: squares of one colour, each with its right half in
+    another, on black and on white. Off the cuts every pixel is exactly one of the two, on them a
+    blend of both; anything else is a seam that lets the ground through."""
+    wrong = await board.page.js("""(async () => {
+        const { paint, css, coloursIn } = await import('./paint.js');
+        const A = 0x4A8FE0, B = 0xE5564B, N = 8, f = [];
+        for (let y = 0; y < N; y++) {
+            f.push(1, 0, y, N, 1, A);
+            for (let x = 0; x < N; x++) {
+                // The right half: the right angle, the corner above or below it, the one beside it.
+                const low = (x + y) % 2;
+                f.push(6, x + 1, y + low, x + 1, y + 1 - low, x, y + low, B);
+            }
+        }
+        const used = new Set();
+        coloursIn(new Float32Array(f), used);
+        if (used.size !== 2 || !used.has(A) || !used.has(B)) return `the colours in use: ${[...used]}`;
+        const rgb = (c) => [c >> 16, c >> 8 & 255, c & 255], a = rgb(A), b = rgb(B);
+        for (const ground of ['#000', '#fff']) for (const s of [7.3, 20, 33.37]) {
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = Math.round(N * s + 0.4);
+            const ctx = canvas.getContext('2d', { alpha: false });
+            ctx.fillStyle = ground;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            paint(ctx, new Float32Array(f), new Uint8Array(0), s, 0.4, 0.4, 1, css);
+            const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data, first = Math.round(0.4);
+            const end = Math.round(N * s + 0.4);
+            for (let py = first; py < end; py++) for (let px = first; px < end; px++) {
+                const is = [0, 1, 2].map((k) => d[(py * canvas.width + px) * 4 + k]);
+                const x = (px + 0.1) / s, y = (py + 0.1) / s, u = x % 1, v = y % 1;
+                const past = (Math.floor(x) + Math.floor(y)) % 2 ? u + v - 1 : u - v;
+                const side = Math.min(u, v, 1 - u, 1 - v) * s;
+                const share = (is[0] - a[0]) / (b[0] - a[0]);
+                const blend = is.every((c, k) => Math.abs(c - a[k] - share * (b[k] - a[k])) < 4);
+                const off = Math.abs(past) * s > 3 && side > 1.5;
+                if (!blend || share < -0.02 || share > 1.02 || (off && Math.abs(share - (past > 0)) > 0.02))
+                    return `rgb(${is}) at ${px}, ${py} with ${s} pixels a cell on ${ground}`;
+            }
+        }
+        return 'none';
+    })()""")
+    check(wrong == "none", f"triangles beside squares: {wrong}")
+    await board.open("map", "w=12,h=12,n=40,c=4,m=2", "triangles")
+    blank = await board.picture()
+    await board.button("solve")
+    check(await board.picture() != blank, "Solve painted nothing on a map with diagonal borders")
+    return "triangles meet the squares beside them without a seam, and Map Coloring's diagonal borders draw"
+
+
 async def grey_tints(board):
     """Battleships' water is mixed from colour 2: with that in grey, no bluish pixel is left."""
     await board.open("battleships", "w=8,h=8", "greys")
@@ -393,7 +443,7 @@ async def leaving(board):
     return "a move made just before leaving the page or reloading it is there again (10 times each)"
 
 
-PARTS = [("Masyu drag", masyu_drag), ("Map drag", map_drag), ("greys", greys), ("grey tints", grey_tints),
+PARTS = [("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list),
          ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
          ("leaving", leaving)]

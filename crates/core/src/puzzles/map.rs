@@ -21,9 +21,14 @@
 //! to be given. From 5 colours up at most [`GIVEN_PERCENT`] of the regions
 //! are given and any proper colouring wins.
 //!
+//! Borders run along a lattice of tiles ([`Lattice`]): the grid's squares, or
+//! those squares cut in two along a diagonal, so that borders also run at 45
+//! degrees. Everything but the drawing sees only tiles and their shared edges.
+//!
 //! The parameter is the number of colours on offer: the map can always be
 //! coloured with them, but need not use or require them all.
 
+use crate::cursor::frame;
 use crate::draw::colour as colour_of;
 use crate::game::cell_at;
 use crate::{
@@ -39,6 +44,8 @@ const MAX_COLOURS: usize = 64;
 const NUMBERED_ABOVE: usize = 12;
 /// The screen pixels a cell needs for a region's number to be read.
 const NUMBER_PIXELS: f32 = 14.0;
+/// The size of a region's number in half a square.
+const HALF_NUMBER: f32 = 0.34;
 /// Above this many regions the quadratic clue-pruning pass is skipped.
 const PRUNE_LIMIT: usize = 4000;
 /// The dot marking a given region, and its number; dark in both themes, as they sit on a palette colour.
@@ -46,11 +53,12 @@ const GIVEN_DOT: u32 = 0x1B1C1F;
 /// With 5 or more colours, the largest share of regions that may be given.
 const GIVEN_PERCENT: usize = 30;
 
-static SPEC: [ParamSpec; 4] = [
+static SPEC: [ParamSpec; 5] = [
     ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 30),
     ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 20),
     ParamSpec::int("n", "Regions", 2, (MAX_SIDE * MAX_SIDE / 2) as i64, 40),
     ParamSpec::int("c", "Colours", 3, MAX_COLOURS as i64, 4),
+    ParamSpec::int("m", "Border directions in 90°", 1, 2, 1).added(),
 ];
 
 impl Puzzle for Map {
@@ -68,11 +76,13 @@ impl Puzzle for Map {
          then click a region to paint it. \
          Click it again, or right-click it, to clear it. Drag from a coloured region to copy its colour onto \
          the regions you pass; drag from an empty one to clear them. Dotted regions are given and cannot change. \
+         With 2 border directions in 90°, borders also run diagonally; regions that only touch at a corner \
+         are not neighbours. \
          With 3 or 4 colours there is exactly one solution; with more, any proper colouring wins. \
          The map can always be coloured with the colours offered, but need not use them all. \
          With more than 12 colours a coloured region also shows its colour's number, if you zoom in enough. \
          Keys: the arrows move the cursor to the next region that way (or to the board's edge), and W, A, S, D \
-         move it one cell; the region under it is outlined. Enter clicks that region, X or Backspace clears it. \
+         move it one cell (or half a cell, where cells are cut by diagonals); the region under it is outlined. Enter clicks that region, X or Backspace clears it. \
          [ and ] reach every colour, 0 chooses the eraser."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -80,24 +90,34 @@ impl Puzzle for Map {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("Small, 4 colours", "w=20,h=15,n=30,c=4"),
-            ("Medium, 4 colours", "w=30,h=20,n=60,c=4"),
-            ("Tight, 3 colours", "w=30,h=20,n=60,c=3"),
-            ("Large, 5 colours", "w=60,h=40,n=300,c=5"),
-            ("Huge, 6 colours", "w=200,h=140,n=4000,c=6"),
-            ("Continental, 8 colours", "w=1000,h=700,n=100000,c=8"),
+            ("Small, 4 colours", "w=20,h=15,n=30,c=4,m=1"),
+            ("Medium, 4 colours", "w=30,h=20,n=60,c=4,m=1"),
+            ("Tight, 3 colours", "w=30,h=20,n=60,c=3,m=1"),
+            ("Diagonal borders, 4 colours", "w=30,h=20,n=60,c=4,m=2"),
+            ("Large, 5 colours", "w=60,h=40,n=300,c=5,m=1"),
+            ("Huge, 6 colours", "w=200,h=140,n=4000,c=6,m=1"),
+            ("Continental, 8 colours", "w=1000,h=700,n=100000,c=8,m=1"),
         ]
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, c) = (p.usize("w"), p.usize("h"), p.usize("c"));
         let n = p.usize("n").clamp(2, w * h / 2);
-        let cells = grow(w, h, n, rng);
-        let (cells, sol) = colour(w, h, cells, n, c, rng);
-        let adj = Adj::build(w, h, &cells, sol.len());
+        let grid = Lattice { w, h, m: p.usize("m") };
+        let mut cells = grow(&grid, n, rng);
+        if grid.m > 1 {
+            smooth(&grid, &mut cells);
+        }
+        let (cells, sol) = colour(&grid, cells, n, c, rng);
+        let adj = Adj::build(&grid, &cells, sol.len());
         let clue = clues(&adj, &sol, c, rng);
 
         let mut out = Writer::new();
+        // Square maps have no mark, as from before there were others.
+        if grid.m > 1 {
+            out.var(0);
+            out.var(grid.m as u64);
+        }
         out.var(w as u64);
         out.var(h as u64);
         out.var(c as u64);
@@ -120,78 +140,219 @@ impl Puzzle for Map {
     }
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
-        let mut r = Reader::new(desc);
-        let w = r.range(2, MAX_SIDE)?;
-        let h = r.range(2, MAX_SIDE)?;
-        let c = r.range(3, MAX_COLOURS)?;
-        let n = r.range(1, w * h)?;
-        let mut cells = Vec::with_capacity(w * h);
-        while cells.len() < w * h {
-            let id = r.range(0, n - 1)? as u32;
-            let run = r.range(1, w * h - cells.len())?;
-            cells.resize(cells.len() + run, id);
-        }
-        let mut sol = Vec::with_capacity(n);
-        let mut clue = Vec::with_capacity(n);
-        for &b in r.take(n)? {
-            let s = b & 0x7F;
-            if s == 0 || s as usize > c {
-                return Err("puzzle description is corrupt".into());
-            }
-            sol.push(s);
-            clue.push(b & 0x80 != 0);
-        }
-        let adj = Adj::build(w, h, &cells, n);
-        let mut rep = vec![u32::MAX; n];
-        for (i, &id) in cells.iter().enumerate() {
-            if rep[id as usize] == u32::MAX {
-                rep[id as usize] = i as u32;
-            }
-        }
-        let col: Vec<u8> = sol.iter().zip(&clue).map(|(&s, &given)| if given { s } else { 0 }).collect();
-        let cursor = Cursor::new(w, h);
-        let mut game =
-            MapGame { w, h, c, cells, adj, clue, sol, col, rep, conflicts: 0, blank: 0, tool: 0, press: None, cursor };
-        game.recount();
-        Ok(Session::boxed(game))
+        Ok(Session::boxed(parse(desc)?))
     }
 }
 
-/// Fill the grid with `n` regions by random growth from `n` seed cells.
-fn grow(w: usize, h: usize, n: usize, rng: &mut Rng) -> Vec<u32> {
+fn parse(desc: &[u8]) -> Result<MapGame, String> {
+    let mut r = Reader::new(desc);
+    let (mut w, mut m) = (r.range(0, MAX_SIDE)?, 1);
+    if w == 0 {
+        m = r.range(2, 2)?;
+        w = r.range(2, MAX_SIDE)?;
+    } else if w == 1 {
+        return Err("puzzle description is corrupt".into());
+    }
+    let h = r.range(2, MAX_SIDE)?;
+    let c = r.range(3, MAX_COLOURS)?;
+    let grid = Lattice { w, h, m };
+    let tiles = grid.tiles();
+    let n = r.range(1, tiles)?;
+    let mut cells = Vec::with_capacity(tiles);
+    while cells.len() < tiles {
+        let id = r.range(0, n - 1)? as u32;
+        let run = r.range(1, tiles - cells.len())?;
+        cells.resize(cells.len() + run, id);
+    }
+    let mut sol = Vec::with_capacity(n);
+    let mut clue = Vec::with_capacity(n);
+    for &b in r.take(n)? {
+        let s = b & 0x7F;
+        if s == 0 || s as usize > c {
+            return Err("puzzle description is corrupt".into());
+        }
+        sol.push(s);
+        clue.push(b & 0x80 != 0);
+    }
+    let adj = Adj::build(&grid, &cells, n);
+    let mut rep = vec![u32::MAX; n];
+    for (i, &id) in cells.iter().enumerate() {
+        let first = &mut rep[id as usize];
+        // The first tile; better, the first whole square.
+        let whole = |i: usize| m == 1 || (i.is_multiple_of(2) && cells[i + 1] == id);
+        if *first == u32::MAX || (whole(i) && !whole(*first as usize)) {
+            *first = i as u32;
+        }
+    }
+    let col: Vec<u8> = sol.iter().zip(&clue).map(|(&s, &given)| if given { s } else { 0 }).collect();
+    let cursor = Cursor::new(grid.row(), h);
+    let mut game = MapGame {
+        w,
+        h,
+        grid,
+        c,
+        cells,
+        adj,
+        clue,
+        sol,
+        col,
+        rep,
+        conflicts: 0,
+        blank: 0,
+        tool: 0,
+        press: None,
+        cursor,
+    };
+    game.recount();
+    Ok(game)
+}
+
+/// The tiles regions are made of, `m` to each square of a `w`×`h` grid.
+///
+/// With `m` = 1 they are the squares, numbered by rows. With `m` = 2 each
+/// square is cut in two by a diagonal, falling ("\") where x + y is even and
+/// rising ("/") where it is odd, so that diagonals go on from square to square.
+/// The left half of square `i` is tile 2i, the right half 2i + 1; every half
+/// has a whole side of the square on its own side, and either the top or the
+/// bottom. So tiles t and t + 1 of one row always share an edge, and so do the
+/// tiles t and t + [`Lattice::row`] where t has the bottom side.
+#[derive(Clone, Copy)]
+struct Lattice {
+    w: usize,
+    h: usize,
+    m: usize,
+}
+
+impl Lattice {
+    fn tiles(&self) -> usize {
+        self.w * self.h * self.m
+    }
+
+    /// Tiles in one row of squares.
+    fn row(&self) -> usize {
+        self.w * self.m
+    }
+
+    /// The square a tile is in.
+    fn square(&self, t: usize) -> (usize, usize) {
+        (t % self.row() / self.m, t / self.row())
+    }
+
+    /// Whether a half square has the bottom side (else the top one).
+    fn low(&self, t: usize) -> bool {
+        let (x, y) = self.square(t);
+        (x + y + t).is_multiple_of(2)
+    }
+
+    /// The tile with the left side of a square.
+    fn left(&self, x: usize, y: usize) -> usize {
+        y * self.row() + x * self.m
+    }
+
+    fn right(&self, x: usize, y: usize) -> usize {
+        self.left(x, y) + self.m - 1
+    }
+
+    /// The tile with the top side of a square.
+    fn top(&self, x: usize, y: usize) -> usize {
+        self.left(x, y) + if self.m == 1 { 0 } else { 1 - (x + y) % 2 }
+    }
+
+    fn bottom(&self, x: usize, y: usize) -> usize {
+        self.left(x, y) + if self.m == 1 { 0 } else { (x + y) % 2 }
+    }
+
+    /// The tile over the edge that an arrow key points at; up and down, a half
+    /// square without an edge on that side leads to its other half.
+    fn beside(&self, t: usize, arrow: u32) -> Option<usize> {
+        let row = self.row();
+        let cut = self.m == 2 && self.low(t) != (arrow == key::DOWN);
+        match arrow {
+            key::LEFT => (!t.is_multiple_of(row)).then(|| t - 1),
+            key::RIGHT => (!(t + 1).is_multiple_of(row)).then_some(t + 1),
+            _ if cut => Some(t ^ 1),
+            key::UP => t.checked_sub(row),
+            _ => (t + row < self.tiles()).then_some(t + row),
+        }
+    }
+
+    /// The tile of a square at (u, v) in it, each 0 to 1.
+    fn within(&self, (x, y): (usize, usize), (u, v): (f32, f32)) -> usize {
+        let right = self.m == 2 && if (x + y).is_multiple_of(2) { u > v } else { u + v > 1.0 };
+        self.left(x, y) + right as usize
+    }
+
+    fn tile_at(&self, x: f32, y: f32) -> Option<usize> {
+        let i = cell_at(x, y, self.w, self.h)?;
+        Some(self.within((i % self.w, i / self.w), (x.fract(), y.fract())))
+    }
+
+    /// The corners of a half square, the right angle first, and the tile over
+    /// the edge from each corner to the next.
+    fn triangle(&self, t: usize) -> ([(f32, f32); 3], [Option<usize>; 3]) {
+        let (x, y) = self.square(t);
+        let (right, low) = (t % 2, self.low(t) as usize);
+        let at = |dx: usize, dy: usize| ((x + dx) as f32, (y + dy) as f32);
+        let corners = [at(right, low), at(right, 1 - low), at(1 - right, low)];
+        let side = self.beside(t, if right == 1 { key::RIGHT } else { key::LEFT });
+        let end = self.beside(t, if low == 1 { key::DOWN } else { key::UP });
+        (corners, [side, Some(t ^ 1), end])
+    }
+}
+
+/// The distance from the sides of a half square to its middle.
+const INRADIUS: f32 = 1.0 - std::f32::consts::FRAC_1_SQRT_2;
+
+/// The middle of a half square, as far from each side.
+fn middle(corners: &[(f32, f32); 3]) -> (f32, f32) {
+    let [(x, y), (_, far_y), (far_x, _)] = *corners;
+    (x + (far_x - x) * INRADIUS, y + (far_y - y) * INRADIUS)
+}
+
+/// The triangle `by` inside this one, at most shrunk to its middle.
+fn inset(corners: &[(f32, f32); 3], by: f32) -> [(f32, f32); 3] {
+    let (mx, my) = middle(corners);
+    let f = (1.0 - by / INRADIUS).max(0.0);
+    corners.map(|(x, y)| (mx + (x - mx) * f, my + (y - my) * f))
+}
+
+/// Fill the grid with `n` regions by random growth from `n` seed tiles.
+fn grow(grid: &Lattice, n: usize, rng: &mut Rng) -> Vec<u32> {
     const FREE: u32 = u32::MAX;
-    let mut cells = vec![FREE; w * h];
+    let (tiles, row) = (grid.tiles(), grid.row());
+    let mut cells = vec![FREE; tiles];
     let mut frontier: Vec<u32> = Vec::with_capacity(n * 2);
     let mut placed = 0;
     while placed < n {
-        let i = rng.below(w * h);
+        let i = rng.below(tiles);
         if cells[i] == FREE {
             cells[i] = placed as u32;
             frontier.push(i as u32);
             placed += 1;
         }
     }
-    // Each step either claims one cell or retires one frontier entry.
+    // Each step either claims one tile or retires one frontier entry.
     while !frontier.is_empty() {
         let f = rng.below(frontier.len());
         let i = frontier[f] as usize;
-        let (x, y) = (i % w, i / w);
+        let x = i % row;
+        let (up, down) = if grid.m == 1 { (true, true) } else { (!grid.low(i), grid.low(i)) };
         let mut free = [0usize; 4];
         let mut m = 0;
         if x > 0 && cells[i - 1] == FREE {
             free[m] = i - 1;
             m += 1;
         }
-        if x + 1 < w && cells[i + 1] == FREE {
+        if x + 1 < row && cells[i + 1] == FREE {
             free[m] = i + 1;
             m += 1;
         }
-        if y > 0 && cells[i - w] == FREE {
-            free[m] = i - w;
+        if up && i >= row && cells[i - row] == FREE {
+            free[m] = i - row;
             m += 1;
         }
-        if y + 1 < h && cells[i + w] == FREE {
-            free[m] = i + w;
+        if down && i + row < tiles && cells[i + row] == FREE {
+            free[m] = i + row;
             m += 1;
         }
         if m == 0 {
@@ -205,6 +366,34 @@ fn grow(w: usize, h: usize, n: usize, rng: &mut Rng) -> Vec<u32> {
     cells
 }
 
+/// Take the teeth off the borders between half squares: one that hangs on its
+/// region by a single edge and has the same other region over both others goes
+/// to that region. A region loses only such ends, so it stays in one piece and
+/// keeps at least one tile.
+fn smooth(grid: &Lattice, cells: &mut [u32]) {
+    let row = grid.row();
+    for _ in 0..2 {
+        for t in 0..cells.len() {
+            let x = t % row;
+            if x == 0 || x + 1 == row {
+                continue;
+            }
+            let Some(over) =
+                (if grid.low(t) { Some(t + row).filter(|&o| o < cells.len()) } else { t.checked_sub(row) })
+            else {
+                continue;
+            };
+            let (a, b, c, own) = (cells[t - 1], cells[t + 1], cells[over], cells[t]);
+            for (hold, p, q) in [(a, b, c), (b, a, c), (c, a, b)] {
+                if hold == own && p != own && p == q {
+                    cells[t] = p;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Region adjacency in compressed sparse row form.
 struct Adj {
     off: Vec<u32>,
@@ -212,7 +401,7 @@ struct Adj {
 }
 
 impl Adj {
-    fn build(w: usize, h: usize, cells: &[u32], n: usize) -> Adj {
+    fn build(grid: &Lattice, cells: &[u32], n: usize) -> Adj {
         let mut pairs: Vec<u64> = Vec::new();
         let mut last = [u64::MAX; 2];
         let mut push = |a: u32, b: u32, slot: usize, pairs: &mut Vec<u64>| {
@@ -223,14 +412,15 @@ impl Adj {
                 pairs.push(key);
             }
         };
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                if x + 1 < w && cells[i] != cells[i + 1] {
+        let row = grid.row();
+        for y in 0..grid.h {
+            for x in 0..row {
+                let i = y * row + x;
+                if x + 1 < row && cells[i] != cells[i + 1] {
                     push(cells[i], cells[i + 1], 0, &mut pairs);
                 }
-                if y + 1 < h && cells[i] != cells[i + w] {
-                    push(cells[i], cells[i + w], 1, &mut pairs);
+                if y + 1 < grid.h && cells[i] != cells[i + row] && (grid.m == 1 || grid.low(i)) {
+                    push(cells[i], cells[i + row], 1, &mut pairs);
                 }
             }
         }
@@ -277,8 +467,8 @@ fn all(c: usize) -> u64 {
 
 /// Colour the regions with `c` colours, merging regions where that is the
 /// only way. Returns the relabelled cells and each region's colour (1..=c).
-fn colour(w: usize, h: usize, mut cells: Vec<u32>, n: usize, c: usize, rng: &mut Rng) -> (Vec<u32>, Vec<u8>) {
-    let adj = Adj::build(w, h, &cells, n);
+fn colour(grid: &Lattice, mut cells: Vec<u32>, n: usize, c: usize, rng: &mut Rng) -> (Vec<u32>, Vec<u8>) {
+    let adj = Adj::build(grid, &cells, n);
     let full = all(c);
     let mut parent: Vec<u32> = (0..n as u32).collect();
     let mut col = vec![0u8; n];
@@ -461,14 +651,17 @@ fn deducible(adj: &Adj, sol: &[u8], clue: &[bool], c: usize) -> bool {
 struct MapGame {
     w: usize,
     h: usize,
+    grid: Lattice,
     c: usize,
+    /// The region of each tile of `grid`.
     cells: Vec<u32>,
     adj: Adj,
     clue: Vec<bool>,
     sol: Vec<u8>,
     /// Current colour of each region, 0 for none. Clues hold their colour.
     col: Vec<u8>,
-    /// One cell of each region, where its clue dot is drawn.
+    /// One tile of each region, where its clue dot is drawn: the left half
+    /// of a whole square if it has one.
     rep: Vec<u32>,
     /// Number of adjacent region pairs sharing a colour.
     conflicts: usize,
@@ -511,7 +704,7 @@ impl MapGame {
     }
 
     fn region_at(&self, x: f32, y: f32) -> Option<u32> {
-        cell_at(x, y, self.w, self.h).map(|i| self.cells[i])
+        self.grid.tile_at(x, y).map(|i| self.cells[i])
     }
 
     fn takes(&self, r: u32, colour: u8) -> bool {
@@ -537,20 +730,41 @@ impl MapGame {
         // Bounded, for points far outside the board.
         let steps = ((tx - cx).abs() + (ty - cy).abs()).min(4 * (self.w + self.h) as i64);
         let mut painted: Vec<(u32, u8)> = Vec::new();
-        for step in 0..=steps {
-            if step > 0 {
-                if cx != tx && (cy == ty || at_x <= at_y) {
-                    cx += sx;
-                    at_x += 1.0 / dx.abs();
-                } else {
-                    cy += sy;
-                    at_y += 1.0 / dy.abs();
+        let mut entered = 0.0;
+        for _ in 0..=steps {
+            let across = cx != tx && (cy == ty || at_x <= at_y);
+            let left = if (cx, cy) == (tx, ty) {
+                1.0
+            } else if across {
+                at_x
+            } else {
+                at_y
+            };
+            if let Some(i) = cell_at(cx as f32, cy as f32, self.w, self.h) {
+                // A straight way crosses a square's diagonal at most once, so
+                // the tiles where it enters and leaves are all it passes.
+                let tile = |t: f32| {
+                    let at = |from: f32, d: f32, to: f32, c: i64| {
+                        (if t == 1.0 { to } else { from + d * t } - c as f32).clamp(0.0, 1.0)
+                    };
+                    self.grid.within((i % self.w, i / self.w), (at(fx, dx, x, cx), at(fy, dy, y, cy)))
+                };
+                let (first, last) = (tile(entered), tile(left));
+                for t in [first, last].into_iter().take(1 + (first != last) as usize) {
+                    let r = self.cells[t];
+                    p.click &= r == p.region;
+                    if self.takes(r, p.colour) && painted.last().is_none_or(|&(last, _)| last != r) {
+                        painted.push((r, p.colour));
+                    }
                 }
             }
-            let Some(r) = self.region_at(cx as f32, cy as f32) else { continue };
-            p.click &= r == p.region;
-            if self.takes(r, p.colour) && painted.last().is_none_or(|&(last, _)| last != r) {
-                painted.push((r, p.colour));
+            entered = left;
+            if across {
+                cx += sx;
+                at_x += 1.0 / dx.abs();
+            } else {
+                cy += sy;
+                at_y += 1.0 / dy.abs();
             }
         }
         self.press = Some(p);
@@ -565,23 +779,20 @@ impl MapGame {
         self.set(r, if clear { 0 } else { chosen })
     }
 
-    /// An arrow key with the cursor shown on cell `from`: to the first cell of
+    /// An arrow key with the cursor shown on tile `from`: to the first tile of
     /// another region that way, or to the board's edge where there is none.
     fn jump(&mut self, from: usize, code: u32) -> Act<MapMove> {
-        let (x, y) = (from % self.w, from / self.w);
-        let (cells_left, step) = match code {
-            key::LEFT => (x, -1),
-            key::RIGHT => (self.w - 1 - x, 1),
-            key::UP => (y, -(self.w as isize)),
-            _ => (self.h - 1 - y, self.w as isize),
-        };
         let mut to = from;
-        for _ in 0..cells_left {
-            to = to.wrapping_add_signed(step);
+        while let Some(next) = self.grid.beside(to, code) {
+            to = next;
             if self.cells[to] != self.cells[from] {
                 break;
             }
         }
+        self.go(from, to)
+    }
+
+    fn go(&mut self, from: usize, to: usize) -> Act<MapMove> {
         if to == from {
             return Act::None;
         }
@@ -590,7 +801,7 @@ impl MapGame {
     }
 
     fn key(&mut self, k: u32) -> Act<MapMove> {
-        // W, A, S, D step one cell, so that every region can be reached.
+        // W, A, S, D step one tile, so that every region can be reached.
         let step = match char::from_u32(k).map(|ch| ch.to_ascii_lowercase()) {
             Some('a') => Some(key::LEFT),
             Some('w') => Some(key::UP),
@@ -598,6 +809,9 @@ impl MapGame {
             Some('s') => Some(key::DOWN),
             _ => None,
         };
+        if let (Some(code), Some(i)) = (step, self.cursor.cell()) {
+            return self.go(i, self.grid.beside(i, code).unwrap_or(i));
+        }
         if let Some(code) = step {
             return if self.cursor.key(code) == Keyed::Moved { Act::Redraw } else { Act::None };
         }
@@ -636,6 +850,16 @@ impl MapGame {
         }
         let region = self.cells[at];
         let width = c.tiny(v).map_or(0.16, |px| 3.0 / px);
+        if self.grid.m == 2 {
+            for y in y0..y1 {
+                for i in self.grid.left(x0, y)..self.grid.left(x1, y) {
+                    if self.cells[i] == region {
+                        self.outline_half(i, width, t, c);
+                    }
+                }
+            }
+            return;
+        }
         for y in y0..y1 {
             for x in x0..x1 {
                 let i = y * w + x;
@@ -660,6 +884,56 @@ impl MapGame {
                         c.line(fx + 1.0 - d, fy, fx + 1.0 - d, fy + 1.0, width, colour);
                     }
                 }
+            }
+        }
+    }
+
+    /// [`MapGame::outline`] for one half square of the region.
+    fn outline_half(&self, i: usize, width: f32, t: &Theme, c: &mut Canvas) {
+        let (corners, over) = self.grid.triangle(i);
+        let border = over.map(|o| o.is_none_or(|o| self.cells[o] != self.cells[i]));
+        let (mx, my) = middle(&corners);
+        for (nth, colour) in [t.accent, t.cell].into_iter().enumerate() {
+            let d = width * [0.5, 1.375][nth];
+            let width = if nth == 0 { width } else { width * 0.75 };
+            let inner = inset(&corners, d);
+            for k in (0..3).filter(|&k| border[k]) {
+                let (from, to) = (corners[k], corners[(k + 1) % 3]);
+                // Into the tile, at right angles to the edge.
+                let length = (to.0 - from.0).hypot(to.1 - from.1);
+                let (nx, ny) = ((from.1 - to.1) / length, (to.0 - from.0) / length);
+                let side = d * ((mx - from.0) * nx + (my - from.1) * ny).signum();
+                // To where the next border's line is, else as far as the edge goes.
+                let end = |corner: usize, next: usize| {
+                    let (x, y) = corners[corner];
+                    if border[next] { inner[corner] } else { (x + nx * side, y + ny * side) }
+                };
+                let (a, b) = (end(k, (k + 2) % 3), end((k + 1) % 3, (k + 1) % 3));
+                c.line(a.0, a.1, b.0, b.1, width, colour);
+            }
+        }
+    }
+
+    /// The cursor's frame: round its square, or inside its half square.
+    fn draw_cursor(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        if self.grid.m == 1 {
+            return self.cursor.draw(v, t, c);
+        }
+        let Some(i) = self.cursor.cell() else { return };
+        let (x, y) = self.grid.square(i);
+        let (x, y) = (x as f32, y as f32);
+        if c.tiny(v).is_some() {
+            return frame(v, t, c, (x, y), 1.0);
+        }
+        if x > v.x1 || y > v.y1 || x + 1.0 < v.x0 || y + 1.0 < v.y0 {
+            return;
+        }
+        let (corners, _) = self.grid.triangle(i);
+        for (by, width, colour) in [(0.04, 0.07, t.accent), (0.105, 0.035, t.cell)] {
+            let p = inset(&corners, by);
+            for k in 0..3 {
+                let (a, b) = (p[k], p[(k + 1) % 3]);
+                c.line(a.0, a.1, b.0, b.1, width, colour);
             }
         }
     }
@@ -702,7 +976,7 @@ impl Rules for MapGame {
         match *input {
             Input::Down { x, y, button } => {
                 self.press = None;
-                let hidden = self.cursor.pointer(cell_at(x, y, self.w, self.h));
+                let hidden = self.cursor.pointer(self.grid.tile_at(x, y));
                 let Some(r) = self.region_at(x, y) else { return Act::None.or_redraw(hidden) };
                 if button == Button::Middle {
                     return Act::None.or_redraw(hidden);
@@ -783,16 +1057,34 @@ impl Rules for MapGame {
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         // Fills: one rectangle per horizontal run of equal colour.
         for y in (y0..y1).step_by(s) {
-            let row = &self.cells[y * w..(y + 1) * w];
+            let row = &self.cells[self.grid.left(0, y)..self.grid.left(w, y)];
+            let left = |x: usize| self.fill(row[x * self.grid.m], t);
             let mut x = x0;
             while x < x1 {
-                let colour = self.fill(row[x], t);
+                let colour = left(x);
                 let start = x;
                 x += s;
-                while x < x1 && self.fill(row[x], t) == colour {
+                while x < x1 && left(x) == colour {
                     x += s;
                 }
                 c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
+            }
+        }
+        if self.grid.m == 2 && s == 1 && v.scale >= 4.0 {
+            // The squares have their left half's colour so far; the right one
+            // goes over it, so that nothing else shows through the cut.
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = self.grid.left(x, y);
+                    if self.cells[i] == self.cells[i + 1] {
+                        continue;
+                    }
+                    let colour = self.fill(self.cells[i + 1], t);
+                    if colour != self.fill(self.cells[i], t) {
+                        let ([p, q, r], _) = self.grid.triangle(i + 1);
+                        c.tri(p, q, r, colour);
+                    }
+                }
             }
         }
         if s == 1 && v.scale >= 4.0 {
@@ -807,13 +1099,36 @@ impl Rules for MapGame {
                 }
             };
             let style = |k: u8| if k == 2 { (0.22, t.err) } else { (0.06, t.grid_bold) };
+            let at = |a: usize, b: usize| kind(self.cells[a], self.cells[b]);
+            let level = |x: usize, y: usize| at(self.grid.bottom(x, y - 1), self.grid.top(x, y));
+            let upright = |x: usize, y: usize| at(self.grid.right(x - 1, y), self.grid.left(x, y));
+            if self.grid.m == 2 {
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let i = self.grid.left(x, y);
+                        let k = at(i, i + 1);
+                        if k != 0 {
+                            let (width, colour) = style(k);
+                            let ([_, (ax, ay), (bx, by)], _) = self.grid.triangle(i);
+                            // At the board's edge its square end would stick out of the frame.
+                            let trim = |px: f32, py: f32, to: (f32, f32)| {
+                                let edge = px == 0.0 || py == 0.0 || px == w as f32 || py == h as f32;
+                                let d = if edge { width * 0.5 * std::f32::consts::FRAC_1_SQRT_2 } else { 0.0 };
+                                (px + (to.0 - px) * d, py + (to.1 - py) * d)
+                            };
+                            let (a, b) = (trim(ax, ay, (bx, by)), trim(bx, by, (ax, ay)));
+                            c.line(a.0, a.1, b.0, b.1, width, colour);
+                        }
+                    }
+                }
+            }
             for y in y0.max(1)..y1 {
                 let mut x = x0;
                 while x < x1 {
-                    let k = kind(self.cells[(y - 1) * w + x], self.cells[y * w + x]);
+                    let k = level(x, y);
                     let start = x;
                     x += 1;
-                    while x < x1 && kind(self.cells[(y - 1) * w + x], self.cells[y * w + x]) == k {
+                    while x < x1 && level(x, y) == k {
                         x += 1;
                     }
                     if k != 0 {
@@ -825,10 +1140,10 @@ impl Rules for MapGame {
             for x in x0.max(1)..x1 {
                 let mut y = y0;
                 while y < y1 {
-                    let k = kind(self.cells[y * w + x - 1], self.cells[y * w + x]);
+                    let k = upright(x, y);
                     let start = y;
                     y += 1;
-                    while y < y1 && kind(self.cells[y * w + x - 1], self.cells[y * w + x]) == k {
+                    while y < y1 && upright(x, y) == k {
                         y += 1;
                     }
                     if k != 0 {
@@ -839,31 +1154,41 @@ impl Rules for MapGame {
             }
         }
         if s == 1 && v.scale >= 10.0 {
-            // Numbers, in the cell that also holds a given region's dot.
-            let numbered = self.c > NUMBERED_ABOVE && (c.shown.max(v.scale)) >= NUMBER_PIXELS;
+            // Numbers, in the tile that also holds a given region's dot.
+            let shown = c.shown.max(v.scale);
             for y in y0..y1 {
-                for x in x0..x1 {
-                    let i = y * w + x;
+                for i in self.grid.left(x0, y)..self.grid.left(x1, y) {
                     let r = self.cells[i] as usize;
                     if self.rep[r] != i as u32 {
                         continue;
                     }
+                    let (x, _) = self.grid.square(i);
                     let (fx, fy) = (x as f32, y as f32);
+                    // In a lone half square everything is smaller.
+                    let half = self.grid.m == 2 && self.cells[i ^ 1] != self.cells[i];
+                    let size = if half { HALF_NUMBER } else { 0.62 };
+                    let numbered = self.c > NUMBERED_ABOVE && shown * size >= NUMBER_PIXELS * 0.62;
                     let number = if numbered { self.col[r] } else { 0 };
+                    let ((mx, my), (px, py), small) = if half {
+                        let (corners, _) = self.grid.triangle(i);
+                        (middle(&corners), inset(&corners, 0.1)[0], 0.06)
+                    } else {
+                        // Out of the number's way, in the corner.
+                        ((fx + 0.5, fy + 0.5), (fx + 0.16, fy + 0.16), 0.1)
+                    };
                     if number != 0 {
-                        c.num(fx + 0.5, fy + 0.55, 0.62, GIVEN_DOT, number as u64);
+                        c.num(mx, if half { my } else { fy + 0.55 }, size, GIVEN_DOT, number as u64);
                     }
                     if self.clue[r] {
-                        // Out of the number's way, in the corner.
-                        let (at, radius) = if number != 0 { (0.16, 0.1) } else { (0.5, 0.15) };
-                        c.disc(fx + at, fy + at, radius, GIVEN_DOT);
+                        let (x, y, radius) = if number != 0 { (px, py, small) } else { (mx, my, 0.15) };
+                        c.disc(x, y, radius, GIVEN_DOT);
                     }
                 }
             }
         }
         c.frame(t, w, h);
         self.outline(v, t, c);
-        self.cursor.draw(v, t, c);
+        self.draw_cursor(v, t, c);
     }
 }
 
@@ -874,9 +1199,10 @@ mod tests {
 
     fn make(w: usize, h: usize, n: usize, c: usize, seed: u64) -> (Adj, Vec<u8>, Vec<bool>, usize) {
         let mut rng = Rng::new(seed);
-        let cells = grow(w, h, n, &mut rng);
-        let (cells, sol) = colour(w, h, cells, n, c, &mut rng);
-        let adj = Adj::build(w, h, &cells, sol.len());
+        let grid = Lattice { w, h, m: 1 };
+        let cells = grow(&grid, n, &mut rng);
+        let (cells, sol) = colour(&grid, cells, n, c, &mut rng);
+        let adj = Adj::build(&grid, &cells, sol.len());
         let clue = clues(&adj, &sol, c, &mut rng);
         (adj, sol, clue, n)
     }
@@ -949,6 +1275,350 @@ mod tests {
         };
         assert!(texts(20.0) >= n);
         assert_eq!(texts(8.0), 0);
+    }
+
+    /// FNV-1a, to compare long outputs with what they were.
+    fn hash(bytes: impl IntoIterator<Item = u8>) -> u64 {
+        bytes.into_iter().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3))
+    }
+
+    /// Boards, pictures and saves of maps with square borders are what they
+    /// were before borders could be diagonal (values taken then).
+    #[test]
+    fn square_maps_are_what_they_were() {
+        const WERE: [(&str, [u64; 3]); 5] = [
+            ("", [14987902855245725401, 11672313181926378367, 9451385184279869376]),
+            ("w=20,h=15,n=30,c=4", [5287363852922757136, 342709975979765357, 4961464530580559366]),
+            ("w=30,h=20,n=60,c=3", [6842740632186655025, 13300174664698025161, 7487675695230424037]),
+            ("w=47,h=31,n=300,c=20", [13356721518801962588, 10632107582016509337, 11519575853479635864]),
+            ("w=200,h=140,n=4000,c=6", [10085417928328310440, 8077391406413962295, 2874706343004718632]),
+        ];
+        for (params, were) in WERE {
+            let desc = crate::generate("map", params, "golden").unwrap();
+            let mut play = Play::new("map", params, "golden", &desc).unwrap();
+            let (w, h) = play.game().size();
+            let mut rng = Rng::new(1);
+            for k in 0..300 {
+                let (x, y) = (rng.below(w as usize * 64) as f32 / 64.0, rng.below(h as usize * 64) as f32 / 64.0);
+                let button = if k % 7 == 0 { Button::Right } else { Button::Left };
+                play.set_tool(k % 3);
+                play.input(&Input::Down { x, y, button });
+                if k % 3 == 0 {
+                    let x = rng.below(w as usize * 64) as f32 / 64.0;
+                    play.input(&Input::Drag { x, y, button });
+                }
+                play.input(&Input::Up { x, y, button });
+                if k % 5 == 0 {
+                    for code in [key::DOWN, key::RIGHT, key::DOWN, 'd' as u32, key::UP, 's' as u32, key::ENTER] {
+                        play.input(&Input::Key(code));
+                    }
+                }
+            }
+            let mut pictures = Vec::new();
+            for scale in [0.7, 3.0, 8.0, 30.0] {
+                for theme in [&Theme::LIGHT, &Theme::DARK] {
+                    let mut c = Canvas::default();
+                    play.input(&Input::Key('d' as u32));
+                    play.game().draw(&View { x0: 1.5, y0: 0.0, x1: w, y1: h, scale }, theme, &mut c);
+                    pictures.extend(c.cmds.iter().flat_map(|v| v.to_bits().to_le_bytes()));
+                    pictures.extend(c.text);
+                }
+            }
+            // A save names its parameters, which did not end in ",m=1" then.
+            let save = play.save();
+            let at = save.windows(4).position(|s| s == b",m=1").unwrap();
+            let length = save.windows(3).position(|s| s == b"map").unwrap() + 3;
+            let mut old = save.clone();
+            old.drain(at..at + 4);
+            old[length] -= 4;
+            let sum = old[5..].iter().fold(0x811C_9DC5_u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+            old[1..5].copy_from_slice(&sum.to_le_bytes());
+            assert_eq!([hash(desc.clone()), hash(pictures), hash(old.clone())], were, "{params}");
+            assert_eq!(Saved::parse(&old).unwrap().resume(&desc).unwrap().save(), save);
+        }
+    }
+
+    /// A generated map and its parts, as `load` reads them.
+    fn half_squares(params: &str, seed: &str) -> (Vec<u8>, MapGame) {
+        let desc = crate::generate("map", params, seed).unwrap();
+        let game = parse(&desc).unwrap();
+        assert_eq!(game.grid.m, 2);
+        (desc, game)
+    }
+
+    /// The tiles at each edge, an edge being its two corners: from the corners
+    /// alone, whatever the numbering of the tiles.
+    fn edges(grid: &Lattice) -> std::collections::BTreeMap<[(i32, i32); 2], Vec<usize>> {
+        let mut edges = std::collections::BTreeMap::new();
+        for t in 0..grid.tiles() {
+            let corners = grid.triangle(t).0.map(|(x, y)| (x as i32, y as i32));
+            for k in 0..3 {
+                let mut edge = [corners[k], corners[(k + 1) % 3]];
+                edge.sort();
+                edges.entry(edge).or_insert_with(Vec::new).push(t);
+            }
+        }
+        edges
+    }
+
+    #[test]
+    fn half_squares_have_the_neighbours_their_edges_give() {
+        for (w, h) in [(2, 2), (5, 4), (4, 5)] {
+            let grid = Lattice { w, h, m: 2 };
+            let edges = edges(&grid);
+            assert!(edges.values().all(|tiles| tiles.len() <= 2));
+            assert_eq!(edges.len(), w * (h + 1) + h * (w + 1) + w * h);
+            for t in 0..grid.tiles() {
+                let (corners, over) = grid.triangle(t);
+                for k in 0..3 {
+                    let mut edge = [corners[k], corners[(k + 1) % 3]].map(|(x, y)| (x as i32, y as i32));
+                    edge.sort();
+                    assert_eq!(edges[&edge].iter().copied().find(|&o| o != t), over[k], "tile {t}, edge {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regions_of_half_squares_are_whole_and_neighbours_by_edges() {
+        for (params, seed) in [
+            ("w=30,h=20,n=60,c=4,m=2", "a"),
+            ("w=30,h=20,n=60,c=3,m=2", "b"),
+            ("w=31,h=21,n=300,c=3,m=2", "c"),
+            ("w=20,h=33,n=330,c=7,m=2", "d"),
+            ("w=2,h=2,n=2,c=4,m=2", "e"),
+        ] {
+            let (_, game) = half_squares(params, seed);
+            let n = game.sol.len();
+            let mut parent: Vec<u32> = (0..game.cells.len() as u32).collect();
+            let mut near = vec![std::collections::BTreeSet::new(); n];
+            let (mut slanting, mut borders) = (0, 0);
+            for (edge, tiles) in edges(&game.grid) {
+                let [a, b] = tiles[..] else { continue };
+                let (p, q) = (game.cells[a], game.cells[b]);
+                if p == q {
+                    let (a, b) = (find(&mut parent, a as u32), find(&mut parent, b as u32));
+                    parent[a as usize] = b;
+                } else {
+                    near[p as usize].insert(q);
+                    near[q as usize].insert(p);
+                    borders += 1;
+                    slanting += (edge[0].0 != edge[1].0 && edge[0].1 != edge[1].1) as usize;
+                }
+            }
+            let pieces = (0..parent.len() as u32).filter(|&t| find(&mut parent, t) == t).count();
+            assert_eq!(pieces, n, "{params}: a region is in several pieces");
+            for (r, near) in near.iter().enumerate() {
+                let mut listed = game.adj.of(r).to_vec();
+                listed.sort();
+                assert!(listed.iter().eq(near), "{params}: the neighbours of region {r}");
+                assert!(near.iter().all(|&o| game.sol[o as usize] != game.sol[r]));
+            }
+            if n > 2 {
+                assert!(slanting * 5 > borders, "{params}: {slanting} of {borders} border edges are diagonal");
+            }
+            if game.c <= 4 {
+                assert!(deducible(&game.adj, &game.sol, &game.clue, game.c));
+            }
+        }
+    }
+
+    #[test]
+    fn a_point_is_in_the_half_square_round_it() {
+        let grid = Lattice { w: 7, h: 6, m: 2 };
+        for t in 0..grid.tiles() {
+            let (corners, _) = grid.triangle(t);
+            // Near each corner, near the middle of each side, and the middle.
+            let mut inside = vec![middle(&corners)];
+            for p in inset(&corners, 0.01) {
+                inside.push(p);
+            }
+            for k in 0..3 {
+                let p = inset(&corners, 0.01);
+                inside.push(((p[k].0 + p[(k + 1) % 3].0) / 2.0, (p[k].1 + p[(k + 1) % 3].1) / 2.0));
+            }
+            for (x, y) in inside {
+                assert_eq!(grid.tile_at(x, y), Some(t), "({x}, {y})");
+            }
+        }
+        assert_eq!((grid.tile_at(-0.1, 1.0), grid.tile_at(7.0, 1.0)), (None, None));
+    }
+
+    /// What is seen at the middle of each tile, by painting the fills in order.
+    fn seen(game: &MapGame) -> Vec<u32> {
+        let mut c = Canvas::default();
+        let (w, h) = game.size();
+        game.draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 20.0 }, &Theme::LIGHT, &mut c);
+        let mut seen = vec![0; game.grid.tiles()];
+        let mut i = 0;
+        while i < c.cmds.len() {
+            let a = &c.cmds[i..];
+            if a[0] == 1.0 {
+                for y in a[2] as usize..(a[2] + a[4]) as usize {
+                    for x in a[1] as usize..(a[1] + a[3]) as usize {
+                        seen[game.grid.left(x, y)] = a[5] as u32;
+                        seen[game.grid.right(x, y)] = a[5] as u32;
+                    }
+                }
+            } else if a[0] == 6.0 {
+                let third = |k: usize| (a[k] + a[k + 2] + a[k + 4]) / 3.0;
+                seen[game.grid.tile_at(third(1), third(2)).unwrap()] = a[7] as u32;
+            }
+            i += [0, 6, 7, 5, 7, 6, 8][a[0] as usize];
+        }
+        seen
+    }
+
+    #[test]
+    fn half_squares_are_drawn_in_their_regions_colours() {
+        let (_, mut game) = half_squares("w=20,h=15,n=60,c=5,m=2", "draw");
+        for _ in 0..2 {
+            let want: Vec<u32> = game.cells.iter().map(|&r| game.fill(r, &Theme::LIGHT)).collect();
+            assert!(seen(&game) == want);
+            game.apply(game.solve_move());
+        }
+        assert!(game.solved());
+    }
+
+    #[test]
+    fn a_drag_paints_what_lies_on_its_way_over_half_squares() {
+        let (_, mut game) = half_squares("w=20,h=15,n=150,c=5,m=2", "drag");
+        let mut rng = Rng::new(5);
+        for _ in 0..300 {
+            let mut point = || (rng.below(2000) as f32 / 100.0 + 0.003, rng.below(1500) as f32 / 100.0 + 0.001);
+            let ((ax, ay), (bx, by)) = (point(), point());
+            let region = game.region_at(ax, ay).unwrap();
+            let press = Press { button: Button::Left, region, colour: 9, last: (ax, ay), click: true };
+            game.press = Some(press);
+            let painted: Vec<u32> = match game.drag_to(bx, by) {
+                Act::Move(MapMove::Paint(painted)) => painted.into_iter().map(|(r, _)| r).collect(),
+                _ => Vec::new(),
+            };
+            // A close look along the way may miss a corner just touched, so
+            // what it finds must be among the painted, in order, and what is
+            // painted besides must be next to the way.
+            let mut left = painted.iter();
+            let mut last = u32::MAX;
+            for k in 0..=2000 {
+                let f = k as f32 / 2000.0;
+                let r = game.region_at(ax + (bx - ax) * f, ay + (by - ay) * f).unwrap();
+                if r != last && !game.clue[r as usize] {
+                    assert!(left.any(|&p| p == r), "({ax}, {ay}) to ({bx}, {by}) misses region {r}");
+                    last = r;
+                }
+            }
+            for &r in &painted {
+                let near = (0..=2000).any(|k| {
+                    let f = k as f32 / 2000.0;
+                    let (x, y) = (ax + (bx - ax) * f, ay + (by - ay) * f);
+                    [(0.0, 0.0), (0.02, 0.0), (-0.02, 0.0), (0.0, 0.02), (0.0, -0.02)]
+                        .iter()
+                        .any(|(dx, dy)| game.region_at(x + dx, y + dy) == Some(r))
+                });
+                assert!(near, "({ax}, {ay}) to ({bx}, {by}) paints region {r} beside it");
+            }
+        }
+    }
+
+    #[test]
+    fn a_map_of_half_squares_is_won_by_clicks_or_keys_and_replayed() {
+        let params = "w=12,h=9,n=40,c=4,m=2";
+        let (desc, game) = half_squares(params, "win");
+        for keys in [false, true] {
+            let mut play = Play::new("map", params, "win", &desc).unwrap();
+            let start = play.save();
+            let key = |play: &mut Play, k: char| play.input(&Input::Key(k as u32));
+            if keys {
+                assert!(key(&mut play, 'd'));
+            }
+            let mut at = 0;
+            for r in (0..game.sol.len()).filter(|&r| !game.clue[r]) {
+                // Any tile of the region will do; take the last.
+                let t = game.cells.iter().rposition(|&id| id as usize == r).unwrap();
+                if keys {
+                    while game.grid.square(at).1 != game.grid.square(t).1 {
+                        let (code, letter) = if at < t { (key::DOWN, 's') } else { (key::UP, 'w') };
+                        assert!(key(&mut play, letter));
+                        at = game.grid.beside(at, code).unwrap();
+                    }
+                    while at != t {
+                        assert!(key(&mut play, if at < t { 'd' } else { 'a' }));
+                        at = if at < t { at + 1 } else { at - 1 };
+                    }
+                    key(&mut play, (b'0' + game.sol[r]) as char);
+                    assert!(play.input(&Input::Key(key::ENTER)));
+                } else {
+                    assert!(!play.game().solved());
+                    let (x, y) = middle(&game.grid.triangle(t).0);
+                    play.set_tool(game.sol[r] as usize - 1);
+                    play.input(&Input::Down { x, y, button: Button::Left });
+                    play.input(&Input::Up { x, y, button: Button::Left });
+                }
+            }
+            assert!(play.game().solved());
+            let save = play.save();
+            assert!(save != start);
+            let back = Saved::parse(&save).unwrap().resume(&desc).unwrap();
+            assert!(back.game().solved());
+            assert_eq!(back.save(), save);
+        }
+    }
+
+    /// An arrow pressed until it does nothing ends at the edge it points to.
+    #[test]
+    fn arrows_lead_over_half_squares_to_every_edge() {
+        let (_, mut game) = half_squares("w=12,h=9,n=40,c=4,m=2", "keys");
+        game.key(key::UP);
+        type There = fn(usize, usize) -> bool;
+        let ends: [(u32, There); 4] = [
+            (key::DOWN, |_, y| y == 8),
+            (key::RIGHT, |x, _| x == 11),
+            (key::UP, |_, y| y == 0),
+            (key::LEFT, |x, _| x == 0),
+        ];
+        for (code, there) in ends {
+            let mut from = game.cursor.cell().unwrap();
+            while let Act::Redraw = game.key(code) {
+                let to = game.cursor.cell().unwrap();
+                assert!(game.cells[to] != game.cells[from] || game.grid.beside(to, code).is_none());
+                from = to;
+            }
+            let (x, y) = game.grid.square(from);
+            assert!(there(x, y), "arrow {code} stopped at ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_frame_of_half_squares_costs_what_is_in_view() {
+        let cost = |params: &str| {
+            let game = half_squares(params, "view").1;
+            let mut c = Canvas::default();
+            game.draw(&View { x0: 10.0, y0: 10.0, x1: 50.0, y1: 40.0, scale: 20.0 }, &Theme::LIGHT, &mut c);
+            c.cmds.len()
+        };
+        let (small, large) = (cost("w=60,h=50,n=430,c=6,m=2"), cost("w=1000,h=700,n=100000,c=6,m=2"));
+        assert!(large < 2 * small, "{small} numbers on a small board, {large} on a large one");
+    }
+
+    /// `cargo test --release -p efpc-core --lib map::tests::frame_times -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn frame_times() {
+        for m in [1, 2] {
+            let desc = crate::generate("map", &format!("w=1000,h=700,n=100000,c=8,m={m}"), "time").unwrap();
+            let mut game = parse(&desc).unwrap();
+            game.apply(game.solve_move());
+            for scale in [1.5, 2.0, 4.0, 10.0, 30.0] {
+                let mut c = Canvas::default();
+                let view = View { x0: 0.0, y0: 0.0, x1: 1920.0 / scale, y1: 1080.0 / scale, scale };
+                let start = std::time::Instant::now();
+                for _ in 0..20 {
+                    c.clear();
+                    game.draw(&view, &Theme::LIGHT, &mut c);
+                }
+                println!("m={m}, {scale} px a cell: {:.2?} a frame, {} numbers", start.elapsed() / 20, c.cmds.len());
+            }
+        }
     }
 
     #[test]

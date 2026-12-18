@@ -33,7 +33,7 @@ had. Puzzles are listed under the common name of their genre.
 - Lights Off
 - LITS
 - Magnets
-- Map Coloring (3 to 64 colours)
+- Map Coloring (3 to 64 colours, square or also diagonal borders)
 - Masyu
 - Minesweeper
 - Mosaic

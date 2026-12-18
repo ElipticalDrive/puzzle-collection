@@ -54,8 +54,8 @@ Two rules make any size workable, and every puzzle is written to them:
    `DETAIL`). Boards of tiles need no such limit (see "Tiles").
 
 Drawing is a flat `Vec<f32>` of commands (`draw.rs`: rectangles, lines,
-discs, rings, text) that the page reads straight out of WebAssembly memory
-and replays onto a 2D canvas (`web/paint.js`). Colours come from a `Theme`,
+discs, rings, triangles, text) that the page reads straight out of WebAssembly
+memory and replays onto a 2D canvas (`web/paint.js`). Colours come from a `Theme`,
 so every puzzle supports light and dark.
 
 The player can have any of the shared colours (`PALETTE`, `colour(k)`) shown

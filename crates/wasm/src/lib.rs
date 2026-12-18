@@ -512,7 +512,7 @@ mod tests {
         let (seed, seed_len) = give(b"abi");
         unsafe {
             assert_eq!(efpc_normalize(id, id_len, params, params_len), 0);
-            assert_eq!(out(), b"w=12,h=9,n=14,c=4");
+            assert_eq!(out(), b"w=12,h=9,n=14,c=4,m=1");
             assert_eq!(efpc_generate(id, id_len, params, params_len, seed, seed_len), 0);
             let desc = out();
             let (d, d_len) = give(&desc);
@@ -646,7 +646,7 @@ mod tests {
         let before = seen();
         efpc_save();
         let save = out();
-        assert_eq!(info(&save), (0, format!("map\nw=12,h=9,n=14,c=4\n0\n{}\na seed\nof two lines", before.4)));
+        assert_eq!(info(&save), (0, format!("map\nw=12,h=9,n=14,c=4,m=1\n0\n{}\na seed\nof two lines", before.4)));
 
         *state() = State { play: None, canvas: Canvas::default(), painter: None, out: Vec::new(), extent: [0.0; 4] };
         assert_eq!((efpc_flags(), efpc_journal_len()), (0, 0));

@@ -14,6 +14,7 @@
 //! | 3  | disc: cx cy r colour                |
 //! | 4  | text: x y size colour offset length |
 //! | 5  | ring: cx cy r width colour          |
+//! | 6  | tri: x1 y1 x2 y2 x3 y3 colour       |
 //!
 //! The client knows a colour of [`colour`] by its value alone (to show it in
 //! grey on request), so no theme colour equals one. A colour a puzzle mixes
@@ -250,6 +251,14 @@ impl Canvas {
         self.cmds.extend_from_slice(&[5.0, cx, cy, r, width, color as f32]);
     }
 
+    /// A filled triangle. Its corners snap to whole pixels as a rectangle's do,
+    /// so that level and upright edges meet what is beside them exactly. A
+    /// slanting edge is blended with what is under it: where two colours meet
+    /// along one, fill under both with the first and lay the second over it.
+    pub fn tri(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), color: u32) {
+        self.cmds.extend_from_slice(&[6.0, a.0, a.1, b.0, b.1, c.0, c.1, color as f32]);
+    }
+
     pub fn text(&mut self, x: f32, y: f32, size: f32, color: u32, s: &str) {
         let off = self.text.len();
         self.text.extend_from_slice(s.as_bytes());
@@ -338,6 +347,15 @@ mod tests {
                 assert!(!theme.contains(&colour(k)), "colour {k} is a theme colour");
             }
         }
+    }
+
+    /// The page walks the buffer by each command's length.
+    #[test]
+    fn a_triangle_is_eight_numbers() {
+        let mut c = Canvas::default();
+        c.tri((0.0, 1.0), (2.0, 3.0), (4.0, 5.0), 0xFFFFFF);
+        c.rect(0.0, 0.0, 1.0, 1.0, 0);
+        assert_eq!(c.cmds[..9], [6.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 16777215.0, 1.0]);
     }
 
     #[test]

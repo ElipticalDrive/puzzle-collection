@@ -47,7 +47,7 @@ rather than stored. It shares no code with it. What is different here:
 | Lights Off | Press cells to switch off every light; each press flips the cell and its four neighbours. |
 | LITS | Shade one tetromino in every region so that all shaded cells connect, no 2×2 block is shaded and equal shapes never touch. |
 | Magnets | Mark each domino as a magnet (+ and −) or blank so the row and column counts match and equal poles never touch. |
-| Map Coloring | Colour every region so that no two regions sharing a border have the same colour. Drag from a coloured region to copy its colour. |
+| Map Coloring | Colour every region so that no two regions sharing a border have the same colour. Drag from a coloured region to copy its colour. Borders can also run diagonally. |
 | Masyu | Draw one closed loop through the cell centres that passes through every circle: turning on black circles, going straight on white ones. |
 | Minesweeper | Open every safe cell of the minefield without opening a mine. |
 | Mosaic | Colour cells black or white so that each number counts the black cells around it, itself included. |

@@ -55,8 +55,8 @@ export function setGreys(colours) {
 }
 
 // Fields of each command, and where among them its colour is.
-const LENGTH = [0, 6, 7, 5, 7, 6];
-const COLOUR = [0, 5, 6, 4, 4, 5];
+const LENGTH = [0, 6, 7, 5, 7, 6, 8];
+const COLOUR = [0, 5, 6, 4, 4, 5, 7];
 
 /** Add the colour of every command in `f`, or the shared colour it was mixed from, to `into`. */
 export function coloursIn(f, into) {
@@ -176,6 +176,17 @@ export function paint(ctx, f, text, s, tx, ty, thinnest = 1, ink = boardCss) {
         ctx.arc(f[i + 1] * s + tx, f[i + 2] * s + ty, Math.max(0.5, f[i + 3] * s), 0, 6.283185307179586);
         ctx.stroke();
         i += 6;
+        break;
+      }
+      case 6: { // tri: x1 y1 x2 y2 x3 y3 colour. Corners snap to pixels as a rect's do.
+        flush();
+        setFill(f[i + 7]);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(f[i + 1] * s + tx), Math.round(f[i + 2] * s + ty));
+        ctx.lineTo(Math.round(f[i + 3] * s + tx), Math.round(f[i + 4] * s + ty));
+        ctx.lineTo(Math.round(f[i + 5] * s + tx), Math.round(f[i + 6] * s + ty));
+        ctx.fill();
+        i += 8;
         break;
       }
       default:
