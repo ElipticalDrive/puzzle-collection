@@ -24,7 +24,8 @@
 //! zero is the track walked from A.
 
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, TileGrid, Tiles,
+    View, Writer,
 };
 
 pub struct Tracks;
@@ -850,6 +851,7 @@ fn parse(desc: &[u8]) -> Result<TracksGame, String> {
         drag_cell: None,
         dragged: false,
         mode: UNK,
+        looks: vec![0; n],
     };
     g.deg[a] += 1;
     g.deg[b] += 1;
@@ -861,6 +863,9 @@ fn parse(desc: &[u8]) -> Result<TracksGame, String> {
         }
     }
     g.recount();
+    for i in 0..n {
+        g.looks[i] = g.look(i);
+    }
     g.refresh();
     Ok(g)
 }
@@ -929,6 +934,8 @@ struct TracksGame {
     dragged: bool,
     /// What the current drag sets edges to (UNK until decided).
     mode: u8,
+    /// Per cell the tile it shows (see [`TracksGame::look`]), kept up by `apply`.
+    looks: Vec<u16>,
 }
 
 /// A list of (id, new value): ids below `2n` are edges, the rest cell marks.
@@ -1083,14 +1090,65 @@ impl TracksGame {
         Some(gy as usize * self.w + gx as usize)
     }
 
-    fn track_colour(&self, i: usize, t: &Theme) -> u32 {
-        if self.deg[i] > 2 {
-            t.err
-        } else if self.given[i] {
-            t.ink
-        } else {
-            t.accent
+    /// The tile cell `i` shows. Its low four bits are the sides with track
+    /// (bit `d` for side `d`, A's and B's border sides included). Below
+    /// [`MARKED`] the next four say for a side with track that it is fixed
+    /// (drawn as given), and for one without that it is marked "no track".
+    /// A cell without track may carry a mark of its own ([`MARKED`] and the
+    /// 16 after it), and a given cell is [`GIVEN`] plus its sides.
+    fn look(&self, i: usize) -> u16 {
+        let (mut used, mut extra) = (0, 0);
+        for d in 0..4 {
+            match side(self.w, self.h, i, d) {
+                Some((e, _)) if self.edge[e] == YES => {
+                    used |= 1 << d;
+                    extra |= (self.locked(e) as u16) << d;
+                }
+                Some((e, _)) => extra |= ((self.edge[e] == NO && !self.locked(e)) as u16) << d,
+                None if (d == 2 && i == self.a) || (d == 1 && i == self.b) => {
+                    used |= 1 << d;
+                    extra |= 1 << d;
+                }
+                None => {}
+            }
         }
+        if self.given[i] {
+            GIVEN + used
+        } else if used == 0 && self.mark[i] != 0 {
+            MARKED + (self.mark[i] as u16 - 1) * 16 + extra
+        } else {
+            used | extra << 4
+        }
+    }
+
+    /// Entry and exit, outside the frame, and the frame.
+    fn border(&self, t: &Theme, c: &mut Canvas) {
+        let (fw, fh) = (self.w as f32, self.h as f32);
+        let fe = 0.035;
+        c.line(M - fe, M, M + fw + fe, M, 0.07, t.grid_bold);
+        c.line(M - fe, M + fh, M + fw + fe, M + fh, 0.07, t.grid_bold);
+        c.line(M, M - fe, M, M + fh + fe, 0.07, t.grid_bold);
+        c.line(M + fw, M - fe, M + fw, M + fh + fe, 0.07, t.grid_bold);
+        let ay = M + self.ra as f32 + 0.5;
+        let bx = M + self.cb as f32 + 0.5;
+        c.line(M - 0.45, ay, M, ay, 0.16, t.ink);
+        c.line(bx, M + fh, bx, M + fh + 0.45, 0.16, t.ink);
+    }
+
+    /// The counts of the columns and rows in the ranges, and A and B.
+    fn labels(&self, t: &Theme, c: &mut Canvas, cols: std::ops::Range<usize>, rows: std::ops::Range<usize>) {
+        let (fw, fh) = (self.w as f32, self.h as f32);
+        let size = |k: u32| if k >= 100 { 0.32 } else { 0.5 };
+        for x in cols {
+            let colour = Self::count_colour(self.cc[x], self.ct[x], t);
+            c.num(M + x as f32 + 0.5, M * 0.5, size(self.ct[x]), colour, self.ct[x] as u64);
+        }
+        for y in rows {
+            let colour = Self::count_colour(self.rc[y], self.rt[y], t);
+            c.num(M + fw + M * 0.5, M + y as f32 + 0.5, size(self.rt[y]), colour, self.rt[y] as u64);
+        }
+        c.text(M * 0.3, M + self.ra as f32 + 0.2, 0.4, t.ink, "A");
+        c.text(M + self.cb as f32 + 0.8, M + fh + M * 0.7, 0.4, t.ink, "B");
     }
 
     fn count_colour(have: u32, want: u32, t: &Theme) -> u32 {
@@ -1141,6 +1199,7 @@ impl Rules for TracksGame {
                 let i = id_u - 2 * n;
                 inverse.push((id, self.mark[i]));
                 self.mark[i] = v;
+                self.looks[i] = self.look(i);
                 continue;
             }
             let old = self.edge[id_u];
@@ -1152,6 +1211,9 @@ impl Rules for TracksGame {
                 self.change_deg(i, delta);
                 self.change_deg(j, delta);
             }
+            let (i, j) = ends(self.w, id_u);
+            self.looks[i] = self.look(i);
+            self.looks[j] = self.look(j);
         }
         inverse.reverse();
         self.refresh();
@@ -1192,7 +1254,6 @@ impl Rules for TracksGame {
         let (w, h) = (self.w, self.h);
         let gv = View { x0: v.x0 - M, y0: v.y0 - M, x1: v.x1 - M, y1: v.y1 - M, scale: v.scale };
         let (x0, y0, x1, y1, s) = gv.cells(w, h);
-        let (fw, fh) = (w as f32, h as f32);
         c.rect(M + x0 as f32, M + y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
         let detail = s == 1 && v.scale >= DETAIL_SCALE;
         // Fills: given cells, or (zoomed out) track / no track, merged into runs.
@@ -1227,94 +1288,130 @@ impl Rules for TracksGame {
                 c.line(M + x0 as f32, M + y as f32, M + x1 as f32, M + y as f32, 0.0, t.grid);
             }
         }
-        // Frame.
-        let fe = 0.035;
-        c.line(M - fe, M, M + fw + fe, M, 0.07, t.grid_bold);
-        c.line(M - fe, M + fh, M + fw + fe, M + fh, 0.07, t.grid_bold);
-        c.line(M, M - fe, M, M + fh + fe, 0.07, t.grid_bold);
-        c.line(M + fw, M - fe, M + fw, M + fh + fe, 0.07, t.grid_bold);
-        // Entry and exit stubs.
-        let ay = M + self.ra as f32 + 0.5;
-        let bx = M + self.cb as f32 + 0.5;
-        c.line(M - 0.45, ay, M, ay, 0.16, t.ink);
-        c.line(bx, M + fh, bx, M + fh + 0.45, 0.16, t.ink);
+        self.border(t, c);
         if !detail {
             return;
         }
-        let text = v.scale >= 9.0;
         for y in y0..y1 {
             for x in x0..x1 {
-                let i = y * w + x;
-                let (cx, cy) = (M + x as f32 + 0.5, M + y as f32 + 0.5);
-                let mut used = 0u8;
-                for d in 0..4 {
-                    let on = (d == 2 && i == self.a)
-                        || (d == 1 && i == self.b)
-                        || side(w, h, i, d).is_some_and(|(e, _)| self.edge[e] == YES);
-                    if on {
-                        used |= 1 << d;
-                    }
-                }
-                let dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
-                if used != 0 {
-                    // Sleepers across each half, then the rail on top.
-                    for (d, (dx, dy)) in dirs.iter().enumerate() {
-                        if used >> d & 1 == 1 {
-                            let (mx, my) = (cx + dx * 0.3, cy + dy * 0.3);
-                            c.line(mx - dy * 0.2, my - dx * 0.2, mx + dy * 0.2, my + dx * 0.2, 0.06, t.ink_soft);
-                        }
-                    }
-                    let colour = self.track_colour(i, t);
-                    // The joint takes the player's colour if any half is the player's.
-                    let mut joint = t.ink;
-                    for (d, (dx, dy)) in dirs.iter().enumerate() {
-                        if used >> d & 1 == 1 {
-                            // Halves fixed by a given piece or the border are drawn as given.
-                            let fixed = side(w, h, i, d).is_none_or(|(e, _)| self.locked(e));
-                            let half = if fixed && colour != t.err { t.ink } else { colour };
-                            c.line(cx, cy, cx + dx * 0.5, cy + dy * 0.5, 0.14, half);
-                            if half != t.ink {
-                                joint = half;
-                            }
-                        }
-                    }
-                    c.disc(cx, cy, 0.07, joint);
-                } else if self.mark[i] == 1 {
-                    c.disc(cx, cy, 0.12, t.accent);
-                }
-                if self.mark[i] == 2 && used == 0 {
-                    let r = 0.13;
-                    c.line(cx - r, cy - r, cx + r, cy + r, 0.04, t.ink_soft);
-                    c.line(cx - r, cy + r, cx + r, cy - r, 0.04, t.ink_soft);
-                }
-                // "No track" marks on the right and lower edges.
-                for d in 0..2 {
-                    if let Some((e, _)) = side(w, h, i, d)
-                        && self.edge[e] == NO
-                        && !self.locked(e)
-                    {
-                        let (mx, my) = if d == 0 { (cx + 0.5, cy) } else { (cx, cy + 0.5) };
-                        let r = 0.08;
-                        c.line(mx - r, my - r, mx + r, my + r, 0.035, t.ink_soft);
-                        c.line(mx - r, my + r, mx + r, my - r, 0.035, t.ink_soft);
-                    }
+                // The crosses on the right and lower edges; the neighbours draw the others.
+                content(c, t, (M + x as f32, M + y as f32), self.looks[y * w + x], 0b0011);
+            }
+        }
+        if v.scale >= 9.0 {
+            self.labels(t, c, x0..x1, y0..y1);
+        }
+    }
+
+    fn tiles(&self) -> Option<&dyn Tiles> {
+        Some(self)
+    }
+}
+
+/// The first tile of a cell without track but with the player's mark.
+const MARKED: u16 = 256;
+/// The first tile of a given cell.
+const GIVEN: u16 = MARKED + 32;
+/// How many tiles there are.
+const TILES: usize = GIVEN as usize + 16;
+/// Beyond this many cells in view the counts are too small to read.
+const MOST_COUNTS: f32 = 500.0;
+
+/// What is in the cell of `tile` with its corner at (`x`, `y`): track, the
+/// player's mark, and the "no track" crosses on those of its sides in
+/// `crosses`, which reach into the neighbour.
+fn content(c: &mut Canvas, t: &Theme, (x, y): (f32, f32), tile: u16, crosses: u16) {
+    const DIRS: [(f32, f32); 4] = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+    let (cx, cy) = (x + 0.5, y + 0.5);
+    let given = tile >= GIVEN;
+    let used = if given || tile < MARKED { tile & 15 } else { 0 };
+    let (fixed, no, mark) = if given {
+        (used, 0, 0)
+    } else if tile >= MARKED {
+        (0, tile & 15, (tile - MARKED) / 16 + 1)
+    } else {
+        (used & tile >> 4, !used & tile >> 4, 0)
+    };
+    let cross = |c: &mut Canvas, mx: f32, my: f32, r: f32, width: f32| {
+        c.line(mx - r, my - r, mx + r, my + r, width, t.ink_soft);
+        c.line(mx - r, my + r, mx + r, my - r, width, t.ink_soft);
+    };
+    if used != 0 {
+        // Sleepers across each half, then the rail on top.
+        for (d, (dx, dy)) in DIRS.iter().enumerate() {
+            if used >> d & 1 == 1 {
+                let (mx, my) = (cx + dx * 0.3, cy + dy * 0.3);
+                c.line(mx - dy * 0.2, my - dx * 0.2, mx + dy * 0.2, my + dx * 0.2, 0.06, t.ink_soft);
+            }
+        }
+        let colour = if used.count_ones() > 2 {
+            t.err
+        } else if given {
+            t.ink
+        } else {
+            t.accent
+        };
+        // The joint takes the player's colour if any half is the player's.
+        let mut joint = t.ink;
+        for (d, (dx, dy)) in DIRS.iter().enumerate() {
+            if used >> d & 1 == 1 {
+                // Halves fixed by a given piece or the border are drawn as given.
+                let half = if fixed >> d & 1 == 1 && colour != t.err { t.ink } else { colour };
+                c.line(cx, cy, cx + dx * 0.5, cy + dy * 0.5, 0.14, half);
+                if half != t.ink {
+                    joint = half;
                 }
             }
         }
-        if !text {
-            return;
+        c.disc(cx, cy, 0.07, joint);
+    } else if mark == 1 {
+        c.disc(cx, cy, 0.12, t.accent);
+    } else if mark == 2 {
+        cross(c, cx, cy, 0.13, 0.04);
+    }
+    for (d, (dx, dy)) in DIRS.iter().enumerate() {
+        if (no & crosses) >> d & 1 == 1 {
+            cross(c, cx + dx * 0.5, cy + dy * 0.5, 0.08, 0.035);
         }
-        let size = |k: u32| if k >= 100 { 0.32 } else { 0.5 };
-        for x in x0..x1 {
-            let colour = Self::count_colour(self.cc[x], self.ct[x], t);
-            c.num(M + x as f32 + 0.5, M * 0.5, size(self.ct[x]), colour, self.ct[x] as u64);
+    }
+}
+
+impl Tiles for TracksGame {
+    fn grid(&self) -> TileGrid {
+        TileGrid { x: M, y: M, w: self.w, h: self.h }
+    }
+
+    fn count(&self) -> usize {
+        TILES
+    }
+
+    fn draw_tile(&self, tile: usize, t: &Theme, c: &mut Canvas) {
+        let tile = tile as u16;
+        c.rect(0.0, 0.0, 1.0, 1.0, if tile >= GIVEN { t.given } else { t.cell });
+        for at in [0.0, 1.0] {
+            c.line(at, 0.0, at, 1.0, 0.0, t.grid);
+            c.line(0.0, at, 1.0, at, 0.0, t.grid);
         }
-        for y in y0..y1 {
-            let colour = Self::count_colour(self.rc[y], self.rt[y], t);
-            c.num(M + fw + M * 0.5, M + y as f32 + 0.5, size(self.rt[y]), colour, self.rt[y] as u64);
-        }
-        c.text(M * 0.3, ay - 0.3, 0.4, t.ink, "A");
-        c.text(bx + 0.3, M + fh + M * 0.7, 0.4, t.ink, "B");
+        content(c, t, (0.0, 0.0), tile, 0b1111);
+    }
+
+    fn row(&self, y: usize, x0: usize, _: bool, out: &mut [u16]) {
+        let from = y * self.w + x0;
+        out.copy_from_slice(&self.looks[from..from + out.len()]);
+    }
+
+    fn draw_over(&self, v: &View, t: &Theme, c: &mut Canvas, _: f32) {
+        let gv = View { x0: v.x0 - M, y0: v.y0 - M, x1: v.x1 - M, y1: v.y1 - M, scale: v.scale };
+        let (x0, y0, x1, y1, _) = gv.cells(self.w, self.h);
+        self.border(t, c);
+        // The frame lies over the tiles: A's and B's rails go on top of it, out to the stubs.
+        let (ay, bx, fh) = (M + self.ra as f32 + 0.5, M + self.cb as f32 + 0.5, self.h as f32);
+        let rail = |i: usize| if self.deg[i] > 2 { t.err } else { t.ink };
+        c.line(M, ay, M + 0.04, ay, 0.14, rail(self.a));
+        c.line(bx, M + fh - 0.04, bx, M + fh, 0.14, rail(self.b));
+        let cols = if v.x1 - v.x0 > MOST_COUNTS { 0..0 } else { x0..x1 };
+        let rows = if v.y1 - v.y0 > MOST_COUNTS { 0..0 } else { y0..y1 };
+        self.labels(t, c, cols, rows);
     }
 }
 
@@ -1461,6 +1558,59 @@ mod tests {
         assert!(!game.solved());
         game.redo();
         assert!(game.solved());
+    }
+
+    #[test]
+    fn tiles_show_the_board() {
+        let mut g = parse(&generate("tracks", "w=9,h=7,diff=easy", "tiles").unwrap()).unwrap();
+        let (w, h, n) = (g.w, g.h, g.w * g.h);
+        let mut rng = crate::Rng::new(3);
+        // Track, "no track" and marks at random, errors among them; then all taken back.
+        let mut undo = Vec::new();
+        for _ in 0..4 * n {
+            let id = rng.below(3 * n);
+            let free = if id < 2 * n { !g.locked(id) } else { !g.given[id - 2 * n] };
+            if free {
+                undo.push(g.apply(vec![(id as u32, rng.below(3) as u8)]));
+                for i in 0..n {
+                    assert_eq!(g.looks[i], g.look(i), "cell {i}");
+                }
+            }
+        }
+        for (y, x0) in (0..h).flat_map(|y| (0..w).map(move |x0| (y, x0))) {
+            let mut out = vec![0; w - x0];
+            g.row(y, x0, false, &mut out);
+            for (x, &tile) in (x0..).zip(&out) {
+                let i = y * w + x;
+                assert!((tile as usize) < g.count());
+                assert_eq!(tile >= GIVEN, g.given[i]);
+                if g.given[i] || tile < MARKED {
+                    assert_eq!((tile & 15).count_ones(), g.deg[i] as u32, "cell {i}");
+                } else {
+                    assert_eq!((g.deg[i], (tile - MARKED) / 16 + 1), (0, g.mark[i] as u16));
+                }
+            }
+        }
+        for mv in undo.into_iter().rev() {
+            g.apply(mv);
+        }
+        let fresh = parse(&generate("tracks", "w=9,h=7,diff=easy", "tiles").unwrap()).unwrap();
+        assert_eq!(g.looks, fresh.looks);
+    }
+
+    #[test]
+    fn every_tile_draws_and_the_counts_go_over_them() {
+        let g = parse(&generate("tracks", "w=5,h=4,diff=easy", "tiles").unwrap()).unwrap();
+        for tile in 0..g.count() {
+            let mut c = Canvas::default();
+            g.draw_tile(tile, &Theme::DARK, &mut c);
+            assert!(!c.cmds.is_empty() && c.text.is_empty(), "tile {tile}");
+        }
+        let v = View { x0: 0.0, y0: 0.0, x1: 7.0, y1: 6.0, scale: 48.0 };
+        let mut c = Canvas::default();
+        g.draw_over(&v, &Theme::LIGHT, &mut c, 1.0);
+        let counts: String = g.ct.iter().chain(&g.rt).map(u32::to_string).collect();
+        assert_eq!(c.text, (counts + "AB").into_bytes());
     }
 
     #[test]
