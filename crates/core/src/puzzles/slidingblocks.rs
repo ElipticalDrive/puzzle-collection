@@ -57,7 +57,7 @@ static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 4, MAX_SIDE as i64, 6),
     ParamSpec::int("h", "Height", 4, MAX_SIDE as i64, 6),
     ParamSpec::choice("style", "Style", &["lanes", "free"], 0),
-    ParamSpec::int("moves", "Moves at least", 4, 200, 12),
+    ParamSpec::int("moves", "Moves at least", 4, 200, 16),
 ];
 
 impl Puzzle for SlidingBlocks {
@@ -1370,6 +1370,12 @@ mod tests {
         assert!(drag(&mut g, (0.5, 1.5), (9.0, 1.5)));
         assert!(g.solved());
         assert_eq!(g.status(), "3 moves (shortest known 3)");
+    }
+
+    #[test]
+    fn the_default_is_one_of_the_presets() {
+        let encoded = |params: &str| Params::parse(&SPEC, params).unwrap().encode();
+        assert!(SlidingBlocks.presets().iter().any(|&(_, params)| encoded(params) == encoded("")));
     }
 
     #[test]
