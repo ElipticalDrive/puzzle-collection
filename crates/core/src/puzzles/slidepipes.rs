@@ -17,6 +17,9 @@
 //!
 //! Bits: Right 1, Down 2, Left 4, Up 8.
 //!
+//! A shift is shown by the line's pieces sliding into place; one leaving the
+//! board at one end comes in at the other, cut off at the board's edge.
+//!
 //! World layout: the board is offset by one cell each way, the ring around
 //! it holds the arrows that shift a line.
 
@@ -35,6 +38,11 @@ const TRACK_LIMIT: usize = 1 << 18;
 const DETAIL_SCALE: f32 = 5.0;
 /// Below this the arrows around the board are left out.
 const ARROW_SCALE: f32 = 6.0;
+/// How long the pieces of a shifted line take to slide, in milliseconds.
+const SLIDE_MS: u32 = 130;
+/// How far past the board's edge a sliding piece may reach, in cells: it shows
+/// at both ends while it wraps.
+const SPILL: f32 = 0.08;
 
 static WRAP: [&str; 2] = ["off", "on"];
 static SPEC: [ParamSpec; 4] = [
@@ -61,6 +69,9 @@ impl Puzzle for SlidePipes {
          board (unless wrap is on, when the edges join up), and all pieces must form one network. Any such \
          arrangement wins, not only the one the puzzle was made from. Small red dots mark loose ends; the \
          square is the source, and pieces wired to it are highlighted (not tracked above about 260 000 cells)."
+    }
+    fn animated(&self) -> bool {
+        true
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -300,8 +311,22 @@ fn parse(desc: &[u8]) -> Result<SlideGame, String> {
     let src_pos = cur.iter().position(|&q| q == source).unwrap_or(0);
     let mism = count_mismatches(w, h, wrap, &cm);
     let powered = if n <= TRACK_LIMIT { vec![false; n] } else { Vec::new() };
-    let mut game =
-        SlideGame { w, h, wrap, masks, cur, cm, src_pos, mism, powered, lit: 0, solved: false, moves: 0, drag: None };
+    let mut game = SlideGame {
+        w,
+        h,
+        wrap,
+        masks,
+        cur,
+        cm,
+        src_pos,
+        mism,
+        powered,
+        lit: 0,
+        solved: false,
+        moves: 0,
+        drag: None,
+        slid: None,
+    };
     game.refresh();
     Ok(game)
 }
@@ -336,6 +361,8 @@ struct SlideGame {
     solved: bool,
     moves: u64,
     drag: Option<Drag>,
+    /// The line the last move shifted and by how far, for its animation.
+    slid: Option<(bool, usize, i32)>,
 }
 
 enum SlideMove {
@@ -459,7 +486,10 @@ impl Rules for SlideGame {
         match mv {
             SlideMove::Shift { vert, line, k, undo } => {
                 let len = if vert { self.h } else { self.w } as i64;
-                if (k as i64).rem_euclid(len) != 0 {
+                // A whole number of turns changes nothing and shows nothing.
+                let slide = (k as i64 % len) as i32;
+                self.slid = (slide != 0).then_some((vert, line as usize, slide));
+                if slide != 0 {
                     self.shift(vert, line as usize, k);
                     self.refresh();
                 }
@@ -472,6 +502,7 @@ impl Rules for SlideGame {
                 let old_moves = std::mem::replace(&mut self.moves, moves);
                 self.rebuild();
                 self.refresh();
+                self.slid = None;
                 SlideMove::All(old, old_moves)
             }
         }
@@ -496,6 +527,22 @@ impl Rules for SlideGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c, 0.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.slid.is_some() { SLIDE_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, 1.0 - t);
+    }
+}
+
+impl SlideGame {
+    /// The board with the pieces of the last shifted line still `left` of the
+    /// way short of where they now are (0: at rest).
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
         let (w, h) = (self.w, self.h);
         let bv = View { x0: v.x0 - 1.0, y0: v.y0 - 1.0, x1: v.x1 - 1.0, y1: v.y1 - 1.0, scale: v.scale };
         let (x0, y0, x1, y1, s) = bv.cells(w, h);
@@ -533,26 +580,32 @@ impl Rules for SlideGame {
             }
             return;
         }
+        let slid = self.slid.filter(|_| left > 0.0);
         for y in y0..y1 {
             for x in x0..x1 {
-                let i = y * w + x;
-                let m = self.cm[i];
-                let colour = self.colour(i, t);
-                let (fx, fy) = (x as f32 + 1.0, y as f32 + 1.0);
-                let (cx, cy) = (fx + 0.5, fy + 0.5);
-                for (d, (ex, ey)) in [(fx + 1.0, cy), (cx, fy + 1.0), (fx, cy), (cx, fy)].into_iter().enumerate() {
-                    if m >> d & 1 == 1 {
-                        c.line(cx, cy, ex, ey, 0.2, colour);
-                    }
+                if slid.is_some_and(|(vert, line, _)| line == if vert { x } else { y }) {
+                    continue;
                 }
-                c.disc(cx, cy, if m.count_ones() == 1 { 0.19 } else { 0.12 }, colour);
-                if i == self.src_pos {
-                    c.rect(cx - 0.17, cy - 0.17, 0.34, 0.34, t.ink);
-                }
-                // Loose ends: connections that meet nothing.
-                for (d, (dx, dy)) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].into_iter().enumerate() {
-                    if m >> d & 1 == 1 && edge(w, h, self.wrap, &self.cm, i, d) == 1 {
-                        c.disc(cx + dx * 0.38, cy + dy * 0.38, 0.08, t.err);
+                self.piece(t, c, y * w + x, x as f32 + 1.0, y as f32 + 1.0, None);
+            }
+        }
+        if let Some((vert, line, k)) = slid {
+            let (len, a0, a1, b0, b1) = if vert { (h, y0, y1, x0, x1) } else { (w, x0, x1, y0, y1) };
+            // Pieces from out of view may slide in, so the whole line is looked at.
+            if (b0..b1).contains(&line) {
+                for j in 0..len {
+                    let at = (j as f32 - k as f32 * left).rem_euclid(len as f32);
+                    // Past the last cell a piece shows at both ends.
+                    for p in [at, at - len as f32] {
+                        if p <= a0 as f32 - 1.0 || p >= a1 as f32 {
+                            continue;
+                        }
+                        let (i, fx, fy) = if vert {
+                            (j * w + line, line as f32 + 1.0, p + 1.0)
+                        } else {
+                            (line * w + j, p + 1.0, line as f32 + 1.0)
+                        };
+                        self.piece(t, c, i, fx, fy, Some((vert, len as f32 + 1.0)));
                     }
                 }
             }
@@ -567,6 +620,54 @@ impl Rules for SlideGame {
                 let cy = y as f32 + 1.5;
                 arrow(c, 0.5, cy, -1.0, 0.0, t.ink_soft);
                 arrow(c, w as f32 + 1.5, cy, 1.0, 0.0, t.ink_soft);
+            }
+        }
+    }
+
+    /// The piece of cell `i` with its top left corner at (fx, fy). A sliding
+    /// piece is cut to the board: `clip` is the axis (`true`: vertical) and
+    /// the board's far edge along it. What is round or lies across the motion
+    /// shrinks as it nears an edge, reaching at most [`SPILL`] past it.
+    fn piece(&self, t: &Theme, c: &mut Canvas, i: usize, fx: f32, fy: f32, clip: Option<(bool, f32)>) {
+        let m = self.cm[i];
+        let colour = self.colour(i, t);
+        let (cx, cy) = (fx + 0.5, fy + 0.5);
+        // How far from a point something may reach along the motion.
+        let room = |x: f32, y: f32| {
+            clip.map_or(f32::INFINITY, |(vert, far)| {
+                let at = if vert { y } else { x };
+                (at - 1.0).min(far - at) + SPILL
+            })
+        };
+        let cut = |x: f32, y: f32| match clip {
+            Some((false, far)) => (x.clamp(1.0, far), y),
+            Some((true, far)) => (x, y.clamp(1.0, far)),
+            None => (x, y),
+        };
+        for (d, (ex, ey)) in [(fx + 1.0, cy), (cx, fy + 1.0), (fx, cy), (cx, fy)].into_iter().enumerate() {
+            if m >> d & 1 == 1 {
+                let ((ax, ay), (bx, by)) = (cut(cx, cy), cut(ex, ey));
+                let across = clip.is_some_and(|(vert, _)| (d % 2 == 1) != vert);
+                let width = if across { 0.2f32.min(2.0 * room(cx, cy)) } else { 0.2 };
+                if (ax, ay) != (bx, by) && width > 0.0 {
+                    c.line(ax, ay, bx, by, width, colour);
+                }
+            }
+        }
+        let r = room(cx, cy);
+        if r > 0.0 {
+            c.disc(cx, cy, r.min(if m.count_ones() == 1 { 0.19 } else { 0.12 }), colour);
+            if i == self.src_pos {
+                let half = r.min(0.17);
+                c.rect(cx - half, cy - half, 2.0 * half, 2.0 * half, t.ink);
+            }
+        }
+        // Loose ends: connections that meet nothing.
+        for (d, (dx, dy)) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].into_iter().enumerate() {
+            let (px, py) = (cx + dx * 0.38, cy + dy * 0.38);
+            let r = room(px, py).min(0.08);
+            if m >> d & 1 == 1 && r > 0.0 && edge(self.w, self.h, self.wrap, &self.cm, i, d) == 1 {
+                c.disc(px, py, r, t.err);
             }
         }
     }
@@ -710,6 +811,34 @@ mod tests {
             g.apply(inv);
         }
         assert_eq!((g.cur.clone(), g.moves), (before, 0));
+    }
+
+    #[test]
+    fn a_shift_slides_its_line_and_wraps_inside_the_board() {
+        let mut g = load("slidepipes", &desc("w=4,h=3", "anim")).unwrap();
+        let shot = |g: &dyn Game, t: Option<f32>| {
+            let (w, h) = g.size();
+            let v = View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 40.0 };
+            let mut c = Canvas::default();
+            match t {
+                Some(t) => g.draw_anim(&v, &Theme::LIGHT, &mut c, t),
+                None => g.draw(&v, &Theme::LIGHT, &mut c),
+            }
+            c.cmds
+        };
+        assert_eq!(g.anim_ms(), 0);
+        // The arrow right of the top row.
+        click(&mut *g, 5.5, 1.5, Button::Left);
+        for undo in [false, true] {
+            if undo {
+                assert!(g.undo());
+            }
+            assert_eq!(g.anim_ms(), SLIDE_MS);
+            assert_ne!(shot(&*g, Some(0.5)), shot(&*g, None));
+            assert_eq!(shot(&*g, Some(1.0)), shot(&*g, None));
+        }
+        assert!(g.solve());
+        assert_eq!(g.anim_ms(), 0);
     }
 
     #[test]
