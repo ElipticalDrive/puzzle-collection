@@ -61,6 +61,7 @@ had. Puzzles are listed under the common name of their genre.
 - Star Battle
 - Sudoku (any box shape up to 8×8 boxes, two difficulties)
 - Suguru
+- Tapa (three levels, clues of one to four numbers)
 - Tents
 - Thermometers
 - Tower of Hanoi

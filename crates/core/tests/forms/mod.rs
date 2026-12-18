@@ -62,6 +62,7 @@ slither: {line,cross,clear} {above,below,left of,right of} A | 9999999 {lines dr
 starbattle: A {star,dot,cleared}
 sudoku: r64c64 = 64 | r64c64 cleared | r64c64 note 64
 suguru: A = 9 | A cleared
+tapa: A {shaded,dot,cleared}
 tents: A {tent,grass,cleared}
 thermometers: A marks cleared | A empty above 2999 | A filled to 3000
 tracks: {track,cross,clear} A-{B,C} | A {has track,no track,cleared} | 9999999 edges changed

@@ -59,6 +59,7 @@ pub mod slither;
 pub mod starbattle;
 pub mod sudoku;
 pub mod suguru;
+pub mod tapa;
 pub mod tents;
 pub mod thermometers;
 pub mod tracks;
@@ -129,6 +130,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &starbattle::StarBattle,
         &sudoku::Sudoku,
         &suguru::Suguru,
+        &tapa::Tapa,
         &tents::Tents,
         &thermometers::Thermometers,
         &tracks::Tracks,
