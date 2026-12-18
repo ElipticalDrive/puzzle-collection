@@ -13,6 +13,7 @@
 //! Every step before the proof is linear in the number of cells. Winning is by
 //! the rules, so larger boards accept any valid arrangement.
 
+use crate::cursor::{Cursor, Keyed};
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
@@ -49,7 +50,7 @@ impl Puzzle for StarBattle {
     fn help(&self) -> &'static str {
         "Every row, column and outlined region needs the same number of stars, and no two stars may touch, \
          not even diagonally. Click a cell to place or remove a star; right-click or right-drag to dot cells \
-         that hold none. There is exactly one solution with one star up to \
+         that hold none. Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. There is exactly one solution with one star up to \
          18x18, two stars up to 12x12 and three stars up to 13x13; on other boards any arrangement that follows \
          the rules wins. A size under four times the stars per line lowers \
          the stars."
@@ -686,6 +687,7 @@ struct StarGame {
     touching: usize,
     /// What the current right drag paints.
     stroke: u8,
+    cursor: Cursor,
 }
 
 enum StarMove {
@@ -726,6 +728,7 @@ impl StarGame {
             wrong: 3 * n,
             touching: 0,
             stroke: EMPTY,
+            cursor: Cursor::new(n, n),
         }
     }
 
@@ -754,6 +757,27 @@ impl StarGame {
             self.wrong = self.wrong + (new != self.k) as usize - (old != self.k) as usize;
             self.count[u] = new as u16;
         }
+    }
+
+    fn click(&self, i: usize, button: Button) -> Act<StarMove> {
+        let to = match button {
+            Button::Left => {
+                if self.mark[i] == STAR {
+                    EMPTY
+                } else {
+                    STAR
+                }
+            }
+            Button::Right => {
+                if self.mark[i] == DOT {
+                    EMPTY
+                } else {
+                    DOT
+                }
+            }
+            Button::Middle => return Act::None,
+        };
+        Act::Move(StarMove::Set(i, to))
     }
 
     /// A star that breaks a rule.
@@ -791,16 +815,19 @@ impl Rules for StarGame {
         let n = self.n;
         match *input {
             Input::Down { x, y, button } => {
-                let Some(i) = cell_at(x, y, n, n) else { return Act::None };
-                match button {
-                    Button::Left => Act::Move(StarMove::Set(i, if self.mark[i] == STAR { EMPTY } else { STAR })),
-                    Button::Right => {
-                        self.stroke = if self.mark[i] == DOT { EMPTY } else { DOT };
-                        Act::Move(StarMove::Set(i, self.stroke))
-                    }
-                    Button::Middle => Act::None,
+                let cell = cell_at(x, y, n, n);
+                let hidden = self.cursor.pointer(cell);
+                let act = cell.map_or(Act::None, |i| self.click(i, button));
+                if let (Button::Right, &Act::Move(StarMove::Set(_, to))) = (button, &act) {
+                    self.stroke = to;
                 }
+                act.or_redraw(hidden)
             }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             Input::Drag { x, y, button: Button::Right } => match cell_at(x, y, n, n) {
                 // A drag never removes a star.
                 Some(i) if self.mark[i] != STAR && self.mark[i] != self.stroke => {
@@ -929,12 +956,15 @@ impl Rules for StarGame {
             }
         }
         c.frame(t, n, n);
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
 
     /// The rules, checked from scratch.
     fn check(n: usize, b: &Board) {
@@ -1043,6 +1073,26 @@ mod tests {
         assert!(game.solved());
         assert_eq!(game.status(), "20 of 20 stars");
         check(10, &b);
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("starbattle", "", "keys").unwrap();
+        let mut game = crate::load("starbattle", &desc).unwrap();
+        let mut r = Reader::new(&desc);
+        let (n, _) = (r.var().unwrap() as usize, r.var().unwrap());
+        for _ in 0..n * n {
+            r.var().unwrap();
+        }
+        let bits = r.take((n * n).div_ceil(8)).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for i in 0..n * n {
+            let star = bits[i / 8] >> (i % 8) & 1 != 0;
+            assert!(!game.solved() || !star);
+            press_at(&mut *game, n, &mut at, i, if star { key::ENTER } else { 'x' as u32 });
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

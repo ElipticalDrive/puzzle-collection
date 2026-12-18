@@ -324,6 +324,8 @@ const WITH_CURSOR: &[&str] = &[
     "akari",
     "binairo",
     "lights",
+    "starbattle",
+    "tents",
 ];
 
 /// The cursor is something to look at: it shows on a key, hides on a press,

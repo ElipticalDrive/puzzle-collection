@@ -16,6 +16,7 @@
 //! Winning is by the rules: counters of lines with the wrong number and of
 //! touching pairs, and, when they are zero, a matching of trees and tents.
 
+use crate::cursor::{Cursor, Keyed};
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, Tool, View, Writer,
@@ -55,7 +56,7 @@ impl Puzzle for Tents {
         "Left-click a cell to place or remove a tent; right-click marks grass (no tent), and dragging with the \
          right button paints grass. Every tree needs one tent directly beside it (not diagonally) and every tent \
          one tree, no two tents may touch even at a corner, and the numbers give the tents in each row and \
-         column. Up to 2400 cells there is exactly one solution; above that, any valid answer wins."
+         column. Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. Up to 2400 cells there is exactly one solution; above that, any valid answer wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -118,6 +119,7 @@ impl Puzzle for Tents {
             trees,
             paired: false,
             stroke: None,
+            cursor: Cursor::new(w, h).corner(M, M),
         };
         g.recount();
         Ok(Session::boxed(g))
@@ -508,6 +510,7 @@ struct TentsGame {
     paired: bool,
     /// The value a right-button drag paints.
     stroke: Option<u8>,
+    cursor: Cursor,
 }
 
 enum TentsMove {
@@ -597,8 +600,26 @@ impl TentsGame {
         true
     }
 
+    fn click(&self, i: usize, button: Button) -> Act<TentsMove> {
+        if self.tree[i] {
+            return Act::None;
+        }
+        let to = match button {
+            Button::Left => (self.st[i] != 1) as u8,
+            Button::Right => {
+                if self.st[i] == 2 {
+                    0
+                } else {
+                    2
+                }
+            }
+            Button::Middle => return Act::None,
+        };
+        Act::Move(TentsMove::Set(i as u32, to))
+    }
+
     fn cell(&self, x: f32, y: f32) -> Option<usize> {
-        cell_at(x - M, y - M, self.w, self.h).filter(|&i| !self.tree[i])
+        cell_at(x - M, y - M, self.w, self.h)
     }
 
     fn touching(&self, i: usize) -> bool {
@@ -618,20 +639,24 @@ impl Rules for TentsGame {
     fn input(&mut self, input: &Input) -> Act<TentsMove> {
         match *input {
             Input::Down { x, y, button } => {
-                self.stroke = None;
-                let Some(i) = self.cell(x, y) else { return Act::None };
-                match button {
-                    Button::Left => Act::Move(TentsMove::Set(i as u32, if self.st[i] == 1 { 0 } else { 1 })),
-                    Button::Right => {
-                        let to = if self.st[i] == 2 { 0 } else { 2 };
-                        self.stroke = Some(to);
-                        Act::Move(TentsMove::Set(i as u32, to))
-                    }
-                    Button::Middle => Act::None,
-                }
+                let cell = self.cell(x, y);
+                let hidden = self.cursor.pointer(cell);
+                let act = cell.map_or(Act::None, |i| self.click(i, button));
+                self.stroke = match act {
+                    Act::Move(TentsMove::Set(_, to)) if button == Button::Right => Some(to),
+                    _ => None,
+                };
+                act.or_redraw(hidden)
             }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             Input::Drag { x, y, button: Button::Right } => {
-                let (Some(to), Some(i)) = (self.stroke, self.cell(x, y)) else { return Act::None };
+                let (Some(to), Some(i)) = (self.stroke, self.cell(x, y).filter(|&i| !self.tree[i])) else {
+                    return Act::None;
+                };
                 if self.st[i] == if to == 0 { 2 } else { 0 } {
                     Act::Move(TentsMove::Set(i as u32, to))
                 } else {
@@ -798,6 +823,7 @@ impl Rules for TentsGame {
             }
         }
         self.frame(t, c);
+        self.cursor.draw(v, t, c);
     }
 }
 
@@ -815,6 +841,8 @@ impl TentsGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
 
     struct Board {
         w: usize,
@@ -995,6 +1023,19 @@ mod tests {
         assert!(!game.solved());
         click(&mut *game, i % b.w, i / b.w, Button::Left);
         assert!(game.solved());
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let (desc, b) = board("", "keys");
+        let mut game = crate::load("tents", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for i in (0..b.w * b.h).filter(|&i| !b.tree[i]) {
+            assert!(!game.solved() || !b.tent[i]);
+            press_at(&mut *game, b.w, &mut at, i, if b.tent[i] { key::ENTER } else { 'x' as u32 });
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
