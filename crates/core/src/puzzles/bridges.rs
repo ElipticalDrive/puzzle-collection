@@ -44,7 +44,7 @@ static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 4, MAX_SIDE as i64, 7),
     ParamSpec::int("h", "Height", 4, MAX_SIDE as i64, 7),
     ParamSpec::int("max", "Bridges per link", 1, 4, 2),
-    ParamSpec::int("islands", "Islands (% of cells)", 10, 40, 25),
+    ParamSpec::int("islands", "Islands (% of cells, up to)", 10, 40, 25),
 ];
 
 impl Puzzle for Bridges {
@@ -64,7 +64,9 @@ impl Puzzle for Bridges {
          Keys: the arrows move a frame; on an island W, A, S, D do a left click on the bridge going up, left, \
          down or right, Enter does as D and X as S. Each island needs exactly its number of bridges and all islands must \
          form one network. Any such network wins. Up to about 250 islands the puzzle is proved to have exactly \
-         one solution; larger boards are made from a random network and any valid answer wins. Islands turn \
+         one solution; larger boards are made from a random network and any valid answer wins. The islands \
+         setting is an upper limit: large boards reach about 31% of the cells, boards of up to about 250 islands \
+         often only about 20%. Islands turn \
          green when their number is met and red when it is exceeded."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -1254,6 +1256,22 @@ mod tests {
         let mut game = load("bridges", &d).unwrap();
         assert!(game.solve() && game.solved());
         eprintln!("1500x1000 took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn islands_setting_is_an_upper_limit() {
+        for (w, h) in [(7, 7), (15, 15), (25, 25), (50, 40), (200, 100)] {
+            for percent in [25, 30, 40] {
+                let (lay, _) = make(&format!("w={w},h={h},islands={percent}"), "limit");
+                let (got, asked) = (lay.cells.len(), w * h * percent / 100);
+                assert!(got <= asked, "{w}x{h} {percent}%: {got} islands");
+                // Boards too large to prove give what is asked, as far as it goes.
+                if asked > UNIQUE_LIMIT {
+                    assert!(got * 100 >= (w * h * percent.min(30)), "{w}x{h} {percent}%: {got} islands");
+                    assert!(got * 100 <= w * h * 34, "{w}x{h} {percent}%: {got} islands");
+                }
+            }
+        }
     }
 
     #[test]
