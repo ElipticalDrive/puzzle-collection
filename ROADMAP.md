@@ -81,5 +81,4 @@ tree, a mobile layout, a tile atlas for the tile puzzles. Then more puzzles.
 - Multi-threaded generation in the browser (the server already sends the
   cross-origin isolation headers this needs).
 - Per-puzzle difficulty grading shared between generators.
-- Keyboard cursor for every grid puzzle.
 - A menu grouped by kind, with search, now that the list is long.
