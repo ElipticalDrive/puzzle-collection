@@ -69,6 +69,13 @@ The popup lists the colours of the tools and of the whole board: a board too
 large to draw at once is gone through in slices while the popup is open. The
 choice lasts while the same kind of puzzle is on screen.
 
+In the same popup the player can give each listed colour one of their own, by
+palette index and theme, for all puzzles (localStorage `efpc.colours`). The page
+paints it in place of the engine's value. A tint of it made over the theme's
+`cell` or `given` colour is made anew with the same share of the new colour
+(`retint` in `web/paint.js` finds the fraction from the value); any other mixture is
+shifted by the whole change. Grey wins over a chosen colour while on.
+
 A puzzle may also draw its last move part of the way done
 (`Rules::draw_anim`), from the few numbers `apply` kept about it. The page
 notices a move by the session's `epoch`, runs frames for `anim_ms`

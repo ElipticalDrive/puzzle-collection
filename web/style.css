@@ -290,10 +290,13 @@ main {
   box-shadow: 0 0.5rem 1.8rem rgb(0 0 0 / 0.28);
 }
 #colour-note { margin: 0 0 0.5rem; color: var(--ink-soft); font-size: 0.9rem; }
-#swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(2.1rem, 1fr)); gap: 0.35rem; }
-#swatches button { padding: 0; color: #16171a; border-color: rgb(0 0 0 / 0.25); font-weight: 600; font-variant-numeric: tabular-nums; }
-#swatches button:hover { filter: brightness(1.06); }
-#swatches button[aria-pressed="false"] { text-decoration: line-through 2px; opacity: 0.75; border-style: dashed; border-color: var(--ink); }
+#swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(7.5rem, 1fr)); gap: 0.35rem 0.8rem; }
+#swatches > div { display: flex; gap: 0.2rem; }
+#swatches input { flex: none; width: 2.4rem; height: auto; padding: 0.15rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); cursor: pointer; }
+#swatches button { flex: none; width: 2rem; padding: 0; }
+#swatches button.show { flex: 1; border-color: rgb(0 0 0 / 0.25); font-weight: 600; font-variant-numeric: tabular-nums; }
+#swatches button.show:hover { filter: brightness(1.06); }
+#swatches button.show[aria-pressed="false"] { text-decoration: line-through 2px; opacity: 0.75; border-style: dashed; border-color: var(--ink); }
 #colour-all { margin-top: 0.6rem; }
 
 /* The undo tree: a popover under its button; web/history.js makes the rows. */
