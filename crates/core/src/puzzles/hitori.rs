@@ -52,7 +52,8 @@ impl Puzzle for Hitori {
         "Click a cell to black it out or to clear it; right-click circles a cell you know stays white. \
          Drag to repeat the action across cells. Every row and column may show each number only once among \
          the white cells, black cells may not touch by a side, and all white cells must form one connected \
-         area. Repeats and touching blacks are shown in red. Up to 700,000 cells (1000×700) the answer is unique (every \
+         area. Red marks a mistake: touching blacks, or two circled cells with the same number in a row or \
+         column. Up to 700,000 cells (1000×700) the answer is unique (every \
          black cell hides a repeat); on larger boards any valid answer wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -92,23 +93,7 @@ impl Puzzle for Hitori {
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
         let (w, h, vals, sol) = decode(desc)?;
-        let n = w.max(h);
-        let mut game = HitoriGame {
-            w,
-            h,
-            n,
-            vals,
-            sol,
-            st: vec![0; w * h],
-            rowc: vec![0; h * (n + 1)],
-            colc: vec![0; w * (n + 1)],
-            touch: 0,
-            dups: 0,
-            nwhite: 0,
-            connected: false,
-            stroke: 0,
-        };
-        game.recount();
+        let mut game = HitoriGame::new(w, h, vals, sol);
         // The stored answer must really win, or "Solve" would lie.
         let back = game.apply(game.solve_move());
         if !game.solved() {
@@ -533,6 +518,9 @@ struct HitoriGame {
     /// Number of non-black cells with each number, per row and per column.
     rowc: Vec<u16>,
     colc: Vec<u16>,
+    /// The same for the circled cells alone: two of them are a mistake.
+    rowk: Vec<u16>,
+    colk: Vec<u16>,
     /// Pairs of side-adjacent black cells.
     touch: usize,
     /// Surplus white cells per (line, number), summed.
@@ -550,9 +538,34 @@ enum HitoriMove {
 }
 
 impl HitoriGame {
+    fn new(w: usize, h: usize, vals: Vec<u16>, sol: Vec<bool>) -> Self {
+        let n = w.max(h);
+        let mut game = HitoriGame {
+            w,
+            h,
+            n,
+            vals,
+            sol,
+            st: vec![0; w * h],
+            rowc: vec![0; h * (n + 1)],
+            colc: vec![0; w * (n + 1)],
+            rowk: vec![0; h * (n + 1)],
+            colk: vec![0; w * (n + 1)],
+            touch: 0,
+            dups: 0,
+            nwhite: 0,
+            connected: false,
+            stroke: 0,
+        };
+        game.recount();
+        game
+    }
+
     fn recount(&mut self) {
         self.rowc.fill(0);
         self.colc.fill(0);
+        self.rowk.fill(0);
+        self.colk.fill(0);
         self.touch = 0;
         self.dups = 0;
         self.nwhite = 0;
@@ -575,6 +588,10 @@ impl HitoriGame {
                 if self.colc[c] > 1 {
                     self.dups += 1;
                 }
+                if self.st[i] == 2 {
+                    self.rowk[r] += 1;
+                    self.colk[c] += 1;
+                }
             }
         }
         self.refresh();
@@ -592,8 +609,17 @@ impl HitoriGame {
 
     fn set(&mut self, i: usize, new: u8) {
         let old = self.st[i];
+        let (r, c) = self.slots(i);
+        if (old == 2) != (new == 2) {
+            if new == 2 {
+                self.rowk[r] += 1;
+                self.colk[c] += 1;
+            } else {
+                self.rowk[r] -= 1;
+                self.colk[c] -= 1;
+            }
+        }
         if (old == 1) != (new == 1) {
-            let (r, c) = self.slots(i);
             if new == 1 {
                 self.touch += self.black_nb(i);
                 self.nwhite -= 1;
@@ -651,18 +677,26 @@ impl HitoriGame {
         }
     }
 
-    fn is_dup(&self, i: usize) -> bool {
-        let (r, c) = self.slots(i);
-        self.rowc[r] > 1 || self.colc[c] > 1
+    /// A mistake the player made: a black cell beside a black one, or a
+    /// circled cell whose number another circled cell of its line shows. The
+    /// repeats the puzzle starts with are not mistakes.
+    fn wrong(&self, i: usize) -> bool {
+        match self.st[i] {
+            1 => self.black_nb(i) > 0,
+            2 => {
+                let (r, c) = self.slots(i);
+                self.rowk[r] > 1 || self.colk[c] > 1
+            }
+            _ => false,
+        }
     }
 
     fn fill(&self, i: usize, t: &Theme) -> u32 {
-        if self.st[i] == 1 {
-            if self.black_nb(i) > 0 { t.err } else { t.ink }
-        } else if self.is_dup(i) {
-            t.err_bg
-        } else {
-            t.cell
+        match (self.st[i] == 1, self.wrong(i)) {
+            (true, true) => t.err,
+            (true, false) => t.ink,
+            (false, true) => t.err_bg,
+            (false, false) => t.cell,
         }
     }
 }
@@ -757,15 +791,14 @@ impl Rules for HitoriGame {
                         let i = y * w + x;
                         let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
                         if self.st[i] == 2 {
-                            c.ring(cx, cy, 0.4, 0.06, t.accent);
+                            c.ring(cx, cy, 0.4, 0.06, if self.wrong(i) { t.err } else { t.accent });
                         }
                         if v.scale >= 9.0 {
-                            let colour = if self.st[i] == 1 {
-                                if self.black_nb(i) > 0 { t.err_bg } else { t.ink_soft }
-                            } else if self.is_dup(i) {
-                                t.err
-                            } else {
-                                t.ink
+                            let colour = match (self.st[i] == 1, self.wrong(i)) {
+                                (true, true) => t.err_bg,
+                                (true, false) => t.ink_soft,
+                                (false, true) => t.err,
+                                (false, false) => t.ink,
                             };
                             let size = match self.vals[i] {
                                 0..=99 => 0.6,
@@ -937,6 +970,70 @@ mod tests {
         game.input(&Input::Up { x: 2.5, y: 2.5, button: Button::Right });
         assert!(game.can_undo());
         assert_eq!(before, game.status());
+    }
+
+    /// A 3x3 Latin square but for the two 1s of the top row.
+    fn small() -> HitoriGame {
+        HitoriGame::new(3, 3, vec![1, 2, 1, 2, 3, 1, 3, 1, 2], vec![false; 9])
+    }
+
+    fn click(game: &mut HitoriGame, i: usize, button: Button) {
+        let (x, y) = ((i % game.w) as f32 + 0.5, (i / game.w) as f32 + 0.5);
+        if let Act::Move(mv) = Rules::input(game, &Input::Down { x, y, button }) {
+            game.apply(mv);
+        }
+    }
+
+    fn red(game: &HitoriGame) -> Vec<usize> {
+        let t = &Theme::LIGHT;
+        (0..game.st.len()).filter(|&i| [t.err, t.err_bg].contains(&game.fill(i, t))).collect()
+    }
+
+    #[test]
+    fn nothing_is_red_at_the_start() {
+        assert_eq!(red(&small()), Vec::<usize>::new());
+        for seed in ["a", "b", "c"] {
+            let (w, h, vals, sol) = sample(6, 6, seed);
+            let game = HitoriGame::new(w, h, vals, sol);
+            assert!(game.dups > 0);
+            assert_eq!(red(&game), Vec::<usize>::new());
+        }
+    }
+
+    #[test]
+    fn touching_blacks_are_red() {
+        let mut game = small();
+        click(&mut game, 4, Button::Left);
+        assert!(red(&game).is_empty());
+        click(&mut game, 5, Button::Left);
+        assert_eq!(red(&game), [4, 5]);
+        click(&mut game, 5, Button::Left);
+        assert!(red(&game).is_empty());
+    }
+
+    #[test]
+    fn repeated_circles_are_red() {
+        let mut game = small();
+        click(&mut game, 0, Button::Right);
+        assert!(red(&game).is_empty(), "one circle beside a plain repeat");
+        click(&mut game, 2, Button::Right);
+        assert_eq!(red(&game), [0, 2], "row");
+        click(&mut game, 5, Button::Right);
+        assert_eq!(red(&game), [0, 2, 5], "row and column");
+        // Blackening one of them takes its circle along.
+        click(&mut game, 2, Button::Left);
+        assert!(red(&game).is_empty());
+        let back = game.apply(HitoriMove::Set(2, 2));
+        assert_eq!(red(&game), [0, 2, 5]);
+        game.apply(back);
+        assert!(red(&game).is_empty());
+        // Whole-board moves recount the circles.
+        let mut st = vec![0; 9];
+        (st[0], st[2]) = (2, 2);
+        let back = game.apply(HitoriMove::All(st));
+        assert_eq!(red(&game), [0, 2]);
+        game.apply(back);
+        assert!(red(&game).is_empty());
     }
 
     #[test]
