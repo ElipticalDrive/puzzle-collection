@@ -27,7 +27,7 @@ use std::cell::Cell;
 
 pub struct Fillomino;
 
-const MAX_SIDE: usize = 1500;
+const MAX_SIDE: usize = 2000;
 /// Up to this many cells the numbers are pruned with the solver.
 const PRUNE_LIMIT: usize = 400;
 /// Up to this many cells the solver may also search.

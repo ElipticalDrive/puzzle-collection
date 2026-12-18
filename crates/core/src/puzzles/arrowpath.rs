@@ -40,7 +40,7 @@ use crate::{
 
 pub struct ArrowPath;
 
-const MAX_SIDE: usize = 1000;
+const MAX_SIDE: usize = 2000;
 /// Sides up to this length are walked in one piece.
 const SINGLE_SIDE: usize = 64;
 /// The side of a block on boards that are cut into blocks.

@@ -28,6 +28,9 @@ const SOLVE_LIMIT: usize = 2500;
 const ATTEMPTS: usize = 40;
 /// Total solver work allowed while removing numbers.
 const WORK_CAP: u64 = 80_000_000;
+/// Solver work after which no further layout is tried for a provable one; only
+/// long thin boards get near it.
+const ATTEMPT_WORK: u64 = 10_000_000_000;
 
 static SPEC: [ParamSpec; 3] = [
     ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7),
@@ -53,7 +56,7 @@ impl Puzzle for Akari {
         "Left-click a white cell to place or remove a lamp; right-click to mark or unmark a cell as having no lamp. \
          A lamp lights its row and column up to the next black cell. Lamps may not light each other (they turn red), \
          and a numbered black cell needs exactly that many lamps among its four neighbours. \
-         Up to about 2500 cells the solution is unique and can be deduced; larger boards keep every number \
+         Up to about 2500 cells the solution is unique and can be deduced (not always on very narrow boards); larger boards keep every number \
          and any valid arrangement wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -117,6 +120,9 @@ impl Puzzle for Akari {
                 return Ok(encode(w, h, true, &kind, &lamp));
             }
             last = Some((kind, lamp));
+            if work > ATTEMPT_WORK {
+                break;
+            }
         }
         let (kind, lamp) = last.expect("at least one attempt");
         Ok(encode(w, h, false, &kind, &lamp))

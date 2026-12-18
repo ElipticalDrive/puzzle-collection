@@ -27,7 +27,7 @@ use std::collections::{BinaryHeap, HashMap};
 
 pub struct Cube;
 
-const MAX_SIDE: usize = 200;
+const MAX_SIDE: usize = 2000;
 /// Most faces of any solid (the icosahedron).
 const MAXF: usize = 20;
 /// Boards of at most this many squares are proved solvable by search.

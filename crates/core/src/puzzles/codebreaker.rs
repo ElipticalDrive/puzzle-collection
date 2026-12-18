@@ -21,8 +21,8 @@ const ON_COLOUR: u32 = 0x1B1C1F;
 
 static SPEC: [ParamSpec; 5] = [
     ParamSpec::int("colours", "Colours", 2, 12, 6),
-    ParamSpec::int("pegs", "Pegs", 2, 12, 4),
-    ParamSpec::int("guesses", "Guesses", 4, 50, 10),
+    ParamSpec::int("pegs", "Pegs", 2, 20, 4),
+    ParamSpec::int("guesses", "Guesses", 4, 100, 10),
     ParamSpec::choice("dup", "Repeated colours", &["on", "off"], 0),
     ParamSpec::choice("blank", "Empty holes in a guess", &["off", "on"], 0),
 ];
@@ -77,8 +77,8 @@ impl Puzzle for CodeBreaker {
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
         let mut r = Reader::new(desc);
         let c = r.range(2, 12)?;
-        let n = r.range(2, 12)?;
-        let g = r.range(4, 50)?;
+        let n = r.range(2, 20)?;
+        let g = r.range(4, 100)?;
         let blank = r.range(0, 1)? == 1;
         r.range(0, 1 << 16)?;
         let code = r.take(n)?.to_vec();

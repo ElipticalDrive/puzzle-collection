@@ -26,7 +26,7 @@ use crate::{
 
 pub struct Bridges;
 
-const MAX_SIDE: usize = 1500;
+const MAX_SIDE: usize = 2000;
 const NONE: u32 = u32::MAX;
 /// Up to this many islands the generator proves the solution unique.
 const UNIQUE_LIMIT: usize = 250;

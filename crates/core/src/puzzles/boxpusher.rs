@@ -25,8 +25,8 @@ use crate::{
 pub struct BoxPusher;
 
 const MIN_SIDE: usize = 5;
-const MAX_SIDE: usize = 200;
-const MAX_BOXES: usize = 400;
+const MAX_SIDE: usize = 1000;
+const MAX_BOXES: usize = 2000;
 /// Longest stored solution `load` accepts.
 const MAX_MOVES: usize = 1 << 24;
 /// At least this many squares inside the border for each box.
@@ -47,7 +47,7 @@ static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", MIN_SIDE as i64, MAX_SIDE as i64, 8),
     ParamSpec::int("h", "Height", MIN_SIDE as i64, MAX_SIDE as i64, 8),
     ParamSpec::int("boxes", "Boxes", 1, MAX_BOXES as i64, 3),
-    ParamSpec::int("depth", "Pushes per box", 4, 200, 20),
+    ParamSpec::int("depth", "Pushes per box", 4, 1000, 20),
 ];
 
 impl Puzzle for BoxPusher {

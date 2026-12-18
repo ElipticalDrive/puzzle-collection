@@ -24,7 +24,7 @@ use crate::{
 pub struct Battleships;
 
 const MIN_SIDE: usize = 5;
-const MAX_SIDE: usize = 1000;
+const MAX_SIDE: usize = 2000;
 const MAX_LEN: usize = 8;
 /// Boards of at most this many cells are proven to have one solution.
 const PROOF_LIMIT: usize = 750;

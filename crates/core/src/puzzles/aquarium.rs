@@ -24,7 +24,7 @@ use crate::{
 
 pub struct Aquarium;
 
-const MAX_SIDE: usize = 1000;
+const MAX_SIDE: usize = 2000;
 /// Boards up to this many cells, with no side over [`PROVE_SIDE`], have
 /// exactly one solution.
 const PROVE_CELLS: usize = 400;

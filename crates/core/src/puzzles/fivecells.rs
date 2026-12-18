@@ -30,8 +30,8 @@ use crate::{
 
 pub struct FiveCells;
 
-const MAX_SIDE: usize = 1000;
-const MAX_K: usize = 10;
+const MAX_SIDE: usize = 2000;
+const MAX_K: usize = 20;
 /// Up to this many cells the numbers are pruned and the solution proven unique.
 const PRUNE_LIMIT: usize = 600;
 /// Above [`PRUNE_LIMIT`], the share of numbers shown.

@@ -386,7 +386,8 @@ impl St {
         while uniq != 0 {
             let bit = uniq & uniq.wrapping_neg();
             uniq &= uniq - 1;
-            let j = (0..n).map(at).find(|&j| self.cand[j] & bit != 0).unwrap();
+            // None: a cell just set was the only place for two digits.
+            let Some(j) = (0..n).map(at).find(|&j| self.cand[j] & bit != 0) else { return false };
             if !self.set(ctx, j, self.cand[j] & bit) {
                 return false;
             }
