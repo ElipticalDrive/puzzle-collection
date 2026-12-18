@@ -28,7 +28,7 @@
 //!
 //! `dx` and `dy` are zigzag `var`s: steps from the pointer's last position.
 
-use crate::{Button, Game, Input, Reader, Writer, find, load, normalize};
+use crate::{Button, Game, Input, Params, Reader, Writer, find, load, normalize};
 
 /// The first byte of a save. Raise it when the layout changes.
 pub const VERSION: u8 = 1;
@@ -101,7 +101,9 @@ impl Play {
     pub fn new(id: &str, params: &str, seed: &str, desc: &[u8]) -> Result<Play, String> {
         let params = normalize(id, params)?;
         let game = load(id, desc)?;
-        let mark = hash(&[id.as_bytes(), b"/", params.as_bytes(), b"/", seed.as_bytes(), b"/", desc]);
+        let puzzle = find(id).ok_or("unknown puzzle")?;
+        let stable = Params::parse(puzzle.params(), &params)?.stable();
+        let mark = hash(&[id.as_bytes(), b"/", stable.as_bytes(), b"/", seed.as_bytes(), b"/", desc]);
         Ok(Play {
             game,
             id: id.into(),
