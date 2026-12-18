@@ -58,6 +58,7 @@ impl Recipe {
 
 /// One recipe a puzzle, sorted by id. The seeds and crops were chosen by eye; a crop of about
 /// two cells, clue margin included, makes digits some 8 to 9 px high at the chooser's 40 px.
+/// Puzzles that two cells would not tell apart show three, for borders, boxes and marks.
 #[rustfmt::skip]
 pub const RECIPES: &[Recipe] = &[
     board("akari", FINDING, "w=5,h=5,black=20", "a", "solve").crop(0.9, 1.9, 2.2, 2.2),
@@ -71,7 +72,7 @@ pub const RECIPES: &[Recipe] = &[
     board("codebreaker", FINDING, "colours=6,pegs=4,guesses=6,dup=on,blank=off", "b", "1234 enter 2156 enter 6123 enter 4415 enter").crop(0.0, 0.0, 3.0, 3.0),
     board("cube", MOVING, "solid=cube,w=3,h=3", "j", "down left"),
     board("dominosa", DIVIDING, "n=2,diff=easy", "h", "solve").crop(0.0, 0.0, 2.0, 2.0),
-    board("fillomino", NUMBERS, "w=4,h=4", "k", "solve").crop(0.0, 0.0, 2.0, 2.0),
+    board("fillomino", NUMBERS, "w=4,h=4", "k", "solve").crop(0.0, 0.0, 3.0, 3.0),
     board("fivecells", DIVIDING, "w=4,h=4,k=4", "b", "solve").crop(1.0, 2.0, 2.0, 2.0),
     board("flood", MOVING, "w=5,h=5,c=4,slack=0", "a", ""),
     board("futoshiki", NUMBERS, "n=3,diff=easy,mode=inequality", "a", "solve").crop(0.0, 0.0, 1.8, 1.8),
@@ -81,7 +82,7 @@ pub const RECIPES: &[Recipe] = &[
     board("hanoi", MOVING, "discs=5,pegs=3,start=tower", "a", "click:2:3 click:6:3").crop(0.0, 0.5, 8.0, 6.5),
     board("haunted", FINDING, "w=3,h=3,mirrors=30,diff=easy", "a", "solve").crop(1.0, 0.1, 2.0, 2.0),
     board("heyawake", SHADING, "w=4,h=4", "s", "click:3.5:3.5 click:1.5:2.5").crop(1.7, 1.7, 2.3, 2.3),
-    board("hitori", SHADING, "w=4,h=4", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
+    board("hitori", SHADING, "w=4,h=4", "a", "click:0.5:0.5 click:2.5:1.5 click:0.5:2.5 right:1.5:0.5 right:1.5:1.5").crop(0.0, 0.0, 3.0, 3.0),
     board("kakurasu", SHADING, "w=3,h=3", "a", "solve").crop(2.9, 2.9, 2.0, 2.0),
     board("kakuro", NUMBERS, "w=4,h=4,diff=easy", "a", "solve").crop(1.0, 1.0, 2.0, 2.0),
     board("killer", NUMBERS, "bw=2,bh=2,diff=easy", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
@@ -102,7 +103,7 @@ pub const RECIPES: &[Recipe] = &[
     board("pegs", MOVING, "w=7,h=7,board=cross", "a", ""),
     board("pipes", MOVING, "w=4,h=4,wrap=off,unique=off", "a", "solve"),
     board("raydeduction", FINDING, "w=4,h=4,balls=3,range=0", "h", "click:0.5:2.5 click:2.5:0.5 click:5.5:3.5 click:3.5:5.5 solve").crop(0.0, 0.0, 3.0, 3.0),
-    board("ripple", NUMBERS, "w=5,h=5,k=5", "j", "").crop(2.9, 0.0, 2.0, 2.0),
+    board("ripple", NUMBERS, "w=5,h=5,k=5", "j", "").crop(2.0, 0.0, 3.0, 3.0),
     board("rowshift", MOVING, "w=3,h=3,moves=0", "a", "").crop(0.0, 0.0, 2.0, 2.0),
     board("samegame", MOVING, "w=5,h=5,c=3,soluble=on", "a", ""),
     board("shikaku", DIVIDING, "w=4,h=4", "a", "solve").crop(1.0, 0.0, 2.0, 2.0),
@@ -113,8 +114,8 @@ pub const RECIPES: &[Recipe] = &[
     board("slidingblocks", MOVING, "w=5,h=5,style=lanes,moves=6", "a", ""),
     board("slither", PATHS, "w=4,h=4", "c", "solve").crop(0.0, 2.0, 2.0, 2.0),
     board("starbattle", FINDING, "n=5,k=1", "a", "solve"),
-    board("sudoku", NUMBERS, "bw=3,bh=3,diff=easy", "e", "solve").crop(2.0, 2.0, 2.0, 2.0),
-    board("suguru", NUMBERS, "w=3,h=3,k=5", "i", "solve").crop(0.0, 0.0, 2.0, 2.0),
+    board("sudoku", NUMBERS, "bw=3,bh=3,diff=easy", "e", "solve").crop(2.0, 2.0, 3.0, 3.0),
+    board("suguru", NUMBERS, "w=4,h=4,k=5", "i", "solve").crop(0.0, 0.0, 3.0, 3.0),
     board("tents", FINDING, "w=4,h=4,diff=easy", "j", "solve").crop(0.0, 1.9, 2.0, 2.0),
     board("thermometers", SHADING, "w=4,h=4,bent=off", "a", "solve").crop(2.9, 0.1, 2.0, 2.0),
     board("tracks", PATHS, "w=4,h=4,diff=easy", "b", "solve").crop(0.85, 0.95, 4.2, 4.2),
