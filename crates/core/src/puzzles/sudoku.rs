@@ -7,11 +7,15 @@
 //! 1. A full grid from a shifted pattern, shuffled by permuting rows within
 //!    bands, bands, columns within stacks, stacks and digits.
 //! 2. Every cell in random order loses its clue if the puzzle can still be
-//!    solved at the chosen difficulty. Easy means by naked and hidden
-//!    singles alone, which also proves the solution unique. Hard also
-//!    accepts a puzzle that backtracking proves unique (up to 16×16, with a
-//!    node budget; over budget counts as not unique). Larger boards use the
-//!    easy rule for both.
+//!    solved at the chosen difficulty.
+//!    Easy means by naked and hidden singles alone, which also proves the
+//!    solution unique; it stops at a clue target (38 of 81 on 9×9) and leaves
+//!    every box a third of its side in clues.
+//!    Hard digs as far as it can, also accepting a puzzle that backtracking
+//!    proves unique (up to 16×16, with a node budget; over budget counts as
+//!    not unique). A board that singles still solve is thrown away and another
+//!    dug; after a bounded number of those, the one with the fewest clues is
+//!    kept. Larger boards accept singles only, so hard is just the minimum.
 
 use crate::game::cell_at;
 use crate::{
@@ -25,6 +29,9 @@ const MAX_BOX: usize = 8;
 const SEARCH_LIMIT: usize = 16;
 /// Search nodes one uniqueness check may spend.
 const NODE_BUDGET: usize = 20000;
+/// Boards a hard puzzle may dig in search of one that singles do not solve,
+/// up to 9×9 and above.
+const ATTEMPTS: [usize; 2] = [40, 4];
 /// Smallest scale (pixels per cell) at which digits are drawn.
 const TEXT_SCALE: f32 = 10.0;
 /// Smallest pencil mark text height in pixels.
@@ -51,8 +58,11 @@ impl Puzzle for Sudoku {
         "Pick a digit in the toolbar (or press its key, 1-9; 0 erases), then click an empty cell to place it; \
          click a cell holding that digit again to clear it. Right-click an empty cell to toggle a pencil mark \
          of the chosen digit. Click a given cell to choose its digit. Clashing digits turn red. Every puzzle \
-         has exactly one solution; hard ones may need guessing, and boards above 16x16 are always solvable by \
-         single-candidate logic."
+         has exactly one solution. Easy ones start with many clues and need only singles: a cell with one \
+         possible digit, or a digit with one possible cell in a row, column or box. Hard ones keep no clue they \
+         can do without and need more than singles: comparing candidates, or trying a digit and following it. \
+         A small board that cannot be that hard gets as few clues as were found, and above 16x16 hard boards \
+         have fewer clues but still need only singles."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -71,8 +81,7 @@ impl Puzzle for Sudoku {
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (bw, bh, hard) = (p.usize("bw"), p.usize("bh"), p.get("diff") == 1);
-        let sol = full_grid(bw, bh, rng);
-        let clue = dig(&Solver::new(bw, bh), &sol, hard, rng);
+        let (sol, clue) = make(bw, bh, hard, rng);
         let mut out = Writer::new();
         out.var(bw as u64);
         out.var(bh as u64);
@@ -331,28 +340,79 @@ impl<'a> Grid<'a> {
     }
 }
 
-/// Whether the puzzle with these clues is acceptable at the difficulty.
-fn acceptable(s: &Solver, sol: &[u8], clue: &[bool], hard: bool) -> bool {
+/// The puzzle with these clues after singles, and whether that solved it.
+fn singles<'a>(s: &'a Solver, sol: &[u8], clue: &[bool]) -> (Grid<'a>, bool) {
     let vals = sol.iter().zip(clue).map(|(&v, &g)| if g { v } else { 0 }).collect();
     let mut g = Grid::new(s, vals);
-    if g.logic() {
-        return true;
-    }
-    hard && s.n <= SEARCH_LIMIT && g.count(NODE_BUDGET) == Some(1)
+    let solved = g.logic();
+    (g, solved)
 }
 
-/// Remove clues, in random order, for as long as the puzzle stays acceptable.
+/// Whether the puzzle with these clues is acceptable at the difficulty.
+fn acceptable(s: &Solver, sol: &[u8], clue: &[bool], hard: bool) -> bool {
+    let (g, solved) = singles(s, sol, clue);
+    solved || hard && s.n <= SEARCH_LIMIT && g.count(NODE_BUDGET) == Some(1)
+}
+
+/// Clues an easy puzzle stops at: 38 of 81, a little more on larger boards,
+/// which cannot be dug as far.
+fn easy_clues(n: usize) -> usize {
+    let share = 0.47 + 0.004 * n.saturating_sub(9) as f64;
+    ((n * n) as f64 * share).round() as usize
+}
+
+/// Remove clues, in random order, for as long as the puzzle stays acceptable;
+/// an easy one also stops at its clue target and keeps its boxes filled.
 fn dig(s: &Solver, sol: &[u8], hard: bool, rng: &mut Rng) -> Vec<bool> {
+    let n = s.n;
     let mut clue = vec![true; sol.len()];
     let mut order: Vec<usize> = (0..sol.len()).collect();
     rng.shuffle(&mut order);
+    let (target, keep) = if hard { (0, 0) } else { (easy_clues(n), (n / 3).max(1)) };
+    let mut left = sol.len();
+    // Clues per box (units are numbered rows, columns, boxes).
+    let mut boxes = vec![n; n];
     for i in order {
+        if left <= target {
+            break;
+        }
+        let b = s.units[i][2] as usize - 2 * n;
+        if boxes[b] <= keep {
+            continue;
+        }
         clue[i] = false;
-        if !acceptable(s, sol, &clue, hard) {
+        if acceptable(s, sol, &clue, hard) {
+            left -= 1;
+            boxes[b] -= 1;
+        } else {
             clue[i] = true;
         }
     }
     clue
+}
+
+/// A full grid and which of its cells are given.
+fn make(bw: usize, bh: usize, hard: bool, rng: &mut Rng) -> (Vec<u8>, Vec<bool>) {
+    let s = Solver::new(bw, bh);
+    let attempts = match s.n {
+        _ if !hard || s.n > SEARCH_LIMIT => 1,
+        0..=9 => ATTEMPTS[0],
+        _ => ATTEMPTS[1],
+    };
+    let mut best: Option<(usize, Vec<u8>, Vec<bool>)> = None;
+    for _ in 0..attempts {
+        let sol = full_grid(bw, bh, rng);
+        let clue = dig(&s, &sol, hard, rng);
+        if attempts == 1 || !singles(&s, &sol, &clue).1 {
+            return (sol, clue);
+        }
+        let given = clue.iter().filter(|&&g| g).count();
+        if best.as_ref().is_none_or(|b| given < b.0) {
+            best = Some((given, sol, clue));
+        }
+    }
+    let (_, sol, clue) = best.expect("at least one attempt");
+    (sol, clue)
 }
 
 struct SudokuGame {
@@ -604,9 +664,7 @@ mod tests {
     const SHAPES: [(usize, usize); 6] = [(2, 2), (3, 2), (2, 3), (3, 3), (4, 3), (5, 5)];
 
     fn desc(bw: usize, bh: usize, hard: bool, seed: u64) -> (Vec<u8>, Vec<bool>, usize) {
-        let mut rng = Rng::new(seed);
-        let sol = full_grid(bw, bh, &mut rng);
-        let clue = dig(&Solver::new(bw, bh), &sol, hard, &mut rng);
+        let (sol, clue) = make(bw, bh, hard, &mut Rng::new(seed));
         let mut d = vec![bw as u8, bh as u8];
         d.extend(sol.iter().zip(&clue).map(|(&s, &g)| s | if g { 0x80 } else { 0 }));
         (d, clue, bw * bh)
@@ -689,6 +747,37 @@ mod tests {
         let (x, y) = ((i % n) as f32 + 0.5, (i / n) as f32 + 0.5);
         game.input(&Input::Down { x, y, button });
         game.input(&Input::Up { x, y, button });
+    }
+
+    #[test]
+    fn easy_and_hard_differ() {
+        let s = Solver::new(3, 3);
+        let mut mean = [0.0; 2];
+        for hard in [false, true] {
+            let (mut low, mut high) = (81, 0);
+            for seed in 0..20 {
+                let (d, clue, _) = desc(3, 3, hard, seed);
+                let sol: Vec<u8> = d[2..].iter().map(|b| b & 0x7F).collect();
+                let given = clue.iter().filter(|&&g| g).count();
+                (low, high) = (low.min(given), high.max(given));
+                mean[hard as usize] += given as f64 / 20.0;
+                assert_eq!(singles(&s, &sol, &clue).1, !hard, "seed {seed} hard={hard}");
+                if hard {
+                    let mut cells: Vec<u8> = sol.iter().zip(&clue).map(|(&v, &g)| if g { v } else { 0 }).collect();
+                    let mut found = 0;
+                    brute(&mut cells, 3, 3, &mut found);
+                    assert_eq!(found, 1, "seed {seed}");
+                } else {
+                    assert!(given >= 34, "seed {seed}: {given} clues");
+                    for b in 0..9 {
+                        let inside = (0..81).filter(|&i| clue[i] && s.units[i][2] == 18 + b).count();
+                        assert!(inside >= 3, "seed {seed}: {inside} clues in box {b}");
+                    }
+                }
+            }
+            println!("hard={hard}: mean {} clues, {low} to {high}", mean[hard as usize]);
+        }
+        assert!(mean[0] - mean[1] >= 8.0, "{mean:?}");
     }
 
     #[test]
