@@ -11,7 +11,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer, key,
 };
 
 pub struct RowShift;
@@ -44,7 +45,8 @@ impl Puzzle for RowShift {
          the other way. You can also drag a tile along its row or column: each cell dragged is one \
          shift. Tiles in place are shaded green. With 0 scramble shifts the board is a uniformly \
          random arrangement (when both sides are odd, a random even one: the others cannot be solved); \
-         otherwise it is that many random shifts away from solved."
+         otherwise it is that many random shifts away from solved. Keys: the arrows move a frame over the \
+         tiles; A and D shift its row left and right, W and S its column up and down (Enter does as D, X as S)."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -98,7 +100,8 @@ impl Puzzle for RowShift {
             return Err("puzzle description cannot be solved".into());
         }
         let misplaced = tiles.iter().enumerate().filter(|&(i, &t)| t as usize != i).count();
-        Ok(Session::boxed(RowShiftGame { w, h, target, tiles, misplaced, moves: 0, drag: None, slid: None }))
+        let cursor = Cursor::new(w, h).wrapping(true).corner(1.0, 1.0);
+        Ok(Session::boxed(RowShiftGame { w, h, target, tiles, misplaced, moves: 0, drag: None, slid: None, cursor }))
     }
 }
 
@@ -203,6 +206,7 @@ struct RowShiftGame {
     drag: Option<Drag>,
     /// The line the last move shifted, for its motion.
     slid: Option<Slid>,
+    cursor: Cursor,
 }
 
 #[derive(Clone, Copy)]
@@ -224,6 +228,68 @@ impl RowShiftGame {
     fn shift_move(&self, col: bool, idx: usize, amt: i64) -> Act<RowShiftMove> {
         let _ = self;
         Act::Move(RowShiftMove::Shift { col, idx, amt, steps: amt.abs() })
+    }
+
+    /// A pointer press, on the tile `at` or in the margin.
+    fn press(&mut self, at: Option<usize>, x: f32, y: f32, button: Button) -> Act<RowShiftMove> {
+        let (w, h) = (self.w, self.h);
+        if button == Button::Middle {
+            return Act::None;
+        }
+        let sign = if button == Button::Left { 1 } else { -1 };
+        if let Some(i) = at {
+            self.drag = (button == Button::Left).then_some(Drag {
+                row: i / w,
+                col: i % w,
+                sx: x,
+                sy: y,
+                axis: None,
+                applied: 0,
+            });
+            return Act::None;
+        }
+        let (fx, fy) = (x - 1.0, y - 1.0);
+        if fx < 0.0 || fy < 0.0 {
+            // left / top margin (corners excluded)
+            if (0.0..1.0).contains(&x) && fy >= 0.0 && (fy as usize) < h {
+                return self.shift_move(false, fy as usize, -sign);
+            }
+            if (0.0..1.0).contains(&y) && fx >= 0.0 && (fx as usize) < w {
+                return self.shift_move(true, fx as usize, -sign);
+            }
+        } else {
+            if fx >= w as f32 && fx < w as f32 + 1.0 && (fy as usize) < h {
+                return self.shift_move(false, fy as usize, sign);
+            }
+            if fy >= h as f32 && fy < h as f32 + 1.0 && (fx as usize) < w {
+                return self.shift_move(true, fx as usize, sign);
+            }
+        }
+        Act::None
+    }
+
+    /// A key: an arrow moves the cursor; W, A, S, D, Enter and X shift a line
+    /// through its cell.
+    fn key(&mut self, code: u32) -> Act<RowShiftMove> {
+        let letter = match self.cursor.key(code) {
+            Keyed::Press(_, Button::Right) => 's',
+            Keyed::Press(..) => 'd',
+            Keyed::Moved => return Act::Redraw,
+            Keyed::Nothing => char::from_u32(code).map_or(' ', |c| c.to_ascii_lowercase()),
+        };
+        let (col, amt) = match letter {
+            'w' => (true, -1),
+            'a' => (false, -1),
+            's' => (true, 1),
+            'd' => (false, 1),
+            _ => return Act::None,
+        };
+        // Like Enter, a letter only shows a hidden cursor.
+        let Some(i) = self.cursor.cell() else {
+            self.cursor.key(key::ENTER);
+            return Act::Redraw;
+        };
+        self.shift_move(col, if col { i % self.w } else { i / self.w }, amt)
     }
 
     /// The board with the line of the last move still `left` of its way short
@@ -309,6 +375,7 @@ impl RowShiftGame {
         c.line(1.0, hf, wf, hf, 0.0, t.grid);
         c.line(1.0, 1.0, 1.0, hf, 0.0, t.grid);
         c.line(wf, 1.0, wf, hf, 0.0, t.grid);
+        self.cursor.draw(v, t, c);
     }
 }
 
@@ -322,37 +389,10 @@ impl Rules for RowShiftGame {
     fn input(&mut self, input: &Input) -> Act<RowShiftMove> {
         let (w, h) = (self.w, self.h);
         match *input {
-            Input::Down { x, y, button } if button != Button::Middle => {
-                let sign = if button == Button::Left { 1 } else { -1 };
-                if let Some(i) = cell_at(x - 1.0, y - 1.0, w, h) {
-                    self.drag = (button == Button::Left).then_some(Drag {
-                        row: i / w,
-                        col: i % w,
-                        sx: x,
-                        sy: y,
-                        axis: None,
-                        applied: 0,
-                    });
-                    return Act::None;
-                }
-                let (fx, fy) = (x - 1.0, y - 1.0);
-                if fx < 0.0 || fy < 0.0 {
-                    // left / top margin (corners excluded)
-                    if (0.0..1.0).contains(&x) && fy >= 0.0 && (fy as usize) < h {
-                        return self.shift_move(false, fy as usize, -sign);
-                    }
-                    if (0.0..1.0).contains(&y) && fx >= 0.0 && (fx as usize) < w {
-                        return self.shift_move(true, fx as usize, -sign);
-                    }
-                } else {
-                    if fx >= w as f32 && fx < w as f32 + 1.0 && (fy as usize) < h {
-                        return self.shift_move(false, fy as usize, sign);
-                    }
-                    if fy >= h as f32 && fy < h as f32 + 1.0 && (fx as usize) < w {
-                        return self.shift_move(true, fx as usize, sign);
-                    }
-                }
-                Act::None
+            Input::Down { x, y, button } => {
+                let at = cell_at(x - 1.0, y - 1.0, w, h);
+                let hidden = self.cursor.pointer(at);
+                self.press(at, x, y, button).or_redraw(hidden)
             }
             Input::Drag { x, y, button: Button::Left } => {
                 let Some(d) = self.drag.as_mut() else { return Act::None };
@@ -379,6 +419,7 @@ impl Rules for RowShiftGame {
                 self.drag = None;
                 Act::None
             }
+            Input::Key(code) => self.key(code),
             _ => Act::None,
         }
     }
@@ -440,7 +481,93 @@ impl Rules for RowShiftGame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use crate::cursor::press_at;
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    type Shifts = Vec<(bool, usize, i64)>;
+
+    /// Where each place's tile comes from after `moves` on a 4×4 board.
+    fn effect(moves: &[(bool, usize, i64)]) -> Vec<u32> {
+        let (mut tiles, mut buf): (Vec<u32>, _) = ((0..16).collect(), Vec::new());
+        for &(col, idx, amt) in moves {
+            shift(&mut tiles, 4, 4, col, idx, amt, &mut buf);
+        }
+        tiles
+    }
+
+    /// Every cycle of three tiles, as shifts: the commutators of a row and a
+    /// column shift, and what shifting before and undoing after makes of them.
+    fn three_cycles() -> HashMap<Vec<u32>, Shifts> {
+        let moves: Shifts = (0..16).map(|k| (k & 1 == 1, k / 4, if k & 2 == 0 { 1 } else { -1 })).collect();
+        let back = |(col, idx, amt): (bool, usize, i64)| (col, idx, -amt);
+        let (mut found, mut queue) = (HashMap::new(), VecDeque::new());
+        for &a in moves.iter().filter(|m| !m.0) {
+            for &b in moves.iter().filter(|m| m.0) {
+                queue.push_back(vec![a, b, back(a), back(b)]);
+            }
+        }
+        while let Some(seq) = queue.pop_front() {
+            let key = effect(&seq);
+            if found.contains_key(&key) {
+                continue;
+            }
+            for &m in &moves {
+                queue.push_back([vec![m], seq.clone(), vec![back(m)]].concat());
+            }
+            found.insert(key, seq);
+        }
+        found
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("rowshift", "", "keys").unwrap();
+        let (w, h, mut tiles) = read(&desc);
+        assert_eq!((w, h), (4, 4));
+        let mut game = crate::load("rowshift", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        let mut play = |tiles: &mut Vec<u32>, moves: &[(bool, usize, i64)]| {
+            for &(col, idx, amt) in moves {
+                shift(tiles, 4, 4, col, idx, amt, &mut Vec::new());
+                let code = match (col, amt) {
+                    (false, 1) => key::ENTER,
+                    (true, 1) => 'x' as u32,
+                    (false, _) => 'a' as u32,
+                    (true, _) => 'w' as u32,
+                };
+                press_at(&mut *game, 4, &mut at, if col { idx } else { 4 * idx }, code);
+            }
+        };
+        // Three-cycles keep the parity: one row shift makes it even.
+        if odd(&tiles) {
+            play(&mut tiles, &[(false, 0, 1)]);
+        }
+        let cycles = three_cycles();
+        for i in 0..15 {
+            if tiles[i] == i as u32 {
+                continue;
+            }
+            let j = tiles.iter().position(|&t| t == i as u32).unwrap();
+            let fits = |e: &Vec<u32>| e[i] == j as u32 && (0..i).all(|k| e[k] == k as u32);
+            let (_, moves) = cycles.iter().find(|(e, _)| fits(e)).unwrap();
+            play(&mut tiles, moves);
+        }
+        assert!(game.solved(), "{}", game.status());
+    }
+
+    #[test]
+    fn letters_shift_the_line_through_the_cursor() {
+        let solved: Vec<u32> = (0..12).collect();
+        let mut g = crate::load("rowshift", &describe(4, 3, 0, &solved)).unwrap();
+        // The first letter only shows the cursor.
+        assert!(g.input(&Input::Key('d' as u32)) && !g.can_undo());
+        for (there, again) in [('d', 'a'), ('s', 'w'), ('A', 'D'), ('W', 'S')] {
+            assert!(g.input(&Input::Key(there as u32)) && !g.solved());
+            assert!(g.input(&Input::Key(again as u32)) && g.solved());
+        }
+        assert!(!g.input(&Input::Key('q' as u32)));
+    }
 
     fn describe(w: usize, h: usize, moves: usize, tiles: &[u32]) -> Vec<u8> {
         let mut out = Writer::new();

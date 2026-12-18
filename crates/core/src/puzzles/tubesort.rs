@@ -21,8 +21,8 @@
 use std::collections::HashSet;
 
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Theme, View, Writer, key,
 };
 
 pub struct TubeSort;
@@ -72,7 +72,8 @@ impl Puzzle for TubeSort {
          or has the same colour on top (with the rule \"any\", into any tube with room). Every start can be \
          sorted at every size, and any sorted arrangement wins. With many colours the start is built from \
          groups of colours that can each be sorted alone; with one empty tube and deep tubes some tubes may \
-         start partly filled."
+         start partly filled. Keys: the arrows move a frame from tube to tube, Enter clicks its tube (lift, \
+         then drop; Enter on the same tube puts the ball back), X on another tube puts it back too."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -511,6 +512,8 @@ struct TubeGame {
     drag: Option<usize>,
     /// The ball of the last move, for its motion.
     moved: Option<Moved>,
+    /// Its cells are the tubes' places; those past the last tube are not used.
+    cursor: Cursor,
 }
 
 /// One ball carried from tube `from` to tube `to`.
@@ -568,7 +571,9 @@ fn parse(desc: &[u8]) -> Result<(TubeGame, Solution), String> {
     }
     let done = (0..n).filter(|&i| tubes.full(i)).count();
     let layout = Layout::new(n, cap);
-    Ok((TubeGame { colours, any, tubes, layout, done, moves: 0, lifted: None, drag: None, moved: None }, solution))
+    let cursor = Cursor::new(layout.cols, layout.rows);
+    let game = TubeGame { colours, any, tubes, layout, done, moves: 0, lifted: None, drag: None, moved: None, cursor };
+    Ok((game, solution))
 }
 
 impl TubeGame {
@@ -582,6 +587,61 @@ impl TubeGame {
 
     fn put_back(&mut self) -> Act<TubeMove> {
         if self.lifted.take().is_some() { Act::Redraw } else { Act::None }
+    }
+
+    /// What a press on tube `i` does.
+    fn click(&mut self, i: usize, button: Button) -> Act<TubeMove> {
+        if button != Button::Left {
+            return self.put_back();
+        }
+        match self.lifted {
+            Some(from) if from == i => self.put_back(),
+            Some(from) => self.drop_on(from, i),
+            None if self.tubes.len[i] > 0 => {
+                self.lifted = Some(i);
+                Act::Redraw
+            }
+            None => Act::None,
+        }
+    }
+
+    /// An arrow, Enter or X.
+    fn key(&mut self, code: u32) -> Act<TubeMove> {
+        let before = self.cursor.cell();
+        match self.cursor.key(code) {
+            // On the lifted tube itself Enter puts the ball back, and X does nothing.
+            Keyed::Press(i, Button::Right) if self.lifted == Some(i) => Act::None,
+            Keyed::Press(i, button) => {
+                self.drag = None;
+                self.click(i, button)
+            }
+            Keyed::Moved => {
+                let last = self.tubes.len() - 1;
+                if self.cursor.cell().is_some_and(|i| i > last) {
+                    // The last row is short: stop on its last tube.
+                    self.cursor.pointer(Some(last));
+                    self.cursor.key(key::ENTER);
+                }
+                if self.cursor.cell() == before { Act::None } else { Act::Redraw }
+            }
+            Keyed::Nothing => Act::None,
+        }
+    }
+
+    /// The keyboard cursor: a frame around a whole tube, in two colours like
+    /// [`Cursor::draw`].
+    fn frame(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let Some(i) = self.cursor.cell() else { return };
+        let (x, y) = self.layout.origin(i);
+        let width = (2.5 / v.scale).max(0.08);
+        for (inset, width, colour) in [(0.0, width, t.accent), (0.75 * width, width / 2.0, t.cell)] {
+            let (l, r) = (x - 0.69 + inset, x + 0.69 - inset);
+            let (a, b) = (y - 0.05 + inset, y + self.tubes.cap as f32 + 1.4 - inset);
+            c.line(l - width / 2.0, a, r + width / 2.0, a, width, colour);
+            c.line(l - width / 2.0, b, r + width / 2.0, b, width, colour);
+            c.line(l, a, l, b, width, colour);
+            c.line(r, a, r, b, width, colour);
+        }
     }
 
     /// Height of a ball lifted out of tube `i`.
@@ -666,6 +726,7 @@ impl TubeGame {
             let (x, y) = self.travel(m, done);
             self.ball(v, c, x, y, ball);
         }
+        self.frame(v, t, c);
     }
 }
 
@@ -680,17 +741,15 @@ impl Rules for TubeGame {
         match *input {
             Input::Down { x, y, button } => {
                 self.drag = None;
-                let Some(i) = self.layout.at(x, y).filter(|_| button == Button::Left) else { return self.put_back() };
-                match self.lifted {
-                    Some(from) if from == i => self.put_back(),
-                    Some(from) => self.drop_on(from, i),
-                    None if self.tubes.len[i] > 0 => {
-                        self.lifted = Some(i);
-                        self.drag = Some(i);
-                        Act::Redraw
-                    }
-                    None => Act::None,
+                let at = self.layout.at(x, y);
+                let hidden = self.cursor.pointer(at);
+                let Some(i) = at else { return self.put_back().or_redraw(hidden) };
+                let empty_handed = self.lifted.is_none();
+                let act = self.click(i, button);
+                if empty_handed && self.lifted == Some(i) {
+                    self.drag = Some(i);
                 }
+                act.or_redraw(hidden)
             }
             // The end of a drag: onto another tube it moves the ball, anywhere else it goes back.
             Input::Up { x, y, button: Button::Left } => {
@@ -701,6 +760,7 @@ impl Rules for TubeGame {
                     _ => self.put_back(),
                 }
             }
+            Input::Key(code) => self.key(code),
             _ => Act::None,
         }
     }
@@ -763,6 +823,45 @@ impl Rules for TubeGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("tubesort", "", "keys").unwrap();
+        let (model, solution) = parse(&desc).unwrap();
+        let mut game = crate::load("tubesort", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for (from, to) in solution {
+            assert!(!game.solved());
+            press_at(&mut *game, model.layout.cols, &mut at, from as usize, key::ENTER);
+            press_at(&mut *game, model.layout.cols, &mut at, to as usize, key::ENTER);
+        }
+        assert!(game.solved(), "{}", game.status());
+    }
+
+    #[test]
+    fn the_cursor_stays_on_tubes_and_x_puts_back() {
+        let desc = crate::generate("tubesort", "colours=6", "d").unwrap();
+        let (mut game, _) = parse(&desc).unwrap();
+        let (n, cols) = (game.tubes.len(), game.layout.cols);
+        for _ in 0..3 * n {
+            game.input(&Input::Key(key::RIGHT));
+            game.input(&Input::Key(key::DOWN));
+        }
+        assert_eq!(game.cursor.cell(), Some(n - 1), "{n} tubes, {cols} to a row");
+        assert!(matches!(game.input(&Input::Key(key::RIGHT)), Act::None));
+        for _ in 0..n {
+            game.input(&Input::Key(key::LEFT));
+            game.input(&Input::Key(key::UP));
+        }
+        game.input(&Input::Key(key::ENTER));
+        assert_eq!(game.lifted, Some(0));
+        assert!(matches!(game.input(&Input::Key('x' as u32)), Act::None));
+        game.input(&Input::Key(key::RIGHT));
+        assert!(matches!(game.input(&Input::Key('x' as u32)), Act::Redraw));
+        assert_eq!(game.lifted, None);
+    }
 
     fn params(text: &str) -> String {
         format!("colours={},rule=match", text.replace('/', ",cap=").replace('+', ",spare="))
