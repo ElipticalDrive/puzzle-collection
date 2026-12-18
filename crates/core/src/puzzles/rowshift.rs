@@ -21,6 +21,7 @@ const MAX_MOVES: usize = 1_000_000;
 const INSET: f32 = 0.05;
 const MAX_TEXT: f32 = 0.55;
 const MIN_TEXT_PX: f32 = 6.0;
+const SLIDE_MS: u32 = 120;
 
 static SPEC: [ParamSpec; 3] = [
     ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 4),
@@ -61,6 +62,10 @@ impl Puzzle for RowShift {
         ]
     }
 
+    fn animated(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, moves) = (p.usize("w"), p.usize("h"), p.usize("moves"));
         let tiles = make(w, h, moves, rng, None);
@@ -93,7 +98,7 @@ impl Puzzle for RowShift {
             return Err("puzzle description cannot be solved".into());
         }
         let misplaced = tiles.iter().enumerate().filter(|&(i, &t)| t as usize != i).count();
-        Ok(Session::boxed(RowShiftGame { w, h, target, tiles, misplaced, moves: 0, drag: None }))
+        Ok(Session::boxed(RowShiftGame { w, h, target, tiles, misplaced, moves: 0, drag: None, slid: None }))
     }
 }
 
@@ -194,6 +199,16 @@ struct RowShiftGame {
     misplaced: usize,
     moves: i64,
     drag: Option<Drag>,
+    /// The line the last move shifted, for its motion.
+    slid: Option<Slid>,
+}
+
+#[derive(Clone, Copy)]
+struct Slid {
+    col: bool,
+    idx: usize,
+    /// Cells right (down), never 0 and shorter than the line.
+    by: i32,
 }
 
 enum RowShiftMove {
@@ -207,6 +222,91 @@ impl RowShiftGame {
     fn shift_move(&self, col: bool, idx: usize, amt: i64) -> Act<RowShiftMove> {
         let _ = self;
         Act::Move(RowShiftMove::Shift { col, idx, amt, steps: amt.abs() })
+    }
+
+    /// The board with the line of the last move still `left` of its way short
+    /// of where it now is (0: at rest).
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
+        let (w, h) = (self.w, self.h);
+        // The grid starts one cell in, behind the margin.
+        let gv = View { x0: v.x0 - 1.0, y0: v.y0 - 1.0, x1: v.x1 - 1.0, y1: v.y1 - 1.0, scale: v.scale };
+        let (x0, y0, x1, y1, s) = gv.cells(w, h);
+        let slid = self.slid.filter(|_| left > 0.0 && s == 1);
+        let digits = (w * h).to_string().len() as f32;
+        let size = MAX_TEXT.min(1.4 / digits);
+        let text = s == 1 && v.scale * size >= MIN_TEXT_PX;
+        let inset = if s == 1 && v.scale >= 6.0 { INSET } else { 0.0 };
+        for y in (y0..y1).step_by(s) {
+            for x in (x0..x1).step_by(s) {
+                if slid.is_some_and(|m| if m.col { x == m.idx } else { y == m.idx }) {
+                    continue;
+                }
+                let i = y * w + x;
+                let tile = self.tiles[i];
+                let colour = if tile as usize == i { t.good_bg } else { t.given };
+                let (cw, ch) = (s.min(w - x) as f32, s.min(h - y) as f32);
+                c.rect(x as f32 + 1.0 + inset, y as f32 + 1.0 + inset, cw - 2.0 * inset, ch - 2.0 * inset, colour);
+                if text {
+                    let ink = if tile as usize == i { t.good } else { t.ink };
+                    c.num(x as f32 + 1.5, y as f32 + 1.5, size, ink, tile as u64 + 1);
+                }
+            }
+        }
+        if let Some(m) = slid {
+            let (len, lo, hi, across) = if m.col { (h, y0, y1, x0..x1) } else { (w, x0, x1, y0..y1) };
+            if across.contains(&m.idx) && lo < hi {
+                // The tile now at `j` is drawn at `j - off`; `j` beyond the
+                // line's ends is the same tile coming round from the other side.
+                let off = m.by as f32 * left;
+                for j in (lo as f32 + off - 1.0).floor() as i64..=(hi as f32 + off).ceil() as i64 {
+                    let at = j as f32 - off;
+                    // The canvas cannot clip: cut the tile at the board's edge
+                    // and shrink its number with what is left of it.
+                    let (a, b) = ((at + inset).max(0.0), (at + 1.0 - inset).min(len as f32));
+                    if b <= a {
+                        continue;
+                    }
+                    let k = j.rem_euclid(len as i64) as usize;
+                    let i = if m.col { k * w + m.idx } else { m.idx * w + k };
+                    let tile = self.tiles[i];
+                    let colour = if tile as usize == i { t.good_bg } else { t.given };
+                    let (side, wide) = (m.idx as f32 + 1.0 + inset, 1.0 - 2.0 * inset);
+                    let (rx, ry, rw, rh) =
+                        if m.col { (side, a + 1.0, wide, b - a) } else { (a + 1.0, side, b - a, wide) };
+                    c.rect(rx, ry, rw, rh, colour);
+                    let part = ((b - a) / wide).min(1.0);
+                    if text && v.scale * size * part >= MIN_TEXT_PX {
+                        let ink = if tile as usize == i { t.good } else { t.ink };
+                        c.num(rx + rw / 2.0, ry + rh / 2.0, size * part, ink, tile as u64 + 1);
+                    }
+                }
+            }
+        }
+        if s == 1 {
+            let arrow = |c: &mut Canvas, cx: f32, cy: f32, dx: f32, dy: f32| {
+                let (px, py) = (-dy, dx);
+                let (tx, ty) = (cx + 0.28 * dx, cy + 0.28 * dy);
+                c.line(cx - 0.28 * dx, cy - 0.28 * dy, tx, ty, 0.07, t.ink_soft);
+                for sg in [-1.0, 1.0] {
+                    c.line(tx, ty, tx - 0.18 * dx + sg * 0.18 * px, ty - 0.18 * dy + sg * 0.18 * py, 0.07, t.ink_soft);
+                }
+            };
+            for y in y0..y1 {
+                let cy = y as f32 + 1.5;
+                arrow(c, 0.5, cy, -1.0, 0.0);
+                arrow(c, w as f32 + 1.5, cy, 1.0, 0.0);
+            }
+            for x in x0..x1 {
+                let cx = x as f32 + 1.5;
+                arrow(c, cx, 0.5, 0.0, -1.0);
+                arrow(c, cx, h as f32 + 1.5, 0.0, 1.0);
+            }
+        }
+        let (wf, hf) = (w as f32 + 1.0, h as f32 + 1.0);
+        c.line(1.0, 1.0, wf, 1.0, 0.0, t.grid);
+        c.line(1.0, hf, wf, hf, 0.0, t.grid);
+        c.line(1.0, 1.0, 1.0, hf, 0.0, t.grid);
+        c.line(wf, 1.0, wf, hf, 0.0, t.grid);
     }
 }
 
@@ -288,12 +388,15 @@ impl Rules for RowShiftGame {
                 let d = shift(&mut self.tiles, self.w, self.h, col, idx, amt, &mut buf);
                 self.misplaced = (self.misplaced as isize + d) as usize;
                 self.moves += steps;
+                let by = (amt % if col { self.h } else { self.w } as i64) as i32;
+                self.slid = (by != 0).then_some(Slid { col, idx, by });
                 RowShiftMove::Shift { col, idx, amt: -amt, steps: -steps }
             }
             RowShiftMove::All(tiles, moves) => {
                 let old = std::mem::replace(&mut self.tiles, tiles);
                 let old_moves = std::mem::replace(&mut self.moves, moves);
                 self.misplaced = self.tiles.iter().enumerate().filter(|&(i, &t)| t as usize != i).count();
+                self.slid = None;
                 RowShiftMove::All(old, old_moves)
             }
         }
@@ -320,52 +423,15 @@ impl Rules for RowShiftGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        let (w, h) = (self.w, self.h);
-        // The grid starts one cell in, behind the margin.
-        let gv = View { x0: v.x0 - 1.0, y0: v.y0 - 1.0, x1: v.x1 - 1.0, y1: v.y1 - 1.0, scale: v.scale };
-        let (x0, y0, x1, y1, s) = gv.cells(w, h);
-        let digits = (w * h).to_string().len() as f32;
-        let size = MAX_TEXT.min(1.4 / digits);
-        let text = s == 1 && v.scale * size >= MIN_TEXT_PX;
-        let inset = if s == 1 && v.scale >= 6.0 { INSET } else { 0.0 };
-        for y in (y0..y1).step_by(s) {
-            for x in (x0..x1).step_by(s) {
-                let i = y * w + x;
-                let tile = self.tiles[i];
-                let colour = if tile as usize == i { t.good_bg } else { t.given };
-                let (cw, ch) = (s.min(w - x) as f32, s.min(h - y) as f32);
-                c.rect(x as f32 + 1.0 + inset, y as f32 + 1.0 + inset, cw - 2.0 * inset, ch - 2.0 * inset, colour);
-                if text {
-                    let ink = if tile as usize == i { t.good } else { t.ink };
-                    c.num(x as f32 + 1.5, y as f32 + 1.5, size, ink, tile as u64 + 1);
-                }
-            }
-        }
-        if s == 1 {
-            let arrow = |c: &mut Canvas, cx: f32, cy: f32, dx: f32, dy: f32| {
-                let (px, py) = (-dy, dx);
-                let (tx, ty) = (cx + 0.28 * dx, cy + 0.28 * dy);
-                c.line(cx - 0.28 * dx, cy - 0.28 * dy, tx, ty, 0.07, t.ink_soft);
-                for sg in [-1.0, 1.0] {
-                    c.line(tx, ty, tx - 0.18 * dx + sg * 0.18 * px, ty - 0.18 * dy + sg * 0.18 * py, 0.07, t.ink_soft);
-                }
-            };
-            for y in y0..y1 {
-                let cy = y as f32 + 1.5;
-                arrow(c, 0.5, cy, -1.0, 0.0);
-                arrow(c, w as f32 + 1.5, cy, 1.0, 0.0);
-            }
-            for x in x0..x1 {
-                let cx = x as f32 + 1.5;
-                arrow(c, cx, 0.5, 0.0, -1.0);
-                arrow(c, cx, h as f32 + 1.5, 0.0, 1.0);
-            }
-        }
-        let (wf, hf) = (w as f32 + 1.0, h as f32 + 1.0);
-        c.line(1.0, 1.0, wf, 1.0, 0.0, t.grid);
-        c.line(1.0, hf, wf, hf, 0.0, t.grid);
-        c.line(1.0, 1.0, 1.0, hf, 0.0, t.grid);
-        c.line(wf, 1.0, wf, hf, 0.0, t.grid);
+        self.paint(v, t, c, 0.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.slid.is_some() { SLIDE_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, 1.0 - t);
     }
 }
 
@@ -531,6 +597,35 @@ mod tests {
         let mut g = crate::load("rowshift", &crate::generate("rowshift", "w=5,h=3", "s").unwrap()).unwrap();
         assert!(g.solve() && g.solved());
         assert!(g.undo() && !g.solved());
+    }
+
+    #[test]
+    fn a_shift_is_animated_and_a_solve_is_not() {
+        let mut g = crate::load("rowshift", &crate::generate("rowshift", "w=4,h=3", "m").unwrap()).unwrap();
+        let view = View { x0: 0.0, y0: 0.0, x1: 6.0, y1: 5.0, scale: 40.0 };
+        let theme = Theme::LIGHT;
+        let frame = |g: &dyn Game, t: Option<f32>| {
+            let mut c = Canvas::default();
+            match t {
+                Some(t) => g.draw_anim(&view, &theme, &mut c, t),
+                None => g.draw(&view, &theme, &mut c),
+            }
+            (c.cmds, c.text)
+        };
+        let check = |g: &dyn Game| {
+            assert!(g.anim_ms() > 0);
+            assert!(frame(g, Some(0.5)) != frame(g, None));
+            assert!(frame(g, Some(1.0)) == frame(g, None));
+        };
+        assert_eq!(g.anim_ms(), 0);
+        for col in [false, true] {
+            arrow(&mut *g, col, 1, 1);
+            check(&*g);
+        }
+        assert!(g.undo());
+        check(&*g);
+        assert!(g.solve());
+        assert_eq!(g.anim_ms(), 0);
     }
 
     #[test]
