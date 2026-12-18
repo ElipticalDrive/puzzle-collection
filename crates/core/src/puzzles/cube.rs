@@ -43,6 +43,12 @@ const RH: f32 = 0.866_025_4;
 const TEXT_SCALE: f32 = 14.0;
 /// Horizontal strips used to fill a triangle (the canvas has only rects).
 const STRIPS: usize = 16;
+/// How long the solid takes to tip onto the next cell.
+const ROLL_MS: u32 = 140;
+/// Gap between the solid and the edges of its square.
+const INSET: f32 = 0.12;
+/// Size of the solid on a triangle, as a share of the triangle.
+const TRI_SIZE: f32 = 0.8;
 
 static SOLIDS: [&str; 4] = ["cube", "tetrahedron", "octahedron", "icosahedron"];
 static SPEC: [ParamSpec; 3] = [
@@ -82,6 +88,10 @@ impl Puzzle for Cube {
             ("Cube 20x15", "solid=cube,w=20,h=15"),
             ("Cube 200x150", "solid=cube,w=200,h=150"),
         ]
+    }
+
+    fn animated(&self) -> bool {
+        true
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
@@ -184,7 +194,7 @@ fn parse(desc: &[u8]) -> Result<CubeGame, String> {
     for (i, o) in ori.iter_mut().enumerate() {
         *o = i as u8;
     }
-    Ok(CubeGame { s, w, h, pos: start as u32, ori, faces: 0, grid, painted, moves: 0 })
+    Ok(CubeGame { s, w, h, pos: start as u32, ori, faces: 0, grid, painted, moves: 0, rolled: None })
 }
 
 // ---------------------------------------------------------------------------
@@ -599,6 +609,21 @@ struct CubeGame {
     /// The painted cells, sorted.
     painted: Vec<u32>,
     moves: u32,
+    /// The last roll, for its animation.
+    rolled: Option<Rolled>,
+}
+
+/// What a roll moved, and what was shown before it.
+#[derive(Clone, Copy)]
+struct Rolled {
+    from: u32,
+    to: u32,
+    /// The cell whose paint was set, and its paint before.
+    cell: u32,
+    cell_was: bool,
+    /// Painted faces before, and whether the face on the ground was one.
+    count: u32,
+    down: bool,
 }
 
 enum CubeMove {
@@ -699,9 +724,18 @@ impl CubeGame {
         (pts.map(|(px, py)| (cen.0 + (px - cen.0) * f, cen.1 + (py - cen.1) * f)), cen)
     }
 
-    fn draw_marker(&self, v: &View, t: &Theme, c: &mut Canvas, cen: (f32, f32), r: f32) {
+    /// Whether the face on the ground is painted.
+    fn down_painted(&self) -> bool {
         let f = self.ori[self.s.bottom[self.s.config(self.w, self.pos as usize)] as usize];
-        let down_painted = self.faces >> f & 1 != 0;
+        self.faces >> f & 1 != 0
+    }
+
+    /// The disc or ring on the solid, with its count of painted faces.
+    fn draw_marker(&self, v: &View, t: &Theme, c: &mut Canvas, cen: (f32, f32), r: f32, rolled: Option<Rolled>) {
+        let (down_painted, count) = match rolled {
+            Some(m) => (m.down, m.count),
+            None => (self.down_painted(), self.faces.count_ones()),
+        };
         if down_painted {
             c.disc(cen.0, cen.1, r, t.accent);
         } else {
@@ -709,22 +743,139 @@ impl CubeGame {
         }
         if v.scale >= TEXT_SCALE {
             let ink = if down_painted { t.cell } else { t.ink };
-            c.num(cen.0, cen.1, r * 1.15, ink, self.faces.count_ones() as u64);
+            c.num(cen.0, cen.1, r * 1.15, ink, count as u64);
         }
     }
 
-    fn draw_square(&self, v: &View, t: &Theme, c: &mut Canvas) {
+    /// The solid's square part of the way from one cell to the next: it
+    /// tips over the edge between them, lying across both on the way.
+    fn roll_square(&self, v: &View, t: &Theme, c: &mut Canvas, m: Rolled, done: f32) {
+        let (w, from, to) = (self.w, m.from as usize, m.to as usize);
+        let (fx, fy, tx, ty) = ((from % w) as f32, (from / w) as f32, (to % w) as f32, (to / w) as f32);
+        let flat = fy == ty;
+        // Along the roll: the edge tipped over, and the way from it.
+        let (a, b) = if flat { (fx, tx) } else { (fy, ty) };
+        let (pivot, way) = (a.max(b), b - a);
+        let across = if flat { fy } else { fx };
+        let (sin, cos) = (done * std::f32::consts::FRAC_PI_2).sin_cos();
+        let back = pivot + way * (INSET * sin - (1.0 - INSET) * cos);
+        let front = pivot + way * ((1.0 - INSET) * sin - INSET * cos);
+        let (lo, hi) = (back.min(front), back.max(front));
+        let (c0, c1) = (across + INSET, across + 1.0 - INSET);
+        let at = |along: f32, across: f32| if flat { (along, across) } else { (across, along) };
+        let ((x0, y0), (x1, y1)) = (at(lo, c0), at(hi, c1));
+        c.rect(x0, y0, x1 - x0, y1 - y0, t.given);
+        let lw = 0.09;
+        let e = lw / 2.0;
+        c.line(x0 - e, y0, x1 + e, y0, lw, t.grid_bold);
+        c.line(x0 - e, y1, x1 + e, y1, lw, t.grid_bold);
+        c.line(x0, y0, x0, y1, lw, t.grid_bold);
+        c.line(x1, y0, x1, y1, lw, t.grid_bold);
+        // The edge between the two faces seen on the way.
+        if lo + lw < pivot && pivot + lw < hi {
+            let ((ax, ay), (bx, by)) = (at(pivot, c0), at(pivot, c1));
+            c.line(ax, ay, bx, by, lw / 2.0, t.grid_bold);
+        }
+        let cen = at((lo + hi) / 2.0, across + 0.5);
+        c.disc(cen.0, cen.1, 0.24, t.given);
+        self.draw_marker(v, t, c, cen, 0.24, Some(m));
+        if v.scale < TEXT_SCALE {
+            c.ring(cen.0, cen.1, 7.0 / v.scale, 2.0 / v.scale, t.ink);
+        }
+    }
+
+    /// Fill a convex polygon with horizontal strips.
+    fn fill_convex(c: &mut Canvas, pts: &[(f32, f32)], colour: u32) {
+        let top = pts.iter().fold(f32::MAX, |m, p| m.min(p.1));
+        let step = (pts.iter().fold(f32::MIN, |m, p| m.max(p.1)) - top) / STRIPS as f32;
+        for k in 0..STRIPS {
+            let y = top + (k as f32 + 0.5) * step;
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for (i, &a) in pts.iter().enumerate() {
+                let b = pts[(i + 1) % pts.len()];
+                if (a.1 <= y) != (b.1 <= y) {
+                    let x = a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1);
+                    (lo, hi) = (lo.min(x), hi.max(x));
+                }
+            }
+            if lo < hi {
+                c.rect(lo, top + k as f32 * step, hi - lo, step + 0.002, colour);
+            }
+        }
+    }
+
+    /// The solid's triangle part of the way over the edge to the next one:
+    /// the face it leaves shortens as the face it lands on grows.
+    fn roll_tri(&self, v: &View, t: &Theme, c: &mut Canvas, m: Rolled, done: f32) {
+        let (full_a, _) = self.tri_corners(m.from as usize, 1.0);
+        let (full_b, _) = self.tri_corners(m.to as usize, 1.0);
+        let (a, _) = self.tri_corners(m.from as usize, TRI_SIZE);
+        let (b, _) = self.tri_corners(m.to as usize, TRI_SIZE);
+        let same = |p: (f32, f32), q: (f32, f32)| (p.0 - q.0).abs() < 1e-3 && (p.1 - q.1).abs() < 1e-3;
+        let mix = |p: (f32, f32), q: (f32, f32), s: f32| (p.0 + (q.0 - p.0) * s, p.1 + (q.1 - p.1) * s);
+        // The corner of each triangle away from the shared edge.
+        let apex =
+            |x: &[(f32, f32); 3], y: &[(f32, f32); 3]| (0..3).find(|&i| !y.iter().any(|&q| same(x[i], q))).unwrap_or(0);
+        let (ia, ib) = (apex(&full_a, &full_b), apex(&full_b, &full_a));
+        let edge = [(ia + 1) % 3, (ia + 2) % 3];
+        let mid = mix(full_a[edge[0]], full_a[edge[1]], 0.5);
+        let ridge = edge.map(|i| {
+            let j = (0..3).find(|&j| same(full_a[i], full_b[j])).unwrap_or(0);
+            mix(a[i], b[j], done)
+        });
+        let (sin, cos) = (done * std::f32::consts::FRAC_PI_2).sin_cos();
+        let pts = [mix(mid, a[ia], cos), ridge[0], mix(mid, b[ib], sin), ridge[1]];
+        Self::fill_convex(c, &pts, t.given);
+        for k in 0..4 {
+            let (p, q) = (pts[k], pts[(k + 1) % 4]);
+            c.line(p.0, p.1, q.0, q.1, 0.07, t.grid_bold);
+            c.disc(p.0, p.1, 0.035, t.grid_bold);
+        }
+        c.line(ridge[0].0, ridge[0].1, ridge[1].0, ridge[1].1, 0.035, t.grid_bold);
+        let (_, from) = self.tri_corners(m.from as usize, 1.0);
+        let (_, to) = self.tri_corners(m.to as usize, 1.0);
+        let cen = mix(from, to, done);
+        c.disc(cen.0, cen.1, 0.14, t.given);
+        self.draw_marker(v, t, c, cen, 0.14, Some(m));
+        if v.scale < TEXT_SCALE {
+            c.ring(cen.0, cen.1, 7.0 / v.scale, 2.0 / v.scale, t.ink);
+        }
+    }
+
+    /// The board with the last roll `done` of the way (1: at rest).
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
+        // Zoomed out there is no motion.
+        let m = self.rolled.filter(|_| done < 1.0 && v.stride() == 1);
+        if self.s.tri { self.draw_tri(v, t, c, m, done) } else { self.draw_square(v, t, c, m, done) }
+    }
+
+    /// The painted cells to show: during a roll the cell it repaints keeps
+    /// its old paint until the solid has landed.
+    fn shown_paint(&self, m: Option<Rolled>) -> impl Iterator<Item = usize> + '_ {
+        let changed = m.filter(|m| m.cell_was != self.grid[m.cell as usize]);
+        let kept = self.painted.iter().copied().filter(move |&i| changed.is_none_or(|m| i != m.cell));
+        kept.chain(changed.filter(|m| m.cell_was).map(|m| m.cell)).map(|i| i as usize)
+    }
+
+    fn draw_square(&self, v: &View, t: &Theme, c: &mut Canvas, m: Option<Rolled>, done: f32) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
         let shown = |x: usize, y: usize| x + s > x0 && x < x1 && y + s > y0 && y < y1;
-        for &i in &self.painted {
-            let (x, y) = (i as usize % w, i as usize / w);
+        for i in self.shown_paint(m) {
+            let (x, y) = (i % w, i / w);
             if shown(x, y) {
                 c.rect(x as f32, y as f32, s.min(w - x) as f32, s.min(h - y) as f32, t.accent);
             }
         }
         c.grid(v, t, w, h, 0, 0);
+        if let Some(m) = m {
+            let (from, to) = (m.from as usize, m.to as usize);
+            if shown(from % w, from / w) || shown(to % w, to / w) {
+                self.roll_square(v, t, c, m, done);
+            }
+            return;
+        }
         let (x, y) = (self.pos as usize % w, self.pos as usize / w);
         if !shown(x, y) {
             return;
@@ -735,7 +886,7 @@ impl CubeGame {
             c.ring(fx + 0.5, fy + 0.5, 7.0 / v.scale, 2.0 / v.scale, t.ink);
             return;
         }
-        let m = 0.12;
+        let m = INSET;
         c.rect(fx + m, fy + m, 1.0 - 2.0 * m, 1.0 - 2.0 * m, t.given);
         let (a, b, lw) = (m, 1.0 - m, 0.09);
         let e = lw / 2.0;
@@ -743,13 +894,13 @@ impl CubeGame {
         c.line(fx + a - e, fy + b, fx + b + e, fy + b, lw, t.grid_bold);
         c.line(fx + a, fy + a, fx + a, fy + b, lw, t.grid_bold);
         c.line(fx + b, fy + a, fx + b, fy + b, lw, t.grid_bold);
-        self.draw_marker(v, t, c, (fx + 0.5, fy + 0.5), 0.24);
+        self.draw_marker(v, t, c, (fx + 0.5, fy + 0.5), 0.24, None);
         if v.scale < TEXT_SCALE {
             c.ring(fx + 0.5, fy + 0.5, 7.0 / v.scale, 2.0 / v.scale, t.ink);
         }
     }
 
-    fn draw_tri(&self, v: &View, t: &Theme, c: &mut Canvas) {
+    fn draw_tri(&self, v: &View, t: &Theme, c: &mut Canvas, m: Option<Rolled>, done: f32) {
         let (w, h) = (self.w, self.h);
         let (bw, bh) = ((w + 1) as f32 / 2.0, h as f32 * RH);
         let s = v.stride();
@@ -789,9 +940,9 @@ impl CubeGame {
                 }
             }
         }
-        for &i in &self.painted {
-            if shown(i as usize) {
-                self.fill_tri(c, i as usize, 1.0, t.accent);
+        for i in self.shown_paint(m) {
+            if shown(i) {
+                self.fill_tri(c, i, 1.0, t.accent);
             }
         }
         if v.scale >= 5.0 {
@@ -819,11 +970,17 @@ impl CubeGame {
                 }
             }
         }
+        if let Some(m) = m {
+            if shown(m.from as usize) || shown(m.to as usize) {
+                self.roll_tri(v, t, c, m, done);
+            }
+            return;
+        }
         let i = self.pos as usize;
         if !shown(i) {
             return;
         }
-        let f = 0.8;
+        let f = TRI_SIZE;
         self.fill_tri(c, i, f, t.given);
         let (pts, cen) = self.tri_corners(i, f);
         for k in 0..3 {
@@ -833,7 +990,7 @@ impl CubeGame {
         for p in pts {
             c.disc(p.0, p.1, 0.035, t.grid_bold);
         }
-        self.draw_marker(v, t, c, cen, 0.14);
+        self.draw_marker(v, t, c, cen, 0.14, None);
         if v.scale < TEXT_SCALE {
             c.ring(cen.0, cen.1, 7.0 / v.scale, 2.0 / v.scale, t.ink);
         }
@@ -885,6 +1042,14 @@ impl Rules for CubeGame {
                     paint: self.grid[cell as usize],
                     moves: self.moves,
                 };
+                self.rolled = Some(Rolled {
+                    from: self.pos,
+                    to: pos,
+                    cell,
+                    cell_was: self.grid[cell as usize],
+                    count: self.faces.count_ones(),
+                    down: self.down_painted(),
+                });
                 self.pos = pos;
                 self.ori = ori;
                 self.faces = faces;
@@ -893,6 +1058,7 @@ impl Rules for CubeGame {
                 old
             }
             CubeMove::All { faces, painted } => {
+                self.rolled = None;
                 for &i in &self.painted {
                     self.grid[i as usize] = false;
                 }
@@ -925,7 +1091,15 @@ impl Rules for CubeGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        if self.s.tri { self.draw_tri(v, t, c) } else { self.draw_square(v, t, c) }
+        self.paint(v, t, c, 1.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.rolled.is_some() { ROLL_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, t);
     }
 }
 
@@ -1116,6 +1290,40 @@ mod tests {
                     assert!(search(&g.s, g.w, g.h, g.pos as usize, &g.grid, SEARCH_CAP).is_some());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rolls_are_animated() {
+        let shot = |g: &dyn Game, t: Option<f32>, scale: f32| {
+            let (w, h) = g.size();
+            let (v, mut c) = (View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale }, Canvas::default());
+            match t {
+                Some(t) => g.draw_anim(&v, &Theme::LIGHT, &mut c, t),
+                None => g.draw(&v, &Theme::LIGHT, &mut c),
+            }
+            c.cmds
+        };
+        for params in ["solid=cube,w=4,h=4", "solid=octahedron,w=4,h=4"] {
+            let mut game = crate::load("cube", &crate::generate("cube", params, "a").unwrap()).unwrap();
+            assert_eq!(game.anim_ms(), 0);
+            assert!(
+                [key::LEFT, key::RIGHT, key::UP, key::DOWN].into_iter().any(|k| game.input(&Input::Key(k))),
+                "{params}"
+            );
+            for undone in [false, true] {
+                if undone {
+                    assert!(game.undo());
+                }
+                assert_eq!(game.anim_ms(), ROLL_MS, "{params}");
+                let rest = shot(&*game, None, 40.0);
+                assert_ne!(shot(&*game, Some(0.5), 40.0), rest, "{params}");
+                assert_eq!(shot(&*game, Some(1.0), 40.0), rest, "{params}");
+                // Zoomed out there is no motion.
+                assert_eq!(shot(&*game, Some(0.5), 1.0), shot(&*game, None, 1.0), "{params}");
+            }
+            assert!(game.solve());
+            assert_eq!(game.anim_ms(), 0, "{params}");
         }
     }
 }
