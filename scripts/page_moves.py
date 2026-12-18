@@ -119,6 +119,9 @@ class Board:
         await self.settle()
 
     async def button(self, name):
+        # On a narrow or low screen most buttons are in the "more" menu.
+        if await self.page.js(f"document.getElementById('more-menu').contains(document.getElementById('{name}'))"):
+            await self.page.click("#more")
         await self.page.click(f"#{name}")
         await self.settle()
 
@@ -909,6 +912,70 @@ async def narrow_screens(board):
     return "at 390 and 320 px no page runs wide, a fresh board is wholly in the canvas, every button in reach"
 
 
+# Bars on screen, the canvas' height, where undo is, and whether the browser is in full screen.
+FULL = """[['bar', 'foot'].filter((id) => document.getElementById(id).getClientRects().length).length,
+  document.getElementById('board').clientHeight, document.getElementById('undo').parentElement.id,
+  !!document.fullscreenElement]"""
+
+
+async def full_screen(board):
+    """Full screen: the bars go, the board is fitted to the room, and Escape or the button bring them back."""
+    page = board.page
+    try:
+        for width, height in [(1280, 800), (390, 844), (844, 390)]:
+            what = f"full screen at {width}x{height}"
+            await page.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1,
+                            mobile=width < 1000)
+            await board.open("slither", "w=7,h=7", f"full{width}")
+            before = await board.picture()
+            bars, tall, home, _ = await page.js(FULL)
+            check(bars == 2 and home != "float", f"{what}: before, {[bars, home]}")
+            for way_out in ("Escape", "leave-full"):
+                await board.button("full")
+                await board.picture()
+                bars, full, home, _ = await page.js(FULL)
+                check(bars == 0 and home == "float", f"{what}: bars {bars}, undo in {home}")
+                check(full > tall, f"{what}: the canvas is {full} high, was {tall}")
+                _, y0, _, y1, _, ch = seen = await page.js(DRAWN)
+                await board.fitted(7, 7)
+                await board.click(3.5, 3)
+                await board.picture()
+                await board.shot(f"full_{width}")
+                check(y0 >= 0 and y1 <= ch and (y1 - y0 > 0.6 * ch or seen[2] - seen[0] > 0.6 * seen[4]),
+                      f"{what}: not refitted, {seen}")
+                check(await page.js("!document.getElementById('undo').disabled"), f"{what}: a click made no move")
+                await board.button("undo")
+                check(await page.js("document.getElementById('undo').disabled"), f"{what}: undo did nothing")
+                if way_out == "Escape":
+                    await board.key("Escape", 27)
+                else:
+                    await board.button("leave-full")
+                await board.picture()
+                bars, back, home, native = await page.js(FULL)
+                check(bars == 2 and home != "float" and back == tall and not native,
+                      f"{what}: after {way_out}: bars {bars}, height {back} of {tall}, undo in {home}, {native}")
+        check(await page.js(LOST_BUTTONS) == [], f"{what}: buttons out of reach")
+        # The menu: there on a small screen, its buttons work, a press on the board only closes it.
+        await page.click("#more")
+        await board.settle()
+        small = await page.js("[...document.querySelectorAll('#more-menu button')].filter((b) => "
+                              "b.getBoundingClientRect().height < 40).map((b) => b.id || b.textContent)")
+        check(small == [], f"the menu's targets under 40 px: {small}")
+        await board.shot("more_menu")
+        await page.click("#board")
+        await board.settle()
+        check(await page.js("document.getElementById('more-menu').hidden && document.getElementById('undo').disabled"),
+              "a press on the board did not just close the menu")
+    finally:
+        # A failure must not leave the page in full screen for the parts after this one.
+        await page.js("document.getElementById('leave-full').click()")
+        await page.call("Emulation.clearDeviceMetricsOverride")
+        await board.settle()
+    check(await page.js("document.getElementById('more-menu').childElementCount === 0"
+                        " && !!document.getElementById('theme').closest('.group')"), "the menu's buttons are not back")
+    return "full screen hides the bars, refits, takes a move and is left by Escape or its button; the menu holds 40 px"
+
+
 # The ink of the canvas' middle `w` by `h` CSS pixels, as points from its corner (one pixel a CSS pixel).
 MIDDLE = f"""((w, h) => {{
   const c = {CANVAS}, x = c.getContext('2d'), paper = x.getImageData(0, 0, 1, 1).data;
@@ -1105,7 +1172,7 @@ async def tree_lanes(board):
         await board.shot(f"tree-lanes-{width}")
         # The page's own list back, and the panel closed, for what comes after.
         await page.js("document.getElementById('tree-list').replaceWith(window.treeList)")
-        await board.button("tree")
+        await board.key("Escape", 27)
     await page.call("Emulation.clearDeviceMetricsOverride")
 
 
@@ -1190,7 +1257,7 @@ async def two_tabs(board):
 
 
 PARTS = [("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("narrow screens", narrow_screens),
-         ("turned screen", turned), ("view follows", follows), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
+         ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),
          ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
