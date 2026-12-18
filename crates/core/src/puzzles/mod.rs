@@ -7,6 +7,7 @@ pub mod akari;
 pub mod aquarium;
 pub mod arrowpath;
 pub mod battleships;
+pub mod beamsums;
 pub mod binairo;
 pub mod boxpusher;
 pub mod bridges;
@@ -77,6 +78,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &aquarium::Aquarium,
         &arrowpath::ArrowPath,
         &battleships::Battleships,
+        &beamsums::BeamSums,
         &binairo::Binairo,
         &boxpusher::BoxPusher,
         &bridges::Bridges,

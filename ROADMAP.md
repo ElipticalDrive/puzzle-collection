@@ -72,6 +72,7 @@ had. Puzzles are listed under the common name of their genre.
 
 Puzzles whose rules were made for this collection.
 
+- Beam Sums (lanterns to turn; a number is the sum of the distances to those that shine on it)
 - Longest Run (two colours; a number is the longer of the runs through its cell)
 
 ### The client

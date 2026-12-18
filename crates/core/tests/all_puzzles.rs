@@ -132,6 +132,7 @@ const STEPWISE: &[&str] = &[
     "aquarium",
     "arrowpath",
     "battleships",
+    "beamsums",
     "binairo",
     "boxpusher",
     "bridges",
@@ -671,6 +672,7 @@ fn marks(cmds: &[f32], theme: &Theme) -> Vec<[f32; 4]> {
 const WITH_CURSOR: &[&str] = &[
     "akari",
     "arrowpath",
+    "beamsums",
     "binairo",
     "bridges",
     "dominosa",
@@ -966,6 +968,24 @@ fn directed() -> Vec<(&'static str, String)> {
         if last(&play) == "marks checked: wrong" {
             out.push(("raydeduction", last(&play)));
             break;
+        }
+    }
+
+    // A way crossed off a lantern by a drag with the right button, and allowed
+    // again by another.
+    let mut play = start("beamsums", "");
+    let (button, (w, h)) = (Button::Right, play.game().size());
+    for i in 0..w as usize * h as usize {
+        let (x, y) = ((i % w as usize) as f32 + 0.5, (i / w as usize) as f32 + 0.5);
+        for (to_x, to_y) in [(x - 1.0, y), (x + 1.0, y), (x, y - 1.0), (x, y + 1.0)] {
+            for _ in 0..2 {
+                play.input(&Input::Down { x, y, button });
+                play.input(&Input::Drag { x: to_x, y: to_y, button });
+                play.input(&Input::Up { x: to_x, y: to_y, button });
+            }
+            if last(&play).contains("maybe") {
+                out.push(("beamsums", last(&play)));
+            }
         }
     }
     out

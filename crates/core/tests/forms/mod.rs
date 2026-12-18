@@ -10,6 +10,7 @@ akari: A {lamp,dot,cleared}
 aquarium: {fill,drain} to A | drain A | {dry from,unmark} A
 arrowpath: A to D | A to B | cut A-{B,D} | 4500000 links cut
 battleships: A {ship,water,cleared}
+beamsums: A {left,right,up,down,cleared} | A {not,maybe} {left,right,up,down}
 binairo: A colour 2 | A cleared
 boxpusher: walk to A | {step,push} {left,up,right,down}
 bridges: {no bridge,bridge} A-{B,C} | bridge A-{B,C} x4
