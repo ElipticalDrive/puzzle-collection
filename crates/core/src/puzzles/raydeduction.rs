@@ -16,6 +16,8 @@
 //! Every ray is traced with a loop of at most 4*w*h steps, and a trace costs
 //! time proportional to its path, so moves stay cheap on boxes up to 1000x1000.
 
+use std::collections::BTreeSet;
+
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, Tool,
     View, Writer, key,
@@ -112,6 +114,8 @@ impl Puzzle for RayDeduction {
             hidden,
             balls,
             mark: vec![0; w * h],
+            marked: BTreeSet::new(),
+            labelled: BTreeSet::new(),
             nmarks: 0,
             fired: vec![false; n],
             label: vec![0; n],
@@ -250,6 +254,9 @@ struct RayGame {
     balls: Vec<usize>,
     /// 0 empty, 1 ball mark, 2 locked.
     mark: Vec<u8>,
+    /// The cells with a mark or lock, and the positions with a label.
+    marked: BTreeSet<usize>,
+    labelled: BTreeSet<usize>,
     nmarks: usize,
     fired: Vec<bool>,
     /// 0 blank, 1 H, 2 R, n+2 pair number n.
@@ -428,6 +435,13 @@ impl Rules for RayGame {
                 if e != NONE {
                     self.label[e as usize] = le;
                 }
+                for q in [p, e as usize] {
+                    if q < self.label.len() && self.label[q] != 0 {
+                        self.labelled.insert(q);
+                    } else {
+                        self.labelled.remove(&q);
+                    }
+                }
                 self.next = next;
                 inv
             }
@@ -435,11 +449,17 @@ impl Rules for RayGame {
                 let old = self.mark[i];
                 self.nmarks = self.nmarks + (to == 1) as usize - (old == 1) as usize;
                 self.mark[i] = to;
+                if to == 0 {
+                    self.marked.remove(&i);
+                } else {
+                    self.marked.insert(i);
+                }
                 Kind::Mark(i, old)
             }
             Kind::Marks(new) => {
                 let old = std::mem::replace(&mut self.mark, new);
                 self.nmarks = self.mark.iter().filter(|&&m| m == 1).count();
+                self.marked = (0..self.mark.len()).filter(|&i| self.mark[i] != 0).collect();
                 Kind::Marks(old)
             }
         };
@@ -497,26 +517,21 @@ impl Rules for RayGame {
         let (w, h) = (self.w, self.h);
         let (ww, hh) = (w + 2, h + 2);
         let (x0, y0, x1, y1, s) = v.cells(ww, hh);
+        if s != 1 {
+            return self.draw_far(v, t, c);
+        }
         for y in (y0..y1).step_by(s) {
             for x in (x0..x1).step_by(s) {
                 let (ix, iy) = (x >= 1 && x <= w, y >= 1 && y <= h);
-                let (rw, rh) = (s.min(ww - x) as f32, s.min(hh - y) as f32);
                 if ix && iy {
-                    c.rect(x as f32, y as f32, rw, rh, t.given);
+                    c.rect(x as f32, y as f32, 1.0, 1.0, t.given);
                 } else if ix || iy {
                     let p = self.edge_at(x, y);
                     let (fill, _) = self.label_colour(p, t);
                     let fill = if self.err == p as u32 { t.err_bg } else { fill };
-                    if s == 1 {
-                        c.rect(x as f32 + 0.06, y as f32 + 0.06, 0.88, 0.88, fill);
-                    } else {
-                        c.rect(x as f32, y as f32, rw, rh, fill);
-                    }
+                    c.rect(x as f32 + 0.06, y as f32 + 0.06, 0.88, 0.88, fill);
                 }
             }
-        }
-        if s != 1 {
-            return;
         }
         if v.scale >= 5.0 {
             for x in x0.max(1)..x1.min(w + 1) {
@@ -578,6 +593,94 @@ impl Rules for RayGame {
 }
 
 impl RayGame {
+    /// The picture at a stride: the box, the margin, and the marks, balls and
+    /// fired positions as blocks big enough to see. Few of them are drawn one
+    /// by one, so none is lost between samples; more than there are samples in
+    /// view are sampled instead.
+    fn draw_far(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let (w, h) = (self.w, self.h);
+        let (ww, hh) = ((w + 2) as f32, (h + 2) as f32);
+        let inner = View { x0: v.x0 - 1.0, y0: v.y0 - 1.0, x1: v.x1 - 1.0, y1: v.y1 - 1.0, scale: v.scale };
+        let (x0, y0, x1, y1, s) = inner.cells(w, h);
+        c.rect(x0 as f32 + 1.0, y0 as f32 + 1.0, (x1 - x0) as f32, (y1 - y0) as f32, t.given);
+        // How thick the margin and how large a mark is drawn, in cells.
+        let big = (s as f32).max(4.0 / v.scale.max(1e-6)).min(w.min(h) as f32);
+        for (x, y, rw, rh) in
+            [(0.0, 0.0, ww, big), (0.0, hh - big, ww, big), (0.0, 0.0, big, hh), (ww - big, 0.0, big, hh)]
+        {
+            c.rect(x, y, rw, rh, t.cell);
+        }
+        let colour = |i: usize| match self.mark[i] {
+            _ if self.won && self.hidden[i] => Some(t.good),
+            1 => Some(t.accent),
+            2 => Some(t.ink_soft),
+            _ => None,
+        };
+        let revealed: &[usize] = if self.won { &self.balls } else { &[] };
+        let samples = (x1 - x0).div_ceil(s) * (y1 - y0).div_ceil(s);
+        if self.marked.len() + revealed.len() <= samples {
+            for &i in self.marked.iter().chain(revealed) {
+                let (x, y) = (i % w, i / w);
+                if let Some(col) = colour(i)
+                    && (x0..x1).contains(&x)
+                    && (y0..y1).contains(&y)
+                {
+                    let at = |a: usize, n: usize| ((a / s * s) as f32).min(n as f32 - big) + 1.0;
+                    c.rect(at(x, w), at(y, h), big, big, col);
+                }
+            }
+        } else {
+            for y in (y0..y1).step_by(s) {
+                let mut x = x0;
+                while x < x1 {
+                    let col = colour(y * w + x);
+                    let start = x;
+                    x += s;
+                    while x < x1 && colour(y * w + x) == col {
+                        x += s;
+                    }
+                    if let Some(col) = col {
+                        let (rw, rh) = ((x.min(w) - start) as f32, s.min(h - y) as f32);
+                        c.rect(start as f32 + 1.0, y as f32 + 1.0, rw, rh, col);
+                    }
+                }
+            }
+        }
+        // The fired positions; there are at most as many as the margin is long.
+        for &p in &self.labelled {
+            let (x, y) = self.edge_cell(p);
+            if x as f32 + 1.0 < v.x0 || x as f32 > v.x1 || y as f32 + 1.0 < v.y0 || y as f32 > v.y1 {
+                continue;
+            }
+            let fill = match self.label[p] {
+                _ if self.err == p as u32 => t.err,
+                1 | 2 => t.ink_soft,
+                _ => self.label_colour(p, t).0,
+            };
+            let (cw, ch) = (ww - big, hh - big);
+            let (x, y) = ((x as f32).min(cw), (y as f32).min(ch));
+            c.rect(x, y, big, big, fill);
+        }
+        let (fw, fh) = (w as f32 + 1.0, h as f32 + 1.0);
+        for (ax, ay, bx, by) in [(1.0, 1.0, fw, 1.0), (1.0, fh, fw, fh), (1.0, 1.0, 1.0, fh), (fw, 1.0, fw, fh)] {
+            c.line(ax, ay, bx, by, 0.0, t.grid_bold);
+        }
+    }
+
+    /// The margin cell of an edge position, in drawing coordinates.
+    fn edge_cell(&self, p: usize) -> (usize, usize) {
+        let (w, h) = (self.w, self.h);
+        if p < w {
+            (p + 1, 0)
+        } else if p < 2 * w {
+            (p - w + 1, h + 1)
+        } else if p < 2 * w + h {
+            (0, p - 2 * w + 1)
+        } else {
+            (w + 1, p - 2 * w - h + 1)
+        }
+    }
+
     /// The edge position of a margin cell given in drawing coordinates.
     fn edge_at(&self, x: usize, y: usize) -> usize {
         let (w, h) = (self.w, self.h);
@@ -733,5 +836,55 @@ mod tests {
             assert_eq!((pw, ph), (w, h));
             assert!(base <= n.max(1) && balls.len() >= base && balls.len() <= base + range);
         }
+    }
+
+    /// Draws the whole board far out and returns the rectangles' colours; all
+    /// of them and every line must lie on the board, and there must be no more
+    /// than one command per sample and a few.
+    fn far(g: &dyn Fn(&View, &mut Canvas), (w, h): (f32, f32)) -> Vec<u32> {
+        let view = View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 0.7 };
+        let mut c = Canvas::default();
+        g(&view, &mut c);
+        let samples = (w / view.stride() as f32 + 1.0) * (h / view.stride() as f32 + 1.0);
+        let (mut at, mut n, mut colours) = (0, 0, Vec::new());
+        while at < c.cmds.len() {
+            let a = &c.cmds[at..];
+            match a[0] as u32 {
+                1 => {
+                    assert!(a[1] >= 0.0 && a[2] >= 0.0 && a[1] + a[3] <= w && a[2] + a[4] <= h, "{:?}", &a[1..5]);
+                    colours.push(a[5] as u32);
+                    at += 6;
+                }
+                2 => {
+                    assert!(a[1].min(a[2]) >= -0.1 && a[3] <= w + 0.1 && a[4] <= h + 0.1, "{:?}", &a[1..5]);
+                    at += 7;
+                }
+                op => panic!("op {op} far out"),
+            }
+            n += 1;
+        }
+        assert!((n as f32) <= samples + 16.0, "{n} commands for {samples} samples");
+        colours
+    }
+
+    #[test]
+    fn a_far_view_shows_every_mark_and_fired_position() {
+        let desc = generate("raydeduction", "w=1000,h=1000,balls=20000,range=0", "far").unwrap();
+        let mut game = load("raydeduction", &desc).unwrap();
+        let t = Theme::LIGHT;
+        let draw = |game: &dyn Game| far(&|v, c| game.draw(v, &t, c), game.size());
+        assert!(!draw(&*game).contains(&t.accent));
+        // A mark and a lock between the samples, and a fired position.
+        click(&mut *game, 2.5, 2.5, Button::Left);
+        click(&mut *game, 500.5, 900.5, Button::Right);
+        click(&mut *game, 1001.5, 501.5, Button::Left);
+        let seen = draw(&*game);
+        assert!([t.accent, t.ink_soft].iter().all(|col| seen.contains(col)), "{seen:?}");
+        let before = seen.len();
+        assert!(game.undo());
+        assert!(draw(&*game).len() < before);
+        // Solved: more balls than some views have samples.
+        assert!(game.solve());
+        assert!(draw(&*game).contains(&t.good));
     }
 }
