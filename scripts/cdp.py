@@ -6,7 +6,9 @@ sandbox, which the CI runner does not let it set up.
 
 No wait for the browser is without an end, and every script that starts one does it here: in a
 process group of its own, ended with `stop` however the block is left, its profile in a
-`scratch` directory. `cdp.py --self-test` shows that with stand-ins for a browser."""
+`scratch` directory. A script that is itself killed (SIGKILL, or a signal it does not handle)
+leaves no such group either: `launch` sets a watcher beside each. `cdp.py --self-test` shows
+that with stand-ins for a browser."""
 import asyncio, collections, contextlib, functools, http.server, json, os, shutil, signal, subprocess, sys
 import tempfile, threading, time, urllib.request
 from pathlib import Path
@@ -14,6 +16,17 @@ from pathlib import Path
 SHOTS = Path(__file__).resolve().parents[1] / "target/shots"
 START_WAIT = 30  # seconds for a started browser to name its DevTools port
 CALL_WAIT = 60  # seconds for the browser to answer one request
+
+# The watcher's shell program. It reads the group to watch, then waits for one more line, which
+# `stop` writes once the group has ended. The pipe's end without that line means the script is
+# gone, however it died, and the watcher ends the group: TERM, then KILL after 3 s.
+WATCH = """read group || exit 0
+read ended && exit 0
+kill -s TERM "-$group" || exit 0
+n=0
+while [ $n -lt 30 ] && kill -s 0 "-$group"; do sleep 0.1; n=$((n + 1)); done
+kill -s KILL "-$group"
+"""
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -57,12 +70,32 @@ def stop(process):
             pass
         time.sleep(0.5)
     process.wait()
+    watcher = process.__dict__.pop("watcher", None)  # there is none at a second `stop`
+    if watcher:
+        with contextlib.suppress(OSError):
+            watcher.stdin.write(b"ended\n")
+        watcher.stdin.close()
+        watcher.wait()
 
 
-def launch(command):
-    """`command` as a process leading its own group, its standard error a pipe to read."""
-    return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                            errors="replace", start_new_session=True)
+def launch(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=None):
+    """`command` as a process leading its own group, its standard error a pipe to read unless
+    said otherwise, to be ended with `stop`. Every browser and server is started here."""
+    # The watcher is there first, in a session of its own, so that what ends the script's group
+    # or terminal does not end it. Only this script holds the writing end of its pipe.
+    watcher = subprocess.Popen(["sh", "-c", WATCH], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, bufsize=0, start_new_session=True)
+    try:
+        process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env, text=True, errors="replace",
+                                   start_new_session=True)
+    except BaseException:
+        watcher.stdin.close()
+        watcher.wait()
+        raise
+    process.watcher = watcher
+    with contextlib.suppress(OSError):
+        watcher.stdin.write(f"{process.pid}\n".encode())
+    return process
 
 
 @contextlib.contextmanager
@@ -89,17 +122,21 @@ def scratch():
     place (in /run/user), where nothing of ours would ever be removed (52 profiles had filled
     it on 2026-12-18).
 
-    Inside the block SIGTERM ends the script as an exception does, so that the browser started
-    there is stopped and the directory removed; Ctrl-C is an exception already."""
+    Inside the block SIGTERM, SIGHUP and SIGQUIT end the script as an exception does, so that the
+    browser started there is stopped and the directory removed; Ctrl-C is an exception already.
+    An ignored SIGHUP or SIGQUIT (nohup, a background shell) stays ignored."""
     SHOTS.mkdir(parents=True, exist_ok=True)
     main = threading.current_thread() is threading.main_thread()  # only it may set a handler
-    before = signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM)) if main else None
+    before = {}
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT) if main else ():
+        if number == signal.SIGTERM or signal.getsignal(number) != signal.SIG_IGN:
+            before[number] = signal.signal(number, lambda got, _: sys.exit(128 + got))
     try:
         with tempfile.TemporaryDirectory(dir=SHOTS, prefix=".run-") as directory:
             yield directory
     finally:
-        if main:
-            signal.signal(signal.SIGTERM, before)
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 def start(command, wait):
@@ -231,9 +268,9 @@ class Page:
             await self.call("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", clickCount=1)
 
 
-def gone(group):
-    """Whether the process group `group` ends within a few seconds (a zombie still counts in it)."""
-    for _ in range(100):
+def gone(group, seconds=5):
+    """Whether the process group `group` ends within `seconds` (a zombie still counts in it)."""
+    for _ in range(seconds * 20):
         try:
             os.killpg(group, 0)
         except ProcessLookupError:
@@ -284,6 +321,46 @@ def ending_test():
     finally:
         signal.signal(signal.SIGINT, interrupt)
     print("ok: a browser is ended with its group and its directory on every way out")
+
+
+def killed_child(directory):
+    """For `killed_test`: a script with a stand-in for a browser, which waits to be killed."""
+    global SHOTS
+    SHOTS = Path(directory)  # what a killed script leaves is removed with the test's directory
+    for number in (signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(number, signal.SIG_DFL)
+    # It and its `sleep` ignore TERM, so that only the KILL which follows ends them.
+    with scratch(), running(["sh", "-c", "trap '' TERM; sleep 100 & wait"]) as process:
+        (SHOTS / "pids.new").write_text(f"{process.pid} {process.watcher.pid}")
+        (SHOTS / "pids.new").rename(SHOTS / "pids")
+        time.sleep(100)
+
+
+def killed_test():
+    """A script ended by a signal from outside leaves neither its browser nor the watcher."""
+    with running(["true"]) as process:
+        watcher = process.watcher
+    assert watcher.returncode == 0 and gone(watcher.pid), "the watcher of an ended process was left"
+    for number in (signal.SIGHUP, signal.SIGQUIT, signal.SIGKILL):
+        with scratch() as tmp:
+            tmp = Path(tmp)
+            child = launch([sys.executable, str(Path(__file__).resolve()), "--killed-child", str(tmp)], stderr=None)
+            try:
+                for _ in range(400):
+                    if (tmp / "pids").exists():
+                        break
+                    time.sleep(0.05)
+                group, watcher = map(int, (tmp / "pids").read_text().split())
+                os.kill(child.pid, number)
+                child.wait(10)
+                assert gone(group, 10), f"{number.name}: the process group was left"
+                assert gone(watcher, 10), f"{number.name}: the watcher was left"
+                if number != signal.SIGKILL:
+                    assert child.returncode == 128 + number, f"{number.name}: ended with {child.returncode}"
+                    assert not list(tmp.glob(".run-*")), f"{number.name}: the directory was left"
+            finally:
+                stop(child)
+    print("ok: a script killed by SIGHUP, SIGQUIT or SIGKILL leaves no browser and no watcher")
 
 
 def self_test():
@@ -344,7 +421,10 @@ def self_test():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--killed-child"]:
+        sys.exit(killed_child(sys.argv[2]))
     if sys.argv[1:] != ["--self-test"]:
         sys.exit("usage: cdp.py --self-test")
     self_test()
     ending_test()
+    killed_test()
