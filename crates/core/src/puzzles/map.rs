@@ -9,8 +9,9 @@
 //! 2. Colour the region graph greedily. A region with no free colour first
 //!    tries to recolour one neighbour; failing that it is merged with all
 //!    neighbours of its rarest neighbouring colour, which is always a valid
-//!    step. So any number of colours from 3 up always succeeds, at the cost
-//!    of a few regions when 3 colours are asked for.
+//!    step. So any number of colours from 3 up always succeeds. The regions
+//!    lost that way, when 3 or 4 colours are asked for, are made up by
+//!    cutting large ones in two ([`split`]).
 //! 3. Hand out pre-coloured regions until the rest follows by pure
 //!    deduction ("only one colour left here"), which makes the solution
 //!    unique. Small maps then drop every clue that is not needed.
@@ -110,9 +111,9 @@ impl Puzzle for Map {
                 smooth(&grid, &mut cells);
             }
             let (mut cells, mut sol) = colour(&grid, cells, n, c, rng);
-            // Colouring may have merged regions. Square maps stay as old seeds
-            // made them; the others get their count back, or are grown anew.
-            if grid.m == 1 || split(&grid, &mut cells, &mut sol, n, c, rng) {
+            // Colouring may have merged regions: the map gets its count back,
+            // or is grown anew.
+            if split(&grid, &mut cells, &mut sol, n, c, rng) {
                 break (cells, sol);
             }
         };
@@ -283,6 +284,16 @@ impl Lattice {
         }
     }
 
+    /// The tiles over the edges of a tile.
+    fn around(&self, t: usize) -> [Option<usize>; 4] {
+        if self.m == 2 {
+            let [a, b, c] = self.triangle(t).1;
+            [a, b, c, None]
+        } else {
+            [key::LEFT, key::RIGHT, key::UP, key::DOWN].map(|arrow| self.beside(t, arrow))
+        }
+    }
+
     /// The tile of a square at (u, v) in it, each 0 to 1.
     fn within(&self, (x, y): (usize, usize), (u, v): (f32, f32)) -> usize {
         let right = self.m == 2 && if (x + y).is_multiple_of(2) { u > v } else { u + v > 1.0 };
@@ -401,44 +412,76 @@ fn smooth(grid: &Lattice, cells: &mut [u32]) {
     }
 }
 
-/// Cut regions of half squares in two until there are `n`, keeping each in one
+/// Cut regions in two until there are `n`, keeping each in one
 /// piece and the colouring proper; false if no region can be cut any more.
 ///
 /// The part cut off is a branch of a spanning tree of its region, so both it
 /// and the rest are whole; it takes a colour that none of its neighbours has.
 fn split(grid: &Lattice, cells: &mut [u32], sol: &mut Vec<u8>, n: usize, c: usize, rng: &mut Rng) -> bool {
+    // Buffers for all regions: the tiles a tree has, the tree and its sums.
+    let mut seen = vec![false; cells.len()];
+    let (mut tree, mut taken, mut weight) = (Vec::new(), Vec::new(), Vec::new());
     while sol.len() < n {
         let before = sol.len();
-        let mut tiles = vec![Vec::new(); before];
-        for (t, &r) in cells.iter().enumerate() {
-            tiles[r as usize].push(t);
+        // The tiles of region r are tiles[off[r]..off[r + 1]].
+        let mut off = vec![0usize; before + 1];
+        for &r in cells.iter() {
+            off[r as usize + 1] += 1;
         }
-        // The largest first.
-        let mut order: Vec<usize> = (0..before).collect();
-        order.sort_by_key(|&r| std::cmp::Reverse(tiles[r].len()));
+        for r in 0..before {
+            off[r + 1] += off[r];
+        }
+        let mut next = off.clone();
+        let mut tiles = vec![0u32; cells.len()];
+        for (t, &r) in cells.iter().enumerate() {
+            tiles[next[r as usize]] = t as u32;
+            next[r as usize] += 1;
+        }
+        // The largest first, equals by number: counted into places by size.
+        let largest = (0..before).map(|r| off[r + 1] - off[r]).max().unwrap_or(0);
+        let mut place = vec![0usize; largest + 1];
+        for r in 0..before {
+            place[off[r + 1] - off[r]] += 1;
+        }
+        let mut sum = 0;
+        for p in place.iter_mut().rev() {
+            sum += std::mem::replace(p, sum);
+        }
+        let mut order = vec![0usize; before];
+        for r in 0..before {
+            let p = &mut place[off[r + 1] - off[r]];
+            order[*p] = r;
+            *p += 1;
+        }
         for r in order {
-            let size = tiles[r].len();
+            let size = off[r + 1] - off[r];
             if sol.len() == n || size < 2 {
                 break;
             }
             // The tree, breadth first: each tile with its parent's place.
-            let mut tree = vec![(tiles[r][rng.below(size)], 0)];
-            let mut seen = std::collections::HashSet::from([tree[0].0]);
+            tree.clear();
+            tree.push((tiles[off[r] + rng.below(size)] as usize, 0));
+            seen[tree[0].0] = true;
             // The colours a branch may not take: its region's and its neighbours'.
-            let mut taken = vec![1u64 << (sol[r] - 1); size];
+            taken.clear();
+            taken.resize(size, 1u64 << (sol[r] - 1));
             let mut head = 0;
             while head < tree.len() {
-                for t in grid.triangle(tree[head].0).1.into_iter().flatten() {
+                for t in grid.around(tree[head].0).into_iter().flatten() {
                     let other = cells[t] as usize;
                     if other != r {
                         taken[head] |= 1 << (sol[other] - 1);
-                    } else if seen.insert(t) {
+                    } else if !std::mem::replace(&mut seen[t], true) {
                         tree.push((t, head));
                     }
                 }
                 head += 1;
             }
-            let mut weight = vec![1usize; size];
+            for &(t, _) in &tree {
+                seen[t] = false;
+            }
+            weight.clear();
+            weight.resize(size, 1usize);
             for i in (1..size).rev() {
                 let up = tree[i].1;
                 weight[up] += weight[i];
@@ -495,7 +538,7 @@ impl Adj {
                 }
             }
         }
-        pairs.sort_unstable();
+        sort_pairs(&mut pairs, n);
         pairs.dedup();
         let mut off = vec![0u32; n + 1];
         for &p in &pairs {
@@ -520,6 +563,31 @@ impl Adj {
     fn of(&self, r: usize) -> &[u32] {
         &self.list[self.off[r] as usize..self.off[r + 1] as usize]
     }
+}
+
+/// Sort pairs of regions below `n`, the first in the high half: they are put
+/// into the places of their first region, then sorted among those few.
+fn sort_pairs(pairs: &mut Vec<u64>, n: usize) {
+    let mut end = vec![0usize; n + 1];
+    for &p in pairs.iter() {
+        end[(p >> 32) as usize + 1] += 1;
+    }
+    for i in 0..n {
+        end[i + 1] += end[i];
+    }
+    let mut sorted = vec![0u64; pairs.len()];
+    for &p in pairs.iter() {
+        let at = &mut end[(p >> 32) as usize];
+        sorted[*at] = p;
+        *at += 1;
+    }
+    // Each region's end has moved to where the next one began.
+    let mut start = 0;
+    for &e in &end[..n] {
+        sorted[start..e].sort_unstable();
+        start = e;
+    }
+    *pairs = sorted;
 }
 
 fn find(parent: &mut [u32], mut r: u32) -> u32 {
@@ -1305,14 +1373,14 @@ mod tests {
     }
 
     #[test]
-    fn diagonal_maps_have_the_regions_asked_for() {
+    fn maps_have_the_regions_asked_for() {
         let sizes = [(2, 2), (3, 2), (2, 9), (7, 5), (20, 15), (30, 20), (64, 41)];
         for (w, h) in sizes {
             for n in [2, 3, w * h / 10, w * h / 5, w * h / 2] {
                 let n = n.clamp(2, w * h / 2);
-                for c in [3, 4, 5, 64] {
-                    for seed in 0..8 {
-                        let params = format!("w={w},h={h},n={n},c={c},m=2");
+                for c in [3, 4, 5, 6, 64] {
+                    for (m, seed) in (0..16).map(|i| (1 + i / 8, i % 8)) {
+                        let params = format!("w={w},h={h},n={n},c={c},m={m}");
                         let game = parse(&crate::generate("map", &params, &seed.to_string()).unwrap()).unwrap();
                         assert_eq!(game.sol.len(), n, "{params} seed {seed}");
                         for r in 0..n {
@@ -1328,7 +1396,7 @@ mod tests {
                             pieces += 1;
                             let mut stack = vec![start];
                             while let Some(t) = stack.pop() {
-                                for o in game.grid.triangle(t).1.into_iter().flatten() {
+                                for o in game.grid.around(t).into_iter().flatten() {
                                     if game.cells[o] == game.cells[start] && std::mem::take(&mut left[o]) {
                                         stack.push(o);
                                     }
@@ -1395,10 +1463,9 @@ mod tests {
     /// were before borders could be diagonal (values taken then).
     #[test]
     fn square_maps_are_what_they_were() {
-        const WERE: [(&str, [u64; 3]); 5] = [
+        const WERE: [(&str, [u64; 3]); 4] = [
             ("", [14987902855245725401, 11672313181926378367, 9451385184279869376]),
             ("w=20,h=15,n=30,c=4", [5287363852922757136, 342709975979765357, 4961464530580559366]),
-            ("w=30,h=20,n=60,c=3", [6842740632186655025, 13300174664698025161, 7487675695230424037]),
             ("w=47,h=31,n=300,c=20", [13356721518801962588, 10632107582016509337, 11519575853479635864]),
             ("w=200,h=140,n=4000,c=6", [10085417928328310440, 8077391406413962295, 2874706343004718632]),
         ];
@@ -1444,6 +1511,28 @@ mod tests {
             old[1..5].copy_from_slice(&sum.to_le_bytes());
             assert_eq!([hash(desc.clone()), hash(pictures), hash(old.clone())], were, "{params}");
             assert_eq!(Saved::parse(&old).unwrap().resume(&desc).unwrap().save(), save);
+        }
+    }
+
+    /// Square maps that the colouring merged no regions of are what they were
+    /// before merged maps got their regions back (values taken then).
+    #[test]
+    fn square_maps_without_merges_are_what_they_were() {
+        const WERE: [(&str, &str, u64); 11] = [
+            ("w=2,h=2,n=2,c=3", "0", 0x7490a9d5450686da),
+            ("w=13,h=9,n=20,c=3", "7", 0xa44fc9693f765612),
+            ("w=20,h=15,n=30,c=4", "0", 0x487582f2e5444fdb),
+            ("w=20,h=15,n=30,c=4", "1", 0xb1f67abbad72471b),
+            ("w=30,h=20,n=300,c=6", "0", 0x8931fa38ce7e5dbc),
+            ("w=30,h=20,n=300,c=6", "1", 0xfebe4d20d9de877d),
+            ("w=47,h=31,n=200,c=4", "2", 0x9f02cec8b9159d96),
+            ("w=47,h=31,n=200,c=4", "6", 0xd9fa713633f264f3),
+            ("w=200,h=140,n=4000,c=6", "0", 0x966e0edc389aa648),
+            ("w=200,h=140,n=4000,c=6", "1", 0x95ed86c3fc0d842f),
+            ("w=2,h=2,n=2,c=3", "1", 0x7490a7d545068374),
+        ];
+        for (params, seed, were) in WERE {
+            assert_eq!(hash(crate::generate("map", params, seed).unwrap()), were, "{params} {seed}");
         }
     }
 
