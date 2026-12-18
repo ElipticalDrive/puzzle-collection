@@ -31,7 +31,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer, key,
 };
 
 pub struct Masyu;
@@ -93,7 +94,8 @@ impl Puzzle for Masyu {
          and follows by reasoning: easy boards have many circles and need only the circles and loose ends, normal \
          ones also that the loop must not close early, hard ones have the fewest circles and may need trying a \
          line to see it fail. On bigger boards any loop that obeys the rules wins and the difficulty changes \
-         nothing."
+         nothing. Keys: the arrows move a frame; W, A, S and D draw or remove the line from its cell to the \
+         neighbour on that side, Enter does as D and X as S. Crosses and drags need the pointer."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -185,6 +187,7 @@ fn parse(desc: &[u8]) -> Result<MasyuGame, String> {
         drag: None,
         dragged: false,
         stroke: None,
+        cursor: Cursor::new(w, h),
     })
 }
 
@@ -817,6 +820,7 @@ struct MasyuGame {
     drag: Option<usize>,
     dragged: bool,
     stroke: Option<u8>,
+    cursor: Cursor,
 }
 
 struct Segment {
@@ -1044,6 +1048,28 @@ impl MasyuGame {
         if mv.is_empty() { Act::None } else { Act::Move(mv) }
     }
 
+    /// A key's line from cell `i` to its neighbour in direction `d`. Not during a
+    /// stroke, whose segments are on the board but not yet a move.
+    fn key_side(&self, i: usize, d: usize) -> Act<MasyuMove> {
+        match self.g.edge(i, d) {
+            Some(e) if self.path.is_empty() => Act::Move(vec![(e as u32, Self::stroke_for(Button::Left, self.e[e]))]),
+            _ => Act::None,
+        }
+    }
+
+    /// W, A, S, D. While the cursor is hidden they only show it, as its own keys do.
+    fn side_key(&mut self, code: u32) -> Act<MasyuMove> {
+        // In the order of the directions: right, down, left, up.
+        let Some(d) = char::from_u32(code).and_then(|c| "dsaw".find(c.to_ascii_lowercase())) else {
+            return Act::None;
+        };
+        let Some(i) = self.cursor.cell() else {
+            self.cursor.key(key::ENTER);
+            return Act::Redraw;
+        };
+        self.key_side(i, d)
+    }
+
     /// A circle broken beyond repair by what surrounds it.
     fn broken(&self, c: usize) -> bool {
         if self.ok[c] || self.deg[c] < 2 {
@@ -1070,6 +1096,7 @@ impl Rules for MasyuGame {
     fn input(&mut self, input: &Input) -> Act<MasyuMove> {
         match *input {
             Input::Down { x, y, button } if button != Button::Middle => {
+                let hidden = self.cursor.pointer(cell_at(x, y, self.g.w, self.g.h));
                 // A stroke whose release never came is finished now.
                 let mv = self.lift();
                 self.press = Some((x, y, button));
@@ -1078,7 +1105,7 @@ impl Rules for MasyuGame {
                 self.tip = self.drag.unwrap_or(0);
                 self.dragged = false;
                 self.stroke = None;
-                if mv.is_empty() { Act::None } else { Act::Move(mv) }
+                if mv.is_empty() { Act::None.or_redraw(hidden) } else { Act::Move(mv).or_redraw(hidden) }
             }
             Input::Drag { x, y, button: Button::Left } if self.press.is_some_and(|p| p.2 == Button::Left) => {
                 if self.drag.is_none() {
@@ -1108,6 +1135,12 @@ impl Rules for MasyuGame {
                 let Some(e) = self.nearest(x, y) else { return Act::None };
                 Act::Move(vec![(e as u32, Self::stroke_for(button, self.e[e]))])
             }
+            // A cell has no click of its own: Enter and X are its lines to the right and below.
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.key_side(i, if button == Button::Left { 0 } else { 1 }),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => self.side_key(code),
+            },
             _ => Act::None,
         }
     }
@@ -1163,6 +1196,14 @@ impl Rules for MasyuGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c);
+        self.cursor.draw(v, t, c);
+    }
+}
+
+impl MasyuGame {
+    /// The board without the cursor.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let (w, h) = (self.g.w, self.g.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
@@ -1267,6 +1308,7 @@ impl Rules for MasyuGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
     use crate::{generate, load};
 
     fn parsed(w: usize, h: usize, seed: &str) -> MasyuGame {
@@ -1404,6 +1446,32 @@ mod tests {
             assert!(game.undo());
             assert!(!game.solved());
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let d = generate("masyu", "", "keys").unwrap();
+        let puzzle = parse(&d).unwrap();
+        let (g, sol) = (puzzle.g, puzzle.sol);
+        let mut game = load("masyu", &d).unwrap();
+        // A side's key only shows the hidden cursor.
+        assert!(game.input(&Input::Key('d' as u32)) && !game.can_undo());
+        let mut at = 0;
+        for (n, e) in (0..2 * g.w * g.h).filter(|&e| sol[e / 2] >> (e % 2) & 1 == 1).enumerate() {
+            assert!(!game.solved());
+            // By turns from both of the line's cells, with every key that draws.
+            let (a, b) = g.ends(e);
+            let (i, code) = match (e % 2 == 0, n % 4) {
+                (true, 0) => (a, key::ENTER),
+                (true, 1 | 3) => (b, 'A' as u32),
+                (true, _) => (a, 'd' as u32),
+                (false, 0) => (a, 'x' as u32),
+                (false, 1 | 3) => (b, 'w' as u32),
+                (false, _) => (a, 's' as u32),
+            };
+            press_at(game.as_mut(), g.w, &mut at, i, code);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

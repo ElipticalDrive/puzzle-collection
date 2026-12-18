@@ -26,8 +26,10 @@
 //! (x, y) to (x+1, y)), then `(w+1)*h` vertical ones (from (x, y) to
 //! (x, y+1)). Vertices are `y*(w+1) + x`.
 
+use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer, key,
 };
 
 pub struct Slither;
@@ -70,7 +72,9 @@ impl Puzzle for Slither {
         "Click an edge between two dots to draw a line, again to remove it; right-click to mark it with a cross \
          (no line). Drag from dot to dot to draw several. The loop may not cross or branch. Up to 2500 cells \
          there is exactly one loop and it can be found by reasoning alone; larger boards show every number \
-         and any single loop that meets them all wins."
+         and any single loop that meets them all wins. \
+         Keys: the arrows move a frame; W, A, S and D draw or remove the line on that side of its cell, Enter \
+         does as D and X as S. Crosses and drags need the pointer."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -595,6 +599,7 @@ struct SlitherGame {
     stroke: u8,
     kind: u8,
     last: usize,
+    cursor: Cursor,
 }
 
 /// A list of (edge, new state).
@@ -638,6 +643,7 @@ impl SlitherGame {
             stroke: LINE,
             kind: LINE,
             last: NO,
+            cursor: Cursor::new(g.w, g.h),
         }
     }
 
@@ -708,6 +714,29 @@ impl SlitherGame {
         if ok { ry as usize * (self.g.w + 1) + rx as usize } else { NO }
     }
 
+    /// What a click that makes `kind` marks does to edge `e`: put one, or take it away.
+    fn toggled(&self, e: usize, kind: u8) -> u8 {
+        if self.e[e] == kind { UNK } else { kind }
+    }
+
+    /// A key's line on side `k` of cell `c`, in the order of `cell_edges`.
+    fn key_side(&self, c: usize, k: usize) -> Act<SlitherMove> {
+        let e = self.g.cell_edges(c)[k];
+        Act::Move(SlitherMove(vec![(e as u32, self.toggled(e, LINE))]))
+    }
+
+    /// W, A, S, D. While the cursor is hidden they only show it, as its own keys do.
+    fn side_key(&mut self, code: u32) -> Act<SlitherMove> {
+        let Some(k) = char::from_u32(code).and_then(|c| "wdsa".find(c.to_ascii_lowercase())) else {
+            return Act::None;
+        };
+        let Some(c) = self.cursor.cell() else {
+            self.cursor.key(key::ENTER);
+            return Act::Redraw;
+        };
+        self.key_side(c, k)
+    }
+
     /// Edges along a straight run of vertices from `a` to `b`.
     fn path(&self, a: usize, b: usize) -> Vec<usize> {
         let s = self.g.w + 1;
@@ -732,15 +761,16 @@ impl Rules for SlitherGame {
     fn input(&mut self, input: &Input) -> Act<SlitherMove> {
         match *input {
             Input::Down { x, y, button } if button != Button::Middle => {
+                let hidden = self.cursor.pointer(cell_at(x, y, self.g.w, self.g.h));
                 self.kind = if button == Button::Left { LINE } else { CROSS };
                 self.last = self.nearest_vertex(x, y);
                 let e = self.nearest_edge(x, y);
                 if e == NO {
                     self.stroke = self.kind;
-                    return Act::None;
+                    return Act::None.or_redraw(hidden);
                 }
-                self.stroke = if self.e[e] == self.kind { UNK } else { self.kind };
-                Act::Move(SlitherMove(vec![(e as u32, self.stroke)]))
+                self.stroke = self.toggled(e, self.kind);
+                Act::Move(SlitherMove(vec![(e as u32, self.stroke)])).or_redraw(hidden)
             }
             Input::Drag { x, y, button } if button != Button::Middle => {
                 let v = self.nearest_vertex(x, y);
@@ -759,6 +789,12 @@ impl Rules for SlitherGame {
                     .collect();
                 if changes.is_empty() { Act::None } else { Act::Move(SlitherMove(changes)) }
             }
+            // A cell has no click of its own: Enter and X are its right and bottom sides.
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(c, button) => self.key_side(c, if button == Button::Left { 1 } else { 2 }),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => self.side_key(code),
+            },
             _ => Act::None,
         }
     }
@@ -813,6 +849,14 @@ impl Rules for SlitherGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c);
+        self.cursor.draw(v, t, c);
+    }
+}
+
+impl SlitherGame {
+    /// The board without the cursor.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let g = self.g;
         let (w, h) = (g.w, g.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
@@ -920,6 +964,7 @@ impl Rules for SlitherGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
     use crate::{generate, load};
 
     fn decode(desc: &[u8]) -> (G, Vec<bool>, Vec<u8>) {
@@ -1023,6 +1068,32 @@ mod tests {
             game.undo();
             assert!(!game.solved());
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = generate("slither", "", "keys").unwrap();
+        let (g, inside, _) = decode(&desc);
+        let mut game = load("slither", &desc).unwrap();
+        // A side's key only shows the hidden cursor.
+        assert!(game.input(&Input::Key('d' as u32)) && !game.can_undo());
+        let mut at = 0;
+        for (n, e) in (0..g.edges()).filter(|&e| g.boundary(&inside, e)).enumerate() {
+            assert!(!game.solved());
+            // By turns from both of the edge's cells, with every key that draws.
+            let sides = g.sides(e);
+            let c = if sides[n % 2] != NO { sides[n % 2] } else { sides[(n + 1) % 2] };
+            let code = match g.cell_edges(c).iter().position(|&x| x == e).unwrap() {
+                0 => 'w' as u32,
+                1 if n % 4 < 2 => key::ENTER,
+                1 => 'D' as u32,
+                2 if n % 4 < 2 => 'x' as u32,
+                2 => 's' as u32,
+                _ => 'a' as u32,
+            };
+            press_at(game.as_mut(), g.w, &mut at, c, code);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
