@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """check: the gate. Prints only problems and totals; full output in target/logs/.
 
-  check.py [fmt] [clippy] [test [FILTER...]] [wasm]     the named checks, in that order
+  check.py [fmt] [clippy] [test [FILTER...]] [wasm] [page]   the named checks, in that order
   check.py all                                          every check
 
   fmt      cargo fmt --all --check
@@ -9,17 +9,24 @@
   test     cargo test on the whole workspace; with FILTERs (words after `test` that are not
            check names), only efpc-core tests whose name contains one of them
   wasm     the engine builds for wasm32-unknown-unknown (release)
+  page     the page and every puzzle of it run without an error in a headless Chromium
+           (page_test.py), and a built site moves to a new version (update_test.py); skipped
+           without a Chromium or the `websockets` module, unless CI is set: then it fails
 
 Exit 0 when everything named passed. Run it alone, never through a pipe: a pipe's exit code
 is the last command's, so `check.py ... | tail && git commit` commits on a failure."""
+import importlib.util
+import os
 import pathlib
 import subprocess
 import sys
 import time
 
+import shot
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
 LOGS = REPO / "target/logs"
-CHECKS = ("fmt", "clippy", "test", "wasm")
+CHECKS = ("fmt", "clippy", "test", "wasm", "page")
 
 
 def run(name, *cmd):
@@ -49,6 +56,22 @@ def stable():
     except FileNotFoundError:
         return []
     return ["+stable"] if any(l.startswith("stable") for l in r.stdout.splitlines()) else []
+
+
+def page():
+    try:
+        shot.browser()
+        missing = None if importlib.util.find_spec("websockets") else "the `websockets` module is not installed"
+    except SystemExit:
+        missing = "no Chromium found"
+    if missing:
+        failed = bool(os.environ.get("CI"))
+        print(f"page: {'FAILED' if failed else 'skipped'}, {missing}")
+        return not failed
+    return (run("page-web", "cargo", "xtask", "web")
+            and run("page", sys.executable, "scripts/page_test.py")
+            and run("page-pages", "cargo", "xtask", "pages")
+            and run("page-update", sys.executable, "scripts/update_test.py"))
 
 
 def main():
@@ -83,6 +106,8 @@ def main():
         elif name == "wasm":
             ok &= run("wasm", "cargo", "build", "-q", "-p", "efpc-wasm", "--lib", "--target",
                       "wasm32-unknown-unknown", "--release")
+        elif name == "page":
+            ok &= page()
     return 0 if ok else 1
 
 

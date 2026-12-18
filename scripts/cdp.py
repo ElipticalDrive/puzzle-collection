@@ -1,0 +1,105 @@
+"""A headless Chromium driven over the DevTools protocol, and a static host for it to open.
+
+Needs the `websockets` module. With the environment variable CI set the browser runs without its
+sandbox, which the CI runner does not let it set up."""
+import asyncio, contextlib, functools, http.server, json, os, subprocess, threading, urllib.request
+
+import websockets
+
+from shot import browser
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
+                      ".js": "text/javascript", ".wasm": "application/wasm"}
+
+    def log_message(self, *_):
+        pass
+
+
+def serve(directory):
+    """A server of `directory` on a free local port, running until its `shutdown`."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(directory)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@contextlib.contextmanager
+def chromium(profile):
+    """A headless browser with its profile in `profile`; gives its debugging port."""
+    sandbox = ["--no-sandbox"] if os.environ.get("CI") else []
+    chrome = subprocess.Popen([*browser(), "--headless", "--disable-gpu", "--no-first-run", *sandbox,
+                               "--remote-debugging-port=0", f"--user-data-dir={profile}",
+                               "--window-size=1280,800", "about:blank"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        for line in chrome.stderr:
+            if "DevTools listening on" in line:
+                port = int(line.split("127.0.0.1:")[1].split("/")[0])
+                break
+        else:
+            raise RuntimeError("the browser did not start")
+        threading.Thread(target=lambda: [None for _ in chrome.stderr], daemon=True).start()
+        yield port
+    finally:
+        chrome.terminate()
+        chrome.wait()
+
+
+@contextlib.asynccontextmanager
+async def tab(port, on_event=None):
+    """The browser's page. `on_event(page, message)` is awaited for every event read while a call waits."""
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json") as response:
+        target = next(t for t in json.load(response) if t["type"] == "page")
+    async with websockets.connect(target["webSocketDebuggerUrl"], max_size=None) as ws:
+        yield Page(ws, on_event)
+
+
+class Page:
+    def __init__(self, ws, on_event=None):
+        self.ws, self.n, self.on_event = ws, 0, on_event
+
+    async def send(self, method, session=None, **params):
+        """Ask without waiting for the answer; `session` is that of an attached worker."""
+        self.n += 1
+        message = {"id": self.n, "method": method, "params": params}
+        if session:
+            message["sessionId"] = session
+        await self.ws.send(json.dumps(message))
+        return self.n
+
+    async def call(self, method, **params):
+        n = await self.send(method, **params)
+        while True:
+            answer = json.loads(await self.ws.recv())
+            if answer.get("id") == n:
+                if "error" in answer:
+                    raise RuntimeError(f"{method}: {answer['error']}")
+                return answer["result"]
+            if "method" in answer and self.on_event:
+                await self.on_event(self, answer)
+
+    async def js(self, expression):
+        result = await self.call("Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True)
+        if "exceptionDetails" in result:
+            return None  # the page is between two documents
+        return result["result"].get("value")
+
+    async def until(self, expression, what, seconds=30):
+        for _ in range(seconds * 20):
+            try:
+                if await self.js(expression):
+                    return
+            except RuntimeError:
+                pass
+            await asyncio.sleep(0.05)
+        seen = await self.js("[location.href, document.title, document.getElementById('fatal')?.textContent,"
+                             " document.getElementById('tools')?.hidden, document.getElementById('busy')?.hidden]")
+        raise AssertionError(f"never happened: {what}; the page: {seen}")
+
+    async def click(self, selector):
+        """A left click in the middle of the element."""
+        x, y = await self.js(f"(() => {{ const r = document.querySelector({json.dumps(selector)})"
+                             ".getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+        for kind in ("mousePressed", "mouseReleased"):
+            await self.call("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", clickCount=1)

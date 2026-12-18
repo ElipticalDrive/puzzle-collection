@@ -13,4 +13,8 @@ jobs:
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The page check drives the runner's google-chrome.
+      - run: pip install websockets
+        env:
+          PIP_BREAK_SYSTEM_PACKAGES: "1"
       - run: scripts/check.py all
