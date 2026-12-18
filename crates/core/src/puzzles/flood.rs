@@ -18,8 +18,14 @@
 //! the colour that the most frontier cells wear) and sets the move limit to
 //! the length of its game plus the "extra moves" parameter. The description
 //! carries the cells and the greedy colour sequence.
+//!
+//! After a fill the new colour spreads over the old area as a wave from the
+//! top-left cell (by distance in cells, x + y); the absorbed cells wear it
+//! already. Undo and Solve show at once.
 
 use crate::game::cell_at;
+use std::collections::HashSet;
+
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
     Writer,
@@ -29,6 +35,8 @@ pub struct Flood;
 
 const MAX_SIDE: usize = 2000;
 const MAX_SLACK: usize = 1000;
+/// How long the new colour takes to spread, whatever the board's size.
+const SPREAD_MS: u32 = 220;
 /// The mark on the top-left cell; dark in both themes, as it sits on a palette colour.
 const MARK: u32 = 0x1B1C1F;
 
@@ -72,6 +80,10 @@ impl Puzzle for Flood {
             ("Vast, 8 colours", "w=400,h=300,c=8,slack=0"),
             ("Continental, 6 colours", "w=2000,h=1400,c=6,slack=0"),
         ]
+    }
+
+    fn animated(&self) -> bool {
+        true
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
@@ -132,7 +144,7 @@ fn parse(desc: &[u8]) -> Result<FloodGame, String> {
     if grid.iter().chain(&seq).any(|&k| k as usize >= c) {
         return Err("puzzle description is corrupt".into());
     }
-    Ok(FloodGame { board: Board::new(w, h, c, grid), limit, seq })
+    Ok(FloodGame::new(Board::new(w, h, c, grid), limit, seq))
 }
 
 /// Up to four orthogonal neighbours of cell `i` on a `w`×`h` grid.
@@ -261,6 +273,19 @@ struct FloodGame {
     limit: usize,
     /// The greedy solver's colours; its length is what `limit` is built on.
     seq: Vec<u8>,
+    /// The largest x + y among the owned cells.
+    far: usize,
+    /// The last move's fill, for showing it; `None` after any other move.
+    spread: Option<Spread>,
+}
+
+struct Spread {
+    /// The colour the area wore before.
+    from: u8,
+    /// The largest x + y of the area as it was.
+    far: usize,
+    /// The cells just absorbed: they wore the new colour before the move.
+    fresh: HashSet<u32>,
 }
 
 /// Everything a move can change, for the bulk move behind "Solve".
@@ -270,15 +295,24 @@ struct Snap {
     cur: u8,
     owned: usize,
     moves: usize,
+    far: usize,
 }
 
 enum FloodMove {
     Fill(u8),
-    Revert(u8, Vec<u32>),
+    /// The colour and reach to return to, and the cells to disown.
+    Revert(u8, usize, Vec<u32>),
     Restore(Box<Snap>),
 }
 
 impl FloodGame {
+    fn new(board: Board, limit: usize, seq: Vec<u8>) -> FloodGame {
+        let w = board.w;
+        // Only here, at loading, is the whole board looked at.
+        let far = (0..board.flag.len()).filter(|&i| board.flag[i] == OWNED).map(|i| i % w + i / w).max();
+        FloodGame { far: far.unwrap_or(0), board, limit, seq, spread: None }
+    }
+
     /// The colour a cell shows right now.
     fn shown(&self, i: usize) -> u8 {
         if self.board.flag[i] == OWNED { self.board.cur } else { self.board.grid[i] }
@@ -314,12 +348,17 @@ impl Rules for FloodGame {
     fn apply(&mut self, mv: FloodMove) -> FloodMove {
         match mv {
             FloodMove::Fill(k) => {
-                let prev = self.board.cur;
-                FloodMove::Revert(prev, self.board.fill(k))
+                let (from, far) = (self.board.cur, self.far);
+                let absorbed = self.board.fill(k);
+                let w = self.board.w;
+                self.far = absorbed.iter().map(|&i| i as usize % w + i as usize / w).fold(far, usize::max);
+                self.spread = Some(Spread { from, far, fresh: absorbed.iter().copied().collect() });
+                FloodMove::Revert(from, far, absorbed)
             }
-            FloodMove::Revert(prev, absorbed) => {
+            FloodMove::Revert(prev, far, absorbed) => {
                 let was = self.board.cur;
                 self.board.revert(prev, &absorbed);
+                (self.far, self.spread) = (far, None);
                 FloodMove::Fill(was)
             }
             FloodMove::Restore(s) => {
@@ -330,8 +369,10 @@ impl Rules for FloodGame {
                     cur: b.cur,
                     owned: b.owned,
                     moves: b.moves,
+                    far: self.far,
                 };
                 (b.cur, b.owned, b.moves) = (s.cur, s.owned, s.moves);
+                (self.far, self.spread) = (s.far, None);
                 FloodMove::Restore(Box::new(old))
             }
         }
@@ -349,6 +390,7 @@ impl Rules for FloodGame {
             cur: *self.seq.last().expect("a description has a colour sequence"),
             owned: n,
             moves: self.seq.len(),
+            far: self.board.w + self.board.h - 2,
         }))
     }
 
@@ -361,16 +403,45 @@ impl Rules for FloodGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c, 1.0);
+    }
+
+    fn anim_ms(&self) -> u32 {
+        if self.spread.is_some() { SPREAD_MS } else { 0 }
+    }
+
+    fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
+        self.paint(v, th, c, t);
+    }
+}
+
+impl FloodGame {
+    /// The board with the last fill's colour `done` (0..=1) of the way across
+    /// the area it had; costs what a still draw does.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
+        // Owned cells at this x + y or beyond still wear the old colour.
+        let wave = self.spread.as_ref().filter(|_| done < 1.0).map(|s| (s, (done * (s.far + 1) as f32) as usize));
         let (w, h) = (self.board.w, self.board.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         // One rectangle per horizontal run of equal shown colour.
         for y in (y0..y1).step_by(s) {
+            let colour = |x: usize| {
+                let i = y * w + x;
+                match wave {
+                    Some((sp, front))
+                        if x + y >= front && self.board.flag[i] == OWNED && !sp.fresh.contains(&(i as u32)) =>
+                    {
+                        sp.from
+                    }
+                    _ => self.shown(i),
+                }
+            };
             let mut x = x0;
             while x < x1 {
-                let k = self.shown(y * w + x);
+                let k = colour(x);
                 let start = x;
                 x += s;
-                while x < x1 && self.shown(y * w + x) == k {
+                while x < x1 && colour(x) == k {
                     x += s;
                 }
                 c.rect(start as f32, y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, PALETTE[k as usize]);
@@ -386,7 +457,6 @@ impl Rules for FloodGame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     fn make(params: &str, seed: &str) -> (Vec<u8>, FloodGame) {
         let desc = crate::generate("flood", params, seed).unwrap();
@@ -532,7 +602,7 @@ mod tests {
             let k = (g.board.cur + 1 + rng.below(g.board.c - 1) as u8) % g.board.c as u8;
             let inv = g.apply(FloodMove::Fill(k));
             check(&g.board);
-            let FloodMove::Revert(_, ref absorbed) = inv else { panic!("a fill's inverse is a revert") };
+            let FloodMove::Revert(_, _, ref absorbed) = inv else { panic!("a fill's inverse is a revert") };
             let mut first = absorbed.clone();
             first.sort_unstable();
             // Revert and fill again: the same cells are absorbed.
@@ -541,7 +611,7 @@ mod tests {
             assert_eq!(sorted(&g.board), before);
             let FloodMove::Fill(k2) = again else { panic!("a revert's inverse is a fill") };
             assert_eq!(k2, k);
-            let FloodMove::Revert(_, absorbed) = g.apply(FloodMove::Fill(k2)) else { panic!() };
+            let FloodMove::Revert(_, _, absorbed) = g.apply(FloodMove::Fill(k2)) else { panic!() };
             let mut second = absorbed;
             second.sort_unstable();
             assert_eq!(first, second);
@@ -581,6 +651,44 @@ mod tests {
             assert!(absorbed.len() < 10_000);
         }
         assert!(start.elapsed() < scan, "20 fills took {:?}, one pass over the board {scan:?}", start.elapsed());
+    }
+
+    fn picture(g: &dyn Game, t: Option<f32>) -> Vec<f32> {
+        let (w, h) = g.size();
+        let view = View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 20.0 };
+        let mut c = Canvas::default();
+        match t {
+            Some(t) => g.draw_anim(&view, &Theme::LIGHT, &mut c, t),
+            None => g.draw(&view, &Theme::LIGHT, &mut c),
+        }
+        c.cmds
+    }
+
+    #[test]
+    fn a_fill_spreads_from_the_picture_before_it_to_the_one_after() {
+        assert!(Flood.animated());
+        for seed in 0..8 {
+            let (desc, g) = make("w=12,h=12,c=6", &seed.to_string());
+            let mut game = crate::load("flood", &desc).unwrap();
+            assert_eq!(game.anim_ms(), 0);
+            for &k in &g.seq {
+                let before = picture(&*game, None);
+                assert!(game.input(&Input::Key((b'1' + k) as u32)));
+                assert_eq!(game.anim_ms(), SPREAD_MS);
+                let after = picture(&*game, None);
+                assert_eq!(picture(&*game, Some(0.0)), before);
+                assert_ne!(picture(&*game, Some(0.0)), picture(&*game, Some(1.0)));
+                assert_eq!(picture(&*game, Some(1.0)), after);
+            }
+            assert!(game.undo());
+            assert_eq!(game.anim_ms(), 0);
+            assert!(game.redo());
+            assert_eq!(game.anim_ms(), SPREAD_MS);
+            assert!(game.restart());
+            assert_eq!(game.anim_ms(), 0);
+            assert!(game.solve());
+            assert_eq!(game.anim_ms(), 0);
+        }
     }
 
     #[test]
