@@ -91,6 +91,40 @@ function setAnimations({ id }, on) {
   requestRender();
 }
 
+// Puzzles drop detail by the pixels per cell. With "full detail" on, a view smaller than that is
+// drawn by the engine as at `scale` and painted at its real size: the true board made small.
+// `budget` and `shotBudget` are the most cells (world units squared) drawn so, per frame and per
+// screenshot; `scale` passes every threshold, up to the pencil marks of a 25-wide Sudoku.
+const DETAIL = { scale: 48, budget: 100000, shotBudget: 1e6 };
+/** `?detail=on` or `off` forces the setting without remembering it. */
+let detailChoice = new URLSearchParams(location.search).get('detail') || null;
+/** The view shows more cells than full detail is drawn for. */
+let tooMany = false;
+
+function fullDetail() {
+  return (detailChoice ?? store.get('efpc.detail')) !== 'off';
+}
+
+function setFullDetail(on) {
+  detailChoice = on ? 'on' : 'off';
+  store.set('efpc.detail', detailChoice);
+  requestRender();
+}
+
+/** The scale to ask the engine for, showing the world rectangle up to (x1, y1) at `s`. */
+function engineScale(s, x1, y1) {
+  const [w, h] = engine.size();
+  const cells = Math.max(0, Math.min(w, x1) - Math.max(0, view.ox)) * Math.max(0, Math.min(h, y1) - Math.max(0, view.oy));
+  const wanted = s < DETAIL.scale && fullDetail();
+  // The note can wrap the status line and so shrink the view: the margin keeps it from flickering.
+  const over = wanted && cells > DETAIL.budget * (tooMany ? 0.9 : 1);
+  if (over !== tooMany) {
+    tooMany = over;
+    showGameStatus();
+  }
+  return wanted && !over ? DETAIL.scale : s;
+}
+
 function render() {
   if (!engine) return;
   const dark = isDark();
@@ -100,7 +134,9 @@ function render() {
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   if (!current) return;
   const s = view.scale * dpr;
-  const { cmds, text } = engine.draw(view.ox, view.oy, view.ox + canvas.width / s, view.oy + canvas.height / s, s, dark, motionNow());
+  const x1 = view.ox + canvas.width / s;
+  const y1 = view.oy + canvas.height / s;
+  const { cmds, text } = engine.draw(view.ox, view.oy, x1, y1, engineScale(s, x1, y1), dark, motionNow());
   paint(ctx, cmds, text, s, -view.ox * s, -view.oy * s);
   saveSoon();
 }
@@ -265,7 +301,9 @@ function renderWholeBoard() {
 
   // A huge board is drawn in tiles, which bounds the engine's command buffer. Each tile sees a
   // little more than it shows, for what reaches over from outside it.
-  const tiled = w * h > 400000;
+  const full = fullDetail() && w * h <= DETAIL.shotBudget;
+  const drawScale = full ? Math.max(scale, DETAIL.scale) : scale;
+  const tiled = w * h > (full ? DETAIL.budget : 400000);
   const tw = tiled ? SHOT.tile : width;
   const th = tiled ? SHOT.tile : height;
   const extra = tiled ? Math.max(2, 4 / scale) : 0;
@@ -278,7 +316,7 @@ function renderWholeBoard() {
       c.rect(x, y, x1 - x, y1 - y);
       c.clip();
       const { cmds, text } = engine.draw((x - ox) / scale - extra, (y - oy) / scale - extra,
-        (x1 - ox) / scale + extra, (y1 - oy) / scale + extra, scale, dark);
+        (x1 - ox) / scale + extra, (y1 - oy) / scale + extra, drawScale, dark);
       paint(c, cmds, text, scale, ox, oy);
       c.restore();
     }
@@ -295,7 +333,7 @@ function renderWholeBoard() {
     c.fillStyle = colour(ink);
     c.fillText(line, SHOT.pad, y);
   }
-  return { canvas: out, scale };
+  return { canvas: out, reduced: drawScale < 8 };
 }
 
 async function saveScreenshot() {
@@ -312,7 +350,7 @@ async function saveScreenshot() {
     link.download = `${puzzle.id}-${params}-${seed}`.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 200) + '.png';
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 30000);
-    if (picture.scale < 8) {
+    if (picture.reduced) {
       showStatus(`Screenshot at reduced detail: the board is ${Math.round(w)}×${Math.round(h)}`);
     }
   } catch (err) {
@@ -671,11 +709,25 @@ function showChips() {
   fill(chip, { label: 'Seed', value: seed, title: 'Copy a link to this exact puzzle' });
   chip.addEventListener('click', () => copyLink(chip.lastChild, seed));
 
+  const detail = document.createElement('button');
+  detail.type = 'button';
+  detail.id = 'detail';
+  detail.className = 'chip switch';
+  detail.textContent = 'Full detail';
+  detail.title = 'Full detail when zoomed out, in every puzzle (very large views are still simplified)';
+  detail.setAttribute('role', 'switch');
+  detail.setAttribute('aria-checked', String(fullDetail()));
+  detail.addEventListener('click', () => {
+    setFullDetail(!fullDetail());
+    detail.setAttribute('aria-checked', String(fullDetail()));
+  });
+  box.append(detail);
+
   if (!puzzle.animated) return;
   const toggle = document.createElement('button');
   toggle.type = 'button';
   toggle.id = 'animations';
-  toggle.className = 'chip';
+  toggle.className = 'chip switch';
   toggle.textContent = 'Animations';
   toggle.title = `Show pieces moving in ${puzzle.name}`;
   toggle.setAttribute('role', 'switch');
@@ -697,6 +749,14 @@ function showStatus(text, kind) {
   status.className = kind || '';
 }
 
+function showGameStatus() {
+  if (!current) return;
+  const { solved } = engine.flags();
+  const note = tooMany ? 'Simplified: zoom in for full detail' : '';
+  const parts = [(solved ? 'Solved! ' : '') + engine.status(), note];
+  showStatus(parts.filter(Boolean).join(' · '), solved ? 'solved' : '');
+}
+
 /** Bring every control in line with the engine after anything changed. */
 function refresh() {
   if (!current) return;
@@ -706,7 +766,7 @@ function refresh() {
   $('redo').disabled = !flags.canRedo;
   $('restart').disabled = !flags.canUndo;
   $('solve').disabled = flags.solved;
-  showStatus((flags.solved ? 'Solved! ' : '') + engine.status(), flags.solved ? 'solved' : '');
+  showGameStatus();
   const tool = engine.tool();
   Array.from($('tools').children).forEach((button, i) => {
     button.setAttribute('aria-pressed', String(i === tool));

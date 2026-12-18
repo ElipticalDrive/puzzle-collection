@@ -47,7 +47,10 @@ Two rules make any size workable, and every puzzle is written to them:
 2. **Drawing costs what is on screen.** `Rules::draw` receives the visible
    rectangle and the zoom, and emits commands only for that. Zoomed far out,
    it samples the board (`View::stride`) so the work is bounded by the
-   screen's pixels.
+   screen's pixels. The page's "Full detail when zoomed out" setting (on by
+   default) instead asks for the zoom of 48 pixels a cell and paints that at
+   the real size, while at most 100 000 cells are in view (`web/app.js`,
+   `DETAIL`).
 
 Drawing is a flat `Vec<f32>` of commands (`draw.rs`: rectangles, lines,
 discs, rings, text) that the page reads straight out of WebAssembly memory
