@@ -834,6 +834,17 @@ impl Rules for StarGame {
         }
     }
 
+    fn label(&self, mv: &StarMove) -> Option<String> {
+        let StarMove::Set(i, s) = *mv else { return None };
+        let at = |i: usize| format!("r{}c{}", i / self.n + 1, i % self.n + 1);
+        let what = match s {
+            STAR => "star",
+            DOT => "dot",
+            _ => "cleared",
+        };
+        Some(format!("{} {what}", at(i)))
+    }
+
     fn apply(&mut self, mv: StarMove) -> StarMove {
         match mv {
             StarMove::Set(i, to) => {

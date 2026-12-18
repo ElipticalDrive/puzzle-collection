@@ -773,3 +773,51 @@ fn every_first_preset_is_a_fair_first_board() {
         assert!(took.as_secs_f64() < 1.0, "{id}: the first preset {name} took {took:?}");
     }
 }
+
+/// The undo tree says what a move changed, for the puzzles from "lits" on that
+/// have words for it.
+#[test]
+fn moves_have_names() {
+    for (id, params) in cases() {
+        if id < "lits" || UNNAMED.contains(&id) {
+            continue;
+        }
+        let desc = generate(id, &params, "names").unwrap();
+        let mut play = Play::new(id, &params, "names", &desc).unwrap();
+        let (mut rng, mut named) = (Rng::new(7), 0);
+        if id == "pegs" {
+            // A jump takes two clicks that random play seldom finds.
+            jump_about(&mut play);
+        }
+        for _ in 0..40 {
+            play_at_random(&mut play, &mut rng, 25);
+            let game = play.game();
+            for row in game.history() {
+                let label = game.node_label(row.node);
+                assert!(!label.is_empty() && !label.starts_with("Move "), "{id} {params}: {label:?}");
+                assert!(label.len() <= 32, "{id} {params}: {label:?}");
+                named += (label != "Start" && !label.starts_with("Solve")) as usize;
+            }
+        }
+        assert!(named > 0, "{id} {params}: no move was played");
+    }
+}
+
+/// Click every cell followed by every cell two along a row or column from it.
+fn jump_about(play: &mut Play) {
+    let (w, h) = play.game().size();
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            for (dx, dy) in [(2.0, 0.0), (-2.0, 0.0), (0.0, 2.0), (0.0, -2.0)] {
+                for (x, y) in [(x as f32 + 0.5, y as f32 + 0.5), (x as f32 + 0.5 + dx, y as f32 + 0.5 + dy)] {
+                    let button = Button::Left;
+                    play.input(&Input::Down { x, y, button });
+                    play.input(&Input::Up { x, y, button });
+                }
+            }
+        }
+    }
+}
+
+/// Puzzles whose moves are "Move 17".
+const UNNAMED: [&str; 1] = ["untangle"];

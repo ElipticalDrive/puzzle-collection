@@ -1117,6 +1117,17 @@ impl Rules for NuriGame {
         }
     }
 
+    fn label(&self, mv: &NuriMove) -> Option<String> {
+        let NuriMove::Set(i, s) = *mv else { return None };
+        let at = |i: usize| format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+        let what = match s {
+            SHADED => "shaded",
+            DOT => "dot",
+            _ => "cleared",
+        };
+        Some(format!("{} {what}", at(i as usize)))
+    }
+
     fn apply(&mut self, mv: NuriMove) -> NuriMove {
         match mv {
             NuriMove::Set(i, v) => {

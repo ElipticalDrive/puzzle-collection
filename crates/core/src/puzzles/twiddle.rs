@@ -738,6 +738,12 @@ impl Rules for TwiddleGame {
         }
     }
 
+    fn label(&self, mv: &Move) -> Option<String> {
+        let Move::Turn { x, y, cw, .. } = *mv else { return None };
+        let way = if cw { "right" } else { "left" };
+        Some(format!("r{}c{} turned {way}", u64::from(y) + 1, u64::from(x) + 1))
+    }
+
     fn apply(&mut self, mv: Move) -> Move {
         match mv {
             Move::Turn { x, y, cw, undo } => {

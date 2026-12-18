@@ -1400,6 +1400,13 @@ impl Rules for Blocks {
         }
     }
 
+    fn label(&self, mv: &BlockMove) -> Option<String> {
+        let BlockMove::Put { block, to, .. } = *mv else { return None };
+        let w = self.tray.w;
+        let at = |i: u32| format!("r{}c{}", i as usize / w + 1, i as usize % w + 1);
+        Some(format!("{} to {}", at(*self.tray.pos.get(block)?), at(to)))
+    }
+
     fn apply(&mut self, mv: BlockMove) -> BlockMove {
         match mv {
             BlockMove::Put { block, to, count, slide } => {

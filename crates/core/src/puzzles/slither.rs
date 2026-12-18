@@ -799,6 +799,34 @@ impl Rules for SlitherGame {
         }
     }
 
+    fn label(&self, mv: &SlitherMove) -> Option<String> {
+        let [(e, s), ref rest @ ..] = mv.0[..] else { return None };
+        if !rest.is_empty() {
+            let done = match s {
+                LINE => "lines drawn",
+                CROSS => "crosses",
+                _ => "edges cleared",
+            };
+            return Some(format!("{} {done}", mv.0.len()));
+        }
+        let what = match s {
+            LINE => "line",
+            CROSS => "cross",
+            _ => "clear",
+        };
+        // The edge as a side of a cell: its top or left, at the far rim its bottom or right.
+        let (e, w, h) = (e as usize, self.g.w, self.g.h);
+        let (side, x, y) = if e < self.g.nh() {
+            let (x, y) = (e % w, e / w);
+            if y < h { ("above", x, y) } else { ("below", x, h - 1) }
+        } else {
+            let k = e - self.g.nh();
+            let (x, y) = (k % (w + 1), k / (w + 1));
+            if x < w { ("left of", x, y) } else { ("right of", w - 1, y) }
+        };
+        Some(format!("{what} {side} r{}c{}", y + 1, x + 1))
+    }
+
     fn apply(&mut self, mv: SlitherMove) -> SlitherMove {
         let mut inverse = Vec::with_capacity(mv.0.len());
         let mut changed = false;

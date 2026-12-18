@@ -576,6 +576,17 @@ impl Rules for SlideGame {
         }
     }
 
+    fn label(&self, mv: &SlideMove) -> Option<String> {
+        let SlideMove::Shift { vert, line, k, .. } = *mv else { return None };
+        let (what, way) = match (vert, k < 0) {
+            (false, false) => ("row", "right"),
+            (false, true) => ("row", "left"),
+            (true, false) => ("column", "down"),
+            (true, true) => ("column", "up"),
+        };
+        Some(format!("{what} {} {way} {}", u64::from(line) + 1, k.unsigned_abs()))
+    }
+
     fn apply(&mut self, mv: SlideMove) -> SlideMove {
         match mv {
             SlideMove::Shift { vert, line, k, undo } => {

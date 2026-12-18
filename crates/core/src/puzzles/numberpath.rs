@@ -823,6 +823,15 @@ impl Rules for PathGame {
         }
     }
 
+    fn label(&self, mv: &Mv) -> Option<String> {
+        let Mv::Set(i, v) = *mv else { return None };
+        let at = |i: usize| format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+        Some(match v {
+            0 => format!("{} cleared", at(i as usize)),
+            _ => format!("{} = {v}", at(i as usize)),
+        })
+    }
+
     fn apply(&mut self, mv: Mv) -> Mv {
         self.typed = None;
         self.sel = self.next_sel.take();

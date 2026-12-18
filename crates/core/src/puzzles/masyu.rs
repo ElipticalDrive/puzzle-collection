@@ -1145,6 +1145,27 @@ impl Rules for MasyuGame {
         }
     }
 
+    fn label(&self, mv: &MasyuMove) -> Option<String> {
+        let [(e, s), ref rest @ ..] = mv[..] else { return None };
+        if !rest.is_empty() {
+            let done = match s {
+                LINE => "lines drawn",
+                CROSS => "crosses",
+                _ => "edges cleared",
+            };
+            return Some(format!("{} {done}", mv.len()));
+        }
+        let (a, b) = self.g.ends(e as usize);
+        let w = self.g.w;
+        let at = |i: usize| format!("r{}c{}", i / w + 1, i % w + 1);
+        let what = match s {
+            LINE => "line",
+            CROSS => "cross",
+            _ => "clear",
+        };
+        Some(format!("{what} {}-{}", at(a), at(b)))
+    }
+
     fn apply(&mut self, mv: MasyuMove) -> MasyuMove {
         // Undo, redo or solve in the middle of a left stroke drops the stroke.
         if !self.path.is_empty() {

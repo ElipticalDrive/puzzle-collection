@@ -840,6 +840,11 @@ impl Rules for TubeGame {
         }
     }
 
+    fn label(&self, mv: &TubeMove) -> Option<String> {
+        let TubeMove::One { from, to, .. } = *mv else { return None };
+        Some(format!("tube {} to {}", u32::from(from) + 1, u32::from(to) + 1))
+    }
+
     fn apply(&mut self, mv: TubeMove) -> TubeMove {
         let lifted = self.lifted.take();
         self.drag = None;

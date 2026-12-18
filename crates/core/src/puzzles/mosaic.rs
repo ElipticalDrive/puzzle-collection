@@ -793,6 +793,17 @@ impl Rules for MosaicGame {
         }
     }
 
+    fn label(&self, mv: &MosaicMove) -> Option<String> {
+        let MosaicMove::Set(i, s) = *mv else { return None };
+        let at = |i: usize| format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+        let what = match s {
+            1 => "black",
+            2 => "white",
+            _ => "cleared",
+        };
+        Some(format!("{} {what}", at(i as usize)))
+    }
+
     fn apply(&mut self, mv: MosaicMove) -> MosaicMove {
         match mv {
             MosaicMove::Set(c, new) => {

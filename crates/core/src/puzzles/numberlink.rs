@@ -1107,6 +1107,27 @@ impl Rules for LinkGame {
         }
     }
 
+    fn label(&self, mv: &LinkMove) -> Option<String> {
+        let (mut added, mut removed) = (0, 0);
+        let (mut drawn, mut cut) = (0, 0);
+        for &(c, new) in mv {
+            let (old, new) = (self.state.get(c as usize)? >> OWN, new >> OWN);
+            if old == 0 && new != 0 {
+                (added, drawn) = (added + 1, new);
+            } else if old != 0 && new == 0 {
+                (removed, cut) = (removed + 1, old);
+            }
+        }
+        let &(c, new) = mv.first()?;
+        Some(match (added, removed) {
+            (0, 0) => format!("path {} joined", new.max(*self.state.get(c as usize)?) >> OWN),
+            (1, 0) => format!("path {drawn}: 1 cell"),
+            (_, 0) => format!("path {drawn}: {added} cells"),
+            (0, _) => format!("path {cut}: {removed} erased"),
+            _ => format!("path {drawn} redrawn"),
+        })
+    }
+
     fn apply(&mut self, mut mv: LinkMove) -> LinkMove {
         for (c, v) in mv.iter_mut() {
             let old = std::mem::replace(&mut self.state[*c as usize], *v);

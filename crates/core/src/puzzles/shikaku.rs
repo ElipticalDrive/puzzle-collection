@@ -672,6 +672,17 @@ impl Rules for ShikakuGame {
         }
     }
 
+    fn label(&self, mv: &Mv) -> Option<String> {
+        let Mv::Edit { remove, add } = mv else { return None };
+        let slot = match (add.first(), remove.first()) {
+            (Some((_, slot)), _) => slot,
+            (None, Some(&id)) => self.slots.get(id as usize)?.as_ref()?,
+            (None, None) => return None,
+        };
+        let gone = if add.is_empty() { " removed" } else { "" };
+        Some(format!("{}x{} at r{}c{}{gone}", slot.w, slot.h, u64::from(slot.y) + 1, u64::from(slot.x) + 1))
+    }
+
     fn apply(&mut self, mv: Mv) -> Mv {
         match mv {
             Mv::Edit { remove, add } => {

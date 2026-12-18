@@ -458,6 +458,17 @@ impl Rules for SlantsGame {
         }
     }
 
+    fn label(&self, mv: &SlantsMove) -> Option<String> {
+        let SlantsMove::Set(i, s) = *mv else { return None };
+        let at = |i: usize| format!("r{}c{}", i / self.w + 1, i % self.w + 1);
+        let what = match s {
+            1 => "\\",
+            2 => "/",
+            _ => "cleared",
+        };
+        Some(format!("{} {what}", at(i as usize)))
+    }
+
     fn apply(&mut self, mv: SlantsMove) -> SlantsMove {
         match mv {
             SlantsMove::Set(c, v) => {

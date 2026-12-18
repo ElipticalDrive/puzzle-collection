@@ -668,6 +668,13 @@ impl Rules for PegGame {
         }
     }
 
+    fn label(&self, mv: &PegMove) -> Option<String> {
+        let PegMove::Jump { from, dir } = *mv else { return None };
+        self.st.get(from)?;
+        let way = ["right", "left", "down", "up"].get(dir)?;
+        Some(format!("r{}c{} jumps {way}", from / self.w + 1, from % self.w + 1))
+    }
+
     fn apply(&mut self, mv: PegMove) -> PegMove {
         self.sel = self.carry.take();
         match mv {

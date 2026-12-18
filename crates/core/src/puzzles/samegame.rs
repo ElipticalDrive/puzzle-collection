@@ -638,6 +638,17 @@ impl Rules for Board {
         }
     }
 
+    fn label(&self, mv: &SgMove) -> Option<String> {
+        let SgMove::Remove(_, cells) = mv else { return None };
+        // Sorted by column.
+        let (first, last) = (u64::from(cells.first()?.0) + 1, u64::from(cells.last()?.0) + 1);
+        Some(if first == last {
+            format!("{} from column {first}", cells.len())
+        } else {
+            format!("{} from columns {first}-{last}", cells.len())
+        })
+    }
+
     fn apply(&mut self, mv: SgMove) -> SgMove {
         self.stuck.set(0);
         match mv {

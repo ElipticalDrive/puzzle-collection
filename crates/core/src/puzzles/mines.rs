@@ -651,6 +651,19 @@ impl Rules for MinesGame {
         }
     }
 
+    fn label(&self, mv: &MinesMove) -> Option<String> {
+        let at = |i: u32| format!("r{}c{}", i as usize / self.w + 1, i as usize % self.w + 1);
+        match mv {
+            MinesMove::Open(cells) => match cells[..] {
+                [i] => Some(format!("{} opened", at(i))),
+                _ => Some(format!("{} cells opened", cells.len())),
+            },
+            MinesMove::Flag(i) if self.st.get(*i as usize) == Some(&FLAG) => Some(format!("{} unflagged", at(*i))),
+            MinesMove::Flag(i) => Some(format!("{} flagged", at(*i))),
+            MinesMove::Close(_) | MinesMove::All(_) => None,
+        }
+    }
+
     fn apply(&mut self, mv: MinesMove) -> MinesMove {
         match mv {
             MinesMove::Open(cells) => {

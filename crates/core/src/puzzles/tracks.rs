@@ -1274,6 +1274,31 @@ impl Rules for TracksGame {
         }
     }
 
+    fn label(&self, mv: &TracksMove) -> Option<String> {
+        let &(id, v) = mv.last()?;
+        let (id, n, w) = (id as usize, self.w * self.h, self.w);
+        let at = |i: usize| format!("r{}c{}", i / w + 1, i % w + 1);
+        if mv.len() > 1 {
+            return Some(format!("{} edges changed", mv.len()));
+        }
+        Some(if id >= 2 * n {
+            let what = match v {
+                YES => "has track",
+                NO => "no track",
+                _ => "cleared",
+            };
+            format!("{} {what}", at(id - 2 * n))
+        } else {
+            let what = match v {
+                YES => "track",
+                NO => "cross",
+                _ => "clear",
+            };
+            let (a, b) = ends(w, id);
+            format!("{what} {}-{}", at(a), at(b))
+        })
+    }
+
     fn apply(&mut self, mv: TracksMove) -> TracksMove {
         let n = self.n();
         let mut inverse = Vec::with_capacity(mv.len());

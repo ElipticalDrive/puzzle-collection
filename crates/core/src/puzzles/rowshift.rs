@@ -737,6 +737,17 @@ impl Rules for RowShiftGame {
         }
     }
 
+    fn label(&self, mv: &RowShiftMove) -> Option<String> {
+        let RowShiftMove::Shift { col, idx, amt, .. } = *mv else { return None };
+        let (line, way) = match (col, amt < 0) {
+            (false, false) => ("row", "right"),
+            (false, true) => ("row", "left"),
+            (true, false) => ("column", "down"),
+            (true, true) => ("column", "up"),
+        };
+        Some(format!("{line} {} {way} {}", idx.saturating_add(1), amt.unsigned_abs()))
+    }
+
     fn apply(&mut self, mv: RowShiftMove) -> RowShiftMove {
         match mv {
             RowShiftMove::Shift { col, idx, amt, steps } => {
