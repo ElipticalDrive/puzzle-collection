@@ -16,10 +16,10 @@
 //!    Then paths are joined again wherever the answer stays unique.
 //! 3. Above that any valid answer wins.
 
-use crate::game::cell_at;
+use crate::game::{cell_at, key};
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Theme, View, Writer,
 };
 
 pub struct Numberlink;
@@ -99,7 +99,9 @@ impl Puzzle for Numberlink {
          path. Dragging back along the path shortens it; dragging through another path cuts that one. Right-click \
          a path to clear it. With 'Fill every cell' on, the paths must also use the whole board; boards of up to \
          360 cells whose shorter side is at most 15 then have exactly one solution. On larger boards, and with \
-         it off, any paths that join all the pairs (and fill the board, if that is on) win."
+         it off, any paths that join all the pairs (and fill the board, if that is on) win. Keys: the arrows move a \
+         frame; Enter picks up the path at the framed number or cell, the arrows then draw it on or take it back, \
+         and Enter puts it down (joining the pair does too); X clears the path under the frame."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -190,7 +192,20 @@ fn parse(desc: &[u8]) -> Result<LinkGame, String> {
             state[c as usize] = (k as u32 + 1) << OWN;
         }
     }
-    Ok(LinkGame { w, h, fill, ends, sol, state, joined: 0, used: 0, stroke: None, log: Vec::new() })
+    Ok(LinkGame {
+        w,
+        h,
+        fill,
+        ends,
+        sol,
+        state,
+        joined: 0,
+        used: 0,
+        stroke: None,
+        cursor: Cursor::new(w, h),
+        held: None,
+        log: Vec::new(),
+    })
 }
 
 // ------------------------------------------------------------ the covering
@@ -681,6 +696,9 @@ struct LinkGame {
     joined: usize,
     used: usize,
     stroke: Option<Stroke>,
+    cursor: Cursor,
+    /// The path picked up with Enter; the arrows draw it on. See [`Self::holding`].
+    held: Option<Stroke>,
     /// Old states of the cells changed while a move is worked out.
     log: Vec<(u32, u32)>,
 }
@@ -875,6 +893,57 @@ impl LinkGame {
         if mv.is_empty() { Act::None } else { Act::Move(mv) }
     }
 
+    /// The move that draws the path of `s` towards `c`, leaving `s` at its new end.
+    fn drag_to(&mut self, s: &mut Stroke, c: usize) -> Act<LinkMove> {
+        let before = s.tip;
+        if !self.draw_to(s, c) {
+            s.tip = before;
+            for (c, v) in std::mem::take(&mut self.log).into_iter().rev() {
+                self.state[c as usize] = v;
+            }
+        }
+        self.finish()
+    }
+
+    /// The path picked up, while the cursor is at its end. An undo may have
+    /// taken that end away.
+    fn holding(&self) -> Option<Stroke> {
+        self.held.filter(|s| self.cursor.cell() == Some(s.tip) && self.reaches(s.anchor, s.tip, s.tip))
+    }
+
+    /// An arrow while a path is held: draw it on, or back, and follow its end.
+    /// Where it cannot go, nothing happens.
+    fn carry(&mut self, mut s: Stroke, code: u32) -> Act<LinkMove> {
+        let d = match code {
+            key::RIGHT => 0,
+            key::DOWN => 1,
+            key::LEFT => 2,
+            _ => 3,
+        };
+        let Some(to) = step(self.w, self.h, s.tip, d) else { return Act::None };
+        let act = self.drag_to(&mut s, to);
+        if matches!(act, Act::Move(_)) {
+            self.cursor.key(code);
+            // A joined pair is put down.
+            self.held = (s.tip == s.anchor || !self.is_end(s.tip)).then_some(s);
+        }
+        act
+    }
+
+    fn click(&mut self, c: usize, button: Button) -> Act<LinkMove> {
+        match button {
+            Button::Left => self.stroke = self.press(c),
+            Button::Right if self.own(c) != 0 => {
+                for e in self.ends_of(self.own(c)) {
+                    self.shorten(e, e);
+                }
+                return self.finish();
+            }
+            _ => {}
+        }
+        Act::None
+    }
+
     fn press(&self, c: usize) -> Option<Stroke> {
         let own = self.own(c);
         if own == 0 {
@@ -909,83 +978,9 @@ fn is_light(c: u32) -> bool {
     (c >> 16) * 30 + (c >> 8 & 255) * 59 + (c & 255) * 11 > 135 * 100
 }
 
-impl Rules for LinkGame {
-    type Move = LinkMove;
-
-    fn size(&self) -> (f32, f32) {
-        (self.w as f32, self.h as f32)
-    }
-
-    fn input(&mut self, input: &Input) -> Act<LinkMove> {
-        match *input {
-            Input::Down { x, y, button } => {
-                self.stroke = None;
-                let Some(c) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                match button {
-                    Button::Left => self.stroke = self.press(c),
-                    Button::Right if self.own(c) != 0 => {
-                        for e in self.ends_of(self.own(c)) {
-                            self.shorten(e, e);
-                        }
-                        return self.finish();
-                    }
-                    _ => {}
-                }
-                Act::None
-            }
-            Input::Drag { x, y, button: Button::Left } => {
-                let Some(mut s) = self.stroke else { return Act::None };
-                let Some(c) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                if c == s.at {
-                    return Act::None;
-                }
-                // An undo during the drag may have taken the path away.
-                if !self.reaches(s.anchor, s.tip, s.tip) {
-                    self.stroke = None;
-                    return Act::None;
-                }
-                s.at = c;
-                let before = s.tip;
-                if !self.draw_to(&mut s, c) {
-                    s.tip = before;
-                    for (c, v) in std::mem::take(&mut self.log).into_iter().rev() {
-                        self.state[c as usize] = v;
-                    }
-                }
-                self.stroke = Some(s);
-                self.finish()
-            }
-            Input::Up { .. } => {
-                self.stroke = None;
-                Act::None
-            }
-            _ => Act::None,
-        }
-    }
-
-    fn apply(&mut self, mut mv: LinkMove) -> LinkMove {
-        for (c, v) in mv.iter_mut() {
-            let old = std::mem::replace(&mut self.state[*c as usize], *v);
-            self.joined = self.joined + (*v & JOINED != 0) as usize - (old & JOINED != 0) as usize;
-            self.used = self.used + (*v & LINKS != 0) as usize - (old & LINKS != 0) as usize;
-            *v = old;
-        }
-        mv
-    }
-
-    fn solved(&self) -> bool {
-        self.joined == self.ends.len() && (!self.fill || self.used == self.w * self.h)
-    }
-
-    fn solve_move(&self) -> LinkMove {
-        (0..self.sol.len()).filter(|&c| self.sol[c] != self.state[c]).map(|c| (c as u32, self.sol[c])).collect()
-    }
-
-    fn status(&self) -> String {
-        format!("{} of {} pairs joined, {} of {} cells used", self.joined, self.ends.len(), self.used, self.w * self.h)
-    }
-
-    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+impl LinkGame {
+    /// The board without the cursor.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         let lines = s == 1 && v.scale >= 5.0;
@@ -1056,9 +1051,106 @@ impl Rules for LinkGame {
     }
 }
 
+impl Rules for LinkGame {
+    type Move = LinkMove;
+
+    fn size(&self) -> (f32, f32) {
+        (self.w as f32, self.h as f32)
+    }
+
+    fn input(&mut self, input: &Input) -> Act<LinkMove> {
+        match *input {
+            Input::Down { x, y, button } => {
+                self.stroke = None;
+                self.held = None;
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                cell.map_or(Act::None, |c| self.click(c, button)).or_redraw(hidden)
+            }
+            Input::Key(code) => {
+                let held = self.holding();
+                self.held = held;
+                if let (Some(s), key::LEFT..=key::DOWN) = (held, code) {
+                    return self.carry(s, code);
+                }
+                match self.cursor.key(code) {
+                    Keyed::Press(_, Button::Left) if held.is_some() => {
+                        self.held = None;
+                        Act::Redraw
+                    }
+                    Keyed::Press(c, Button::Left) => {
+                        self.held = self.press(c);
+                        if self.held.is_some() { Act::Redraw } else { Act::None }
+                    }
+                    Keyed::Press(c, button) => self.click(c, button),
+                    Keyed::Moved => Act::Redraw,
+                    Keyed::Nothing => Act::None,
+                }
+            }
+            Input::Drag { x, y, button: Button::Left } => {
+                let Some(mut s) = self.stroke else { return Act::None };
+                let Some(c) = cell_at(x, y, self.w, self.h) else { return Act::None };
+                if c == s.at {
+                    return Act::None;
+                }
+                // An undo during the drag may have taken the path away.
+                if !self.reaches(s.anchor, s.tip, s.tip) {
+                    self.stroke = None;
+                    return Act::None;
+                }
+                s.at = c;
+                let act = self.drag_to(&mut s, c);
+                self.stroke = Some(s);
+                act
+            }
+            Input::Up { .. } => {
+                self.stroke = None;
+                Act::None
+            }
+            _ => Act::None,
+        }
+    }
+
+    fn apply(&mut self, mut mv: LinkMove) -> LinkMove {
+        for (c, v) in mv.iter_mut() {
+            let old = std::mem::replace(&mut self.state[*c as usize], *v);
+            self.joined = self.joined + (*v & JOINED != 0) as usize - (old & JOINED != 0) as usize;
+            self.used = self.used + (*v & LINKS != 0) as usize - (old & LINKS != 0) as usize;
+            *v = old;
+        }
+        mv
+    }
+
+    fn solved(&self) -> bool {
+        self.joined == self.ends.len() && (!self.fill || self.used == self.w * self.h)
+    }
+
+    fn solve_move(&self) -> LinkMove {
+        (0..self.sol.len()).filter(|&c| self.sol[c] != self.state[c]).map(|c| (c as u32, self.sol[c])).collect()
+    }
+
+    fn status(&self) -> String {
+        format!("{} of {} pairs joined, {} of {} cells used", self.joined, self.ends.len(), self.used, self.w * self.h)
+    }
+
+    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c);
+        // A second frame inside the cursor's: its path is picked up.
+        if let Some(s) = self.holding() {
+            let (x, y) = ((s.tip % self.w) as f32, (s.tip / self.w) as f32);
+            let (a, b) = (0.17, 0.83);
+            for (x1, y1, x2, y2) in [(a, a, b, a), (b, a, b, b), (b, b, a, b), (a, b, a, a)] {
+                c.line(x + x1, y + y1, x + x2, y + y2, 0.07, t.accent);
+            }
+        }
+        self.cursor.draw(v, t, c);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
 
     fn text(w: usize, h: usize, fill: &str) -> String {
         format!("w={w},h={h},fill={fill}")
@@ -1188,6 +1280,46 @@ mod tests {
             if unique { one += 1 } else { more += 1 }
         }
         assert!(one > 0 && more > 0, "{one} unique, {more} not");
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("numberlink", "", "keys").unwrap();
+        let g = parse(&desc).unwrap();
+        let w = g.w;
+        let mut game = crate::load("numberlink", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for p in paths(&g) {
+            assert!(!game.solved());
+            press_at(&mut *game, w, &mut at, p[0], key::ENTER);
+            for &c in &p[1..] {
+                let arrow = match c {
+                    _ if c == at + 1 => key::RIGHT,
+                    _ if c + 1 == at => key::LEFT,
+                    _ if c > at => key::DOWN,
+                    _ => key::UP,
+                };
+                let here = at;
+                press_at(&mut *game, w, &mut at, here, arrow);
+                at = c;
+            }
+        }
+        assert!(game.solved(), "{}", game.status());
+    }
+
+    #[test]
+    fn a_held_path_is_taken_back_and_dropped_by_undo() {
+        let mut g = rows();
+        for code in [key::RIGHT, key::ENTER, key::RIGHT, key::RIGHT, key::LEFT] {
+            if let Act::Move(mv) = g.input(&Input::Key(code)) {
+                g.apply(mv);
+            }
+        }
+        assert_eq!((g.used, g.cursor.cell(), g.holding().is_some()), (2, Some(1), true));
+        let Act::Move(mv) = g.input(&Input::Key('x' as u32)) else { panic!("nothing cleared") };
+        g.apply(mv);
+        assert!(g.used == 0 && g.holding().is_none());
     }
 
     #[test]

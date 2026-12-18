@@ -15,7 +15,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 
 pub struct Shikaku;
@@ -45,7 +46,9 @@ impl Puzzle for Shikaku {
          overlaps. Click inside a rectangle, or right-click it, to remove it. A rectangle turns green when it \
          holds exactly one number equal to its area. Up to 10000 cells the numbers allow exactly one \
          division (the generator keeps trying until it can prove it, and in the rare case it cannot, any valid \
-         division wins); on larger boards any valid division wins."
+         division wins); on larger boards any valid division wins. Keys: the arrows move a frame; Enter marks a \
+         corner, the arrows stretch the rectangle from it and Enter places it (Enter twice on one cell is a click); \
+         X drops the marked corner, or else removes the rectangle under the frame."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -468,6 +471,9 @@ struct ShikakuGame {
     solution: Vec<Option<Slot>>,
     right_cells: usize,
     drag: Option<Drag>,
+    cursor: Cursor,
+    /// The corner marked with Enter; the cursor is at the opposite one.
+    anchor: Option<usize>,
 }
 
 impl ShikakuGame {
@@ -494,6 +500,8 @@ impl ShikakuGame {
             solution,
             right_cells: 0,
             drag: None,
+            cursor: Cursor::new(w, h),
+            anchor: None,
         }
     }
 
@@ -552,6 +560,35 @@ impl ShikakuGame {
         Some(Mv::Edit { remove, add: vec![(self.slots.len() as u32, slot)] })
     }
 
+    /// What dragging from cell `a` to cell `b` does; on one cell, a click.
+    fn rectangle(&self, a: usize, b: usize) -> Option<Mv> {
+        if a == b {
+            return match self.owner[a] {
+                NONE => self.place(a % self.w, a / self.w, a % self.w, a / self.w),
+                id => Some(Mv::Edit { remove: vec![id], add: vec![] }),
+            };
+        }
+        let ((ax, ay), (bx, by)) = ((a % self.w, a / self.w), (b % self.w, b / self.w));
+        self.place(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by))
+    }
+
+    /// The right click.
+    fn remove(&self, i: usize) -> Act<Mv> {
+        match self.owner[i] {
+            NONE => Act::None,
+            id => Act::Move(Mv::Edit { remove: vec![id], add: vec![] }),
+        }
+    }
+
+    /// The two corners of the rectangle being made, dragged or marked.
+    fn corners(&self) -> Option<[(usize, usize); 2]> {
+        let marked = || {
+            let (a, b) = (self.anchor?, self.cursor.cell()?);
+            Some([(a % self.w, a / self.w), (b % self.w, b / self.w)])
+        };
+        self.drag.as_ref().map(|d| [(d.sx, d.sy), (d.ex, d.ey)]).or_else(marked)
+    }
+
     fn clamp(&self, x: f32, y: f32) -> (usize, usize) {
         let c = |v: f32, n: usize| if v <= 0.0 { 0 } else { (v as usize).min(n - 1) };
         (c(x, self.w), c(y, self.h))
@@ -583,19 +620,35 @@ impl Rules for ShikakuGame {
         match *input {
             Input::Down { x, y, button } => {
                 self.drag = None;
-                let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
+                self.anchor = None;
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                let Some(i) = cell else { return Act::None.or_redraw(hidden) };
                 match button {
                     Button::Left => {
                         let (cx, cy) = (i % self.w, i / self.w);
                         self.drag = Some(Drag { sx: cx, sy: cy, ex: cx, ey: cy });
                         Act::Redraw
                     }
-                    Button::Right if self.owner[i] != NONE => {
-                        Act::Move(Mv::Edit { remove: vec![self.owner[i]], add: vec![] })
-                    }
-                    _ => Act::None,
+                    Button::Right => self.remove(i).or_redraw(hidden),
+                    _ => Act::None.or_redraw(hidden),
                 }
             }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, Button::Left) => match self.anchor.take() {
+                    None => {
+                        self.anchor = Some(i);
+                        Act::Redraw
+                    }
+                    Some(a) => self.rectangle(a, i).map_or(Act::Redraw, Act::Move),
+                },
+                Keyed::Press(i, _) => match self.anchor.take() {
+                    Some(_) => Act::Redraw,
+                    None => self.remove(i),
+                },
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             Input::Drag { x, y, button: Button::Left } => {
                 let (cx, cy) = self.clamp(x, y);
                 match &mut self.drag {
@@ -609,14 +662,7 @@ impl Rules for ShikakuGame {
             Input::Up { x, y, button: Button::Left } => {
                 let Some(mut d) = self.drag.take() else { return Act::None };
                 (d.ex, d.ey) = self.clamp(x, y);
-                let mv = if (d.sx, d.sy) == (d.ex, d.ey) {
-                    match self.owner[d.sy * self.w + d.sx] {
-                        NONE => self.place(d.sx, d.sy, d.sx, d.sy),
-                        id => Some(Mv::Edit { remove: vec![id], add: vec![] }),
-                    }
-                } else {
-                    self.place(d.sx.min(d.ex), d.sy.min(d.ey), d.sx.max(d.ex), d.sy.max(d.ey))
-                };
+                let mv = self.rectangle(d.sy * self.w + d.sx, d.ey * self.w + d.ex);
                 match mv {
                     Some(mv) => Act::Move(mv),
                     None => Act::Redraw,
@@ -687,10 +733,11 @@ impl Rules for ShikakuGame {
         }
         if s > 1 {
             c.frame(t, w, h);
+            self.cursor.draw(v, t, c);
             return;
         }
         let preview =
-            self.drag.as_ref().map(|d| (d.sx.min(d.ex), d.sy.min(d.ey), d.sx.max(d.ex) + 1, d.sy.max(d.ey) + 1));
+            self.corners().map(|[(ax, ay), (bx, by)]| (ax.min(bx), ay.min(by), ax.max(bx) + 1, ay.max(by) + 1));
         if let Some((px0, py0, px1, py1)) = preview {
             c.rect(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32, t.accent_bg);
         }
@@ -765,13 +812,15 @@ impl Rules for ShikakuGame {
                 c.line(x1, y1, x2, y2, 0.12, t.accent);
             }
         }
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{generate, load};
+    use crate::cursor::press_at;
+    use crate::{generate, key, load};
 
     fn defs_for(w: usize, h: usize, seed: u64) -> (Vec<Def>, bool) {
         build(w, h, &mut Rng::new(seed))
@@ -872,6 +921,28 @@ mod tests {
             }
         }
         assert!(proven * 10 >= total * 9, "only {proven} of {total} small boards proven unique");
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = generate("shikaku", "", "keys").unwrap();
+        let (w, _, defs) = parse(&desc).unwrap();
+        let mut game = load("shikaku", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for d in &defs {
+            assert!(!game.solved());
+            let corner = |x: u32, y: u32| y as usize * w + x as usize;
+            press_at(&mut *game, w, &mut at, corner(d.x + d.w - 1, d.y + d.h - 1), key::ENTER);
+            press_at(&mut *game, w, &mut at, corner(d.x, d.y), key::ENTER);
+        }
+        assert!(game.solved(), "{}", game.status());
+        // X drops a marked corner before it removes anything.
+        press_at(&mut *game, w, &mut at, 0, key::ENTER);
+        press_at(&mut *game, w, &mut at, 0, 'x' as u32);
+        assert!(game.solved());
+        press_at(&mut *game, w, &mut at, 0, 'x' as u32);
+        assert!(!game.solved());
     }
 
     #[test]

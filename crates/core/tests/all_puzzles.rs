@@ -339,11 +339,13 @@ const WITH_CURSOR: &[&str] = &[
     "mosaic",
     "nonogram",
     "norinori",
+    "numberlink",
     "nurikabe",
     "pipes",
     "rowshift",
     "samegame",
     "pegs",
+    "shikaku",
     "slants",
     "slither",
     "starbattle",
@@ -377,6 +379,11 @@ fn the_keyboard_cursor_is_not_part_of_the_game() {
             }
             let along = if (step / w as usize).is_multiple_of(2) { key::RIGHT } else { key::LEFT };
             play.input(&Input::Key(if step % w as usize == w as usize - 1 { key::DOWN } else { along }));
+        }
+        // A rectangle takes two presses of Enter with no X between.
+        if !play.game().can_undo() {
+            play.input(&Input::Key(key::ENTER));
+            play.input(&Input::Key(key::ENTER));
         }
         assert!(play.game().can_undo(), "{id}: keys play nothing");
         let back = Saved::parse(&play.save()).unwrap().resume(&desc).unwrap();
