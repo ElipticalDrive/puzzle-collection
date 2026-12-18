@@ -1131,8 +1131,15 @@ impl Rules for NuriGame {
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
         let flat = s > 1 || v.scale < DETAIL_SCALE;
-        // Shaded runs; pools tinted only when drawn in detail.
-        let colour = |i: usize| if flat { if self.st[i] == SHADED { t.ink } else { t.cell } } else { self.fill(i, t) };
+        // Shaded runs; pools tinted only when drawn in detail. Without detail
+        // there are no numbers or dots, so their cells are toned instead.
+        let colour = |i: usize| match () {
+            () if !flat => self.fill(i, t),
+            () if self.st[i] == SHADED => t.ink,
+            () if self.num[i] > 0 => t.ink_soft,
+            () if self.st[i] == DOT => t.accent,
+            () => t.cell,
+        };
         for y in (y0..y1).step_by(s) {
             let mut x = x0;
             while x < x1 {
@@ -1378,5 +1385,50 @@ mod tests {
         println!("600x400 generated in {took:.2?}");
         assert!(obeys_rules(&g));
         assert!(took.as_secs() < 30);
+    }
+
+    /// Draws the whole board far out and returns the rectangles' colours; all
+    /// of them and every line must lie on the board, and there must be no more
+    /// than one command per sample and a few.
+    fn far(g: &dyn Fn(&View, &mut Canvas), (w, h): (f32, f32)) -> Vec<u32> {
+        let view = View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 0.7 };
+        let mut c = Canvas::default();
+        g(&view, &mut c);
+        let samples = (w / view.stride() as f32 + 1.0) * (h / view.stride() as f32 + 1.0);
+        let (mut at, mut n, mut colours) = (0, 0, Vec::new());
+        while at < c.cmds.len() {
+            let a = &c.cmds[at..];
+            match a[0] as u32 {
+                1 => {
+                    assert!(a[1] >= 0.0 && a[2] >= 0.0 && a[1] + a[3] <= w && a[2] + a[4] <= h, "{:?}", &a[1..5]);
+                    colours.push(a[5] as u32);
+                    at += 6;
+                }
+                2 => {
+                    assert!(a[1].min(a[2]) >= -0.1 && a[3] <= w + 0.1 && a[4] <= h + 0.1, "{:?}", &a[1..5]);
+                    at += 7;
+                }
+                op => panic!("op {op} far out"),
+            }
+            n += 1;
+        }
+        assert!((n as f32) <= samples + 16.0, "{n} commands for {samples} samples");
+        colours
+    }
+
+    #[test]
+    fn a_far_view_shows_clues_sea_and_dots() {
+        let mut g = game(600, 400, "far");
+        let t = Theme::LIGHT;
+        let seen = far(&|v, c| g.draw(v, &t, c), g.size());
+        assert!(seen.contains(&t.ink_soft) && !seen.contains(&t.ink));
+        g.st.iter_mut().zip(&g.num).enumerate().for_each(|(i, (st, &n))| {
+            if n == 0 {
+                *st = if i / 600 < 200 { SHADED } else { DOT };
+            }
+        });
+        g.recount();
+        let seen = far(&|v, c| g.draw(v, &t, c), g.size());
+        assert!([t.ink, t.ink_soft, t.accent].iter().all(|col| seen.contains(col)));
     }
 }

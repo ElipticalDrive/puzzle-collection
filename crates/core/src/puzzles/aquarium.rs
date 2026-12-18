@@ -742,7 +742,23 @@ impl Rules for Tank {
         let (x0, y0, x1, y1, s) = inner.cells(w, h);
         let px = |x: usize| mx + x as f32;
         let py = |y: usize| my + y as f32;
-        let fill = |i: usize| if self.water[i] { WATER } else { t.cell };
+        // Too small for tank borders: dry cells show their tank as one of three
+        // tones, and a mark as a fourth.
+        let flat = s > 1 || v.scale < 4.0;
+        let fill = |i: usize| {
+            if self.water[i] {
+                return WATER;
+            }
+            if !flat {
+                return t.cell;
+            }
+            let tank = self.tanks.of[i] as usize;
+            if self.tanks.bottom[tank] - (i / w) as u32 >= self.cap[tank] {
+                t.ink_soft
+            } else {
+                [t.cell, t.given, t.grid][tank % 3]
+            }
+        };
         for y in (y0..y1).step_by(s) {
             let mut x = x0;
             while x < x1 {
@@ -763,7 +779,7 @@ impl Rules for Tank {
                 c.line(px(x0), py(y), px(x1), py(y), 0.0, t.grid);
             }
         }
-        if s == 1 && v.scale >= 4.0 {
+        if !flat {
             let of = &self.tanks.of;
             // Tank borders, merged into runs.
             let mut runs = |lines: std::ops::Range<usize>, from: usize, to: usize, across: bool| {
@@ -973,5 +989,50 @@ mod tests {
         let mut game = crate::load("aquarium", &p.desc).unwrap();
         assert!(game.solve() && game.solved() && game.undo());
         println!("1000x700: {:?}", start.elapsed());
+    }
+
+    /// Draws the whole board far out and returns the rectangles' colours; all
+    /// of them and every line must lie on the board, and there must be no more
+    /// than one command per sample and a few.
+    fn far(g: &dyn Fn(&View, &mut Canvas), (w, h): (f32, f32)) -> Vec<u32> {
+        let view = View { x0: 0.0, y0: 0.0, x1: w, y1: h, scale: 0.7 };
+        let mut c = Canvas::default();
+        g(&view, &mut c);
+        let samples = (w / view.stride() as f32 + 1.0) * (h / view.stride() as f32 + 1.0);
+        let (mut at, mut n, mut colours) = (0, 0, Vec::new());
+        while at < c.cmds.len() {
+            let a = &c.cmds[at..];
+            match a[0] as u32 {
+                1 => {
+                    assert!(a[1] >= 0.0 && a[2] >= 0.0 && a[1] + a[3] <= w && a[2] + a[4] <= h, "{:?}", &a[1..5]);
+                    colours.push(a[5] as u32);
+                    at += 6;
+                }
+                2 => {
+                    assert!(a[1].min(a[2]) >= -0.1 && a[3] <= w + 0.1 && a[4] <= h + 0.1, "{:?}", &a[1..5]);
+                    at += 7;
+                }
+                op => panic!("op {op} far out"),
+            }
+            n += 1;
+        }
+        assert!((n as f32) <= samples + 16.0, "{n} commands for {samples} samples");
+        colours
+    }
+
+    #[test]
+    fn a_far_view_shows_tanks_water_and_marks() {
+        let p = make(1000, 700, "far");
+        let tanks = Tanks::build(p.w, p.h, p.of.clone(), p.sol.len());
+        let mut g = Tank::new(p.w, p.h, tanks, p.sol.clone());
+        let t = Theme::LIGHT;
+        let seen = far(&|v, c| g.draw(v, &t, c), g.size());
+        assert!([t.given, t.grid].iter().all(|col| seen.contains(col)) && !seen.contains(&WATER));
+        for (n, &k) in p.sol.iter().enumerate() {
+            g.pour(n, k);
+            g.cap[n] = k;
+        }
+        let seen = far(&|v, c| g.draw(v, &t, c), g.size());
+        assert!([WATER, t.ink_soft].iter().all(|col| seen.contains(col)));
     }
 }
