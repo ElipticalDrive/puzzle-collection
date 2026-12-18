@@ -323,6 +323,7 @@ fn saved_games_resume_as_they_were_left() {
 const WITH_CURSOR: &[&str] = &[
     "akari",
     "binairo",
+    "bridges",
     "dominosa",
     "fivecells",
     "galaxies",
@@ -348,6 +349,7 @@ const WITH_CURSOR: &[&str] = &[
     "starbattle",
     "tents",
     "tubesort",
+    "tracks",
     "twiddle",
     "yajilin",
 ];

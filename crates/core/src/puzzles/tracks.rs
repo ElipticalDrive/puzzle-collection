@@ -24,8 +24,8 @@
 //! zero is the track walked from A.
 
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, TileGrid, Tiles,
-    View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    TileGrid, Tiles, View, Writer, key,
 };
 
 pub struct Tracks;
@@ -98,7 +98,9 @@ impl Puzzle for Tracks {
     fn help(&self) -> &'static str {
         "Click the line between two cells to lay track across it; right-click it to mark \"no track\". \
          Click a cell's centre to mark it as holding track (a dot), right-click it for \"no track here\". \
-         Drag from cell to cell to lay track (dragging over track removes it). Shaded pieces are given. \
+         Drag from cell to cell to lay track (dragging over track removes it). \
+         Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it, and W, A, S, D lay or lift \
+         track across the top, left, bottom or right side of the cell. Shaded pieces are given. \
          The track never branches or crosses and runs from A on the left edge to B on the bottom edge. \
          Every board has exactly one solution, found by deduction from the numbers and the given pieces \
          (hard boards need looking ahead)."
@@ -852,6 +854,7 @@ fn parse(desc: &[u8]) -> Result<TracksGame, String> {
         dragged: false,
         mode: UNK,
         looks: vec![0; n],
+        cursor: Cursor::new(w, h).corner(M, M),
     };
     g.deg[a] += 1;
     g.deg[b] += 1;
@@ -936,6 +939,7 @@ struct TracksGame {
     mode: u8,
     /// Per cell the tile it shows (see [`TracksGame::look`]), kept up by `apply`.
     looks: Vec<u16>,
+    cursor: Cursor,
 }
 
 /// A list of (id, new value): ids below `2n` are edges, the rest cell marks.
@@ -1021,25 +1025,42 @@ impl TracksGame {
     }
 
     fn click(&self, x: f32, y: f32, button: Button) -> Act<TracksMove> {
-        let n = self.n();
-        let Some(target) = self.hit(x - M, y - M) else { return Act::None };
-        let want = if button == Button::Left { YES } else { NO };
-        match target {
-            Ok(e) => {
-                if self.locked(e) {
-                    return Act::None;
-                }
-                let v = if self.edge[e] == want { UNK } else { want };
-                Act::Move(vec![(e as u32, v)])
-            }
-            Err(i) => {
-                if self.given[i] {
-                    return Act::None;
-                }
-                let v = if self.mark[i] == want { 0 } else { want };
-                Act::Move(vec![((2 * n + i) as u32, v)])
-            }
+        match self.hit(x - M, y - M) {
+            Some(Ok(e)) => self.click_edge(e, button),
+            Some(Err(i)) => self.click_cell(i, button),
+            None => Act::None,
         }
+    }
+
+    fn click_edge(&self, e: usize, button: Button) -> Act<TracksMove> {
+        if self.locked(e) {
+            return Act::None;
+        }
+        let want = if button == Button::Left { YES } else { NO };
+        let v = if self.edge[e] == want { UNK } else { want };
+        Act::Move(vec![(e as u32, v)])
+    }
+
+    fn click_cell(&self, i: usize, button: Button) -> Act<TracksMove> {
+        if self.given[i] {
+            return Act::None;
+        }
+        let want = if button == Button::Left { YES } else { NO };
+        let v = if self.mark[i] == want { 0 } else { want };
+        Act::Move(vec![((2 * self.n() + i) as u32, v)])
+    }
+
+    /// W, A, S, D: the track across that side of the cursor's cell.
+    fn side_key(&mut self, code: u32) -> Act<TracksMove> {
+        // In the order of `side`: right, down, left, up.
+        let Some(d) = char::from_u32(code).and_then(|c| "dsaw".find(c.to_ascii_lowercase())) else {
+            return Act::None;
+        };
+        let Some(i) = self.cursor.cell() else {
+            self.cursor.key(key::ENTER);
+            return Act::Redraw;
+        };
+        side(self.w, self.h, i, d).map_or(Act::None, |(e, _)| self.click_edge(e, Button::Left))
     }
 
     /// Lay (or lift) track from the drag's last cell to cell `j`, one grid
@@ -1160,6 +1181,60 @@ impl TracksGame {
             t.ink
         }
     }
+
+    /// The board without the cursor.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        let (w, h) = (self.w, self.h);
+        let gv = View { x0: v.x0 - M, y0: v.y0 - M, x1: v.x1 - M, y1: v.y1 - M, scale: v.scale };
+        let (x0, y0, x1, y1, s) = gv.cells(w, h);
+        c.rect(M + x0 as f32, M + y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
+        let detail = s == 1 && v.scale >= DETAIL_SCALE;
+        // Fills: given cells, or (zoomed out) track / no track, merged into runs.
+        let fill = |i: usize| -> Option<u32> {
+            if detail {
+                self.given[i].then_some(t.given)
+            } else if self.deg[i] > 0 {
+                Some(if self.given[i] { t.ink } else { t.accent })
+            } else {
+                None
+            }
+        };
+        for y in (y0..y1).step_by(s) {
+            let mut x = x0;
+            while x < x1 {
+                let colour = fill(y * w + x);
+                let start = x;
+                x += s;
+                while x < x1 && fill(y * w + x) == colour {
+                    x += s;
+                }
+                if let Some(colour) = colour {
+                    c.rect(M + start as f32, M + y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
+                }
+            }
+        }
+        if detail {
+            for x in x0..=x1 {
+                c.line(M + x as f32, M + y0 as f32, M + x as f32, M + y1 as f32, 0.0, t.grid);
+            }
+            for y in y0..=y1 {
+                c.line(M + x0 as f32, M + y as f32, M + x1 as f32, M + y as f32, 0.0, t.grid);
+            }
+        }
+        self.border(t, c);
+        if !detail {
+            return;
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                // The crosses on the right and lower edges; the neighbours draw the others.
+                content(c, t, (M + x as f32, M + y as f32), self.looks[y * w + x], 0b0011);
+            }
+        }
+        if v.scale >= 9.0 {
+            self.labels(t, c, x0..x1, y0..y1);
+        }
+    }
 }
 
 impl Rules for TracksGame {
@@ -1171,13 +1246,22 @@ impl Rules for TracksGame {
 
     fn input(&mut self, input: &Input) -> Act<TracksMove> {
         match *input {
-            Input::Down { x, y, button } if button != Button::Middle => {
-                self.press = Some((x, y, button));
-                self.drag_cell = if button == Button::Left { self.cell_at(x, y) } else { None };
-                self.dragged = false;
-                self.mode = UNK;
-                Act::None
+            Input::Down { x, y, button } => {
+                let cell = self.cell_at(x, y);
+                let hidden = self.cursor.pointer(cell);
+                if button != Button::Middle {
+                    self.press = Some((x, y, button));
+                    self.drag_cell = if button == Button::Left { cell } else { None };
+                    self.dragged = false;
+                    self.mode = UNK;
+                }
+                Act::None.or_redraw(hidden)
             }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click_cell(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => self.side_key(code),
+            },
             Input::Drag { x, y, button: Button::Left } if self.press.is_some() => match self.cell_at(x, y) {
                 Some(j) => self.drag_to(j),
                 None => Act::None,
@@ -1251,56 +1335,8 @@ impl Rules for TracksGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
-        let (w, h) = (self.w, self.h);
-        let gv = View { x0: v.x0 - M, y0: v.y0 - M, x1: v.x1 - M, y1: v.y1 - M, scale: v.scale };
-        let (x0, y0, x1, y1, s) = gv.cells(w, h);
-        c.rect(M + x0 as f32, M + y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
-        let detail = s == 1 && v.scale >= DETAIL_SCALE;
-        // Fills: given cells, or (zoomed out) track / no track, merged into runs.
-        let fill = |i: usize| -> Option<u32> {
-            if detail {
-                self.given[i].then_some(t.given)
-            } else if self.deg[i] > 0 {
-                Some(if self.given[i] { t.ink } else { t.accent })
-            } else {
-                None
-            }
-        };
-        for y in (y0..y1).step_by(s) {
-            let mut x = x0;
-            while x < x1 {
-                let colour = fill(y * w + x);
-                let start = x;
-                x += s;
-                while x < x1 && fill(y * w + x) == colour {
-                    x += s;
-                }
-                if let Some(colour) = colour {
-                    c.rect(M + start as f32, M + y as f32, (x.min(w) - start) as f32, s.min(h - y) as f32, colour);
-                }
-            }
-        }
-        if detail {
-            for x in x0..=x1 {
-                c.line(M + x as f32, M + y0 as f32, M + x as f32, M + y1 as f32, 0.0, t.grid);
-            }
-            for y in y0..=y1 {
-                c.line(M + x0 as f32, M + y as f32, M + x1 as f32, M + y as f32, 0.0, t.grid);
-            }
-        }
-        self.border(t, c);
-        if !detail {
-            return;
-        }
-        for y in y0..y1 {
-            for x in x0..x1 {
-                // The crosses on the right and lower edges; the neighbours draw the others.
-                content(c, t, (M + x as f32, M + y as f32), self.looks[y * w + x], 0b0011);
-            }
-        }
-        if v.scale >= 9.0 {
-            self.labels(t, c, x0..x1, y0..y1);
-        }
+        self.paint(v, t, c);
+        self.cursor.draw(v, t, c);
     }
 
     fn tiles(&self) -> Option<&dyn Tiles> {
@@ -1412,12 +1448,15 @@ impl Tiles for TracksGame {
         let cols = if v.x1 - v.x0 > MOST_COUNTS { 0..0 } else { x0..x1 };
         let rows = if v.y1 - v.y0 > MOST_COUNTS { 0..0 } else { y0..y1 };
         self.labels(t, c, cols, rows);
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
     use crate::{generate, load};
 
     fn params(w: usize, h: usize, hard: bool) -> String {
@@ -1714,5 +1753,36 @@ mod tests {
             g.given.iter().filter(|&&x| x).count()
         );
         assert!(!g.solved);
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let d = generate("tracks", "", "keys").unwrap();
+        let g = parse(&d).unwrap();
+        let mut game = load("tracks", &d).unwrap();
+        let w = g.w;
+        // The first key only shows the cursor.
+        assert!(game.input(&Input::Key('d' as u32)) && !game.can_undo());
+        let mut at = 0;
+        for e in 0..2 * w * g.h {
+            if g.sol[e] == YES && !g.locked(e) {
+                assert!(!game.solved());
+                // By turns from both of the edge's cells, with all four keys.
+                let (a, b) = ends(w, e);
+                let (i, code) = match (e % 2 == 0, e % 4 < 2) {
+                    (true, true) => (a, 'd'),
+                    (true, false) => (b, 'A'),
+                    (false, true) => (a, 's'),
+                    (false, false) => (b, 'w'),
+                };
+                press_at(game.as_mut(), w, &mut at, i, code as u32);
+            }
+        }
+        assert!(game.solved(), "{}", game.status());
+        // Enter and X mark a cell, which leaves the track as it is.
+        let free = (0..w * g.h).find(|&i| !g.given[i]).unwrap();
+        press_at(game.as_mut(), w, &mut at, free, key::ENTER);
+        press_at(game.as_mut(), w, &mut at, free, 'x' as u32);
+        assert!(game.solved());
     }
 }

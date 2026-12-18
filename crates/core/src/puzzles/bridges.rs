@@ -21,7 +21,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer, key,
 };
 
 pub struct Bridges;
@@ -59,7 +60,9 @@ impl Puzzle for Bridges {
     fn help(&self) -> &'static str {
         "Left-click between two islands that face each other (or drag from one to the other) to add a bridge; \
          after the most allowed it wraps to none. Right-click removes one. Bridges may not cross, so a click \
-         that would cross does nothing. Each island needs exactly its number of bridges and all islands must \
+         that would cross does nothing. \
+         Keys: the arrows move a frame; on an island W, A, S, D do a left click on the bridge going up, left, \
+         down or right, Enter does as D and X as S. Each island needs exactly its number of bridges and all islands must \
          form one network. Any such network wins. Up to about 250 islands the puzzle is proved to have exactly \
          one solution; larger boards are made from a random network and any valid answer wins. Islands turn \
          green when their number is met and red when it is exceeded."
@@ -525,6 +528,7 @@ struct BridgesGame {
     bad: usize,
     won: bool,
     from: Option<u32>,
+    cursor: Cursor,
 }
 
 impl BridgesGame {
@@ -536,7 +540,8 @@ impl BridgesGame {
             num[lk.b as usize] += sol[l] as u16;
         }
         let bad = num.iter().filter(|&&v| v != 0).count();
-        BridgesGame { cnt: vec![0; sol.len()], have: vec![0; n], lay, sol, num, bad, won: false, from: None }
+        let cursor = Cursor::new(lay.w, lay.h);
+        BridgesGame { cnt: vec![0; sol.len()], have: vec![0; n], lay, sol, num, bad, won: false, from: None, cursor }
     }
 
     fn set(&mut self, l: usize, v: u8) {
@@ -623,6 +628,50 @@ impl BridgesGame {
         Act::Move(BMove::Set(l as u32, new))
     }
 
+    /// A pointer went down on `cell`: note an island for a drag, or click the
+    /// link under the point.
+    fn press(&mut self, cell: Option<usize>, x: f32, y: f32, button: Button) -> Act<BMove> {
+        if button == Button::Middle {
+            return Act::None;
+        }
+        let Some(cell) = cell else { return Act::None };
+        let isl = self.lay.island_at[cell];
+        if isl != NONE {
+            self.from = Some(isl);
+            return Act::None;
+        }
+        match self.link_under(cell, x.fract(), y.fract()) {
+            Some(l) => self.click(l, button),
+            None => Act::None,
+        }
+    }
+
+    /// A key's left click on the bridge from the island on `cell` towards side
+    /// `d` (0 right, 1 down, 2 left, 3 up).
+    fn click_side(&self, cell: usize, d: usize) -> Act<BMove> {
+        let isl = self.lay.island_at[cell];
+        if isl == NONE {
+            return Act::None;
+        }
+        match self.lay.nb[isl as usize][d] {
+            NONE => Act::None,
+            l => self.click(l as usize, Button::Left),
+        }
+    }
+
+    /// W, A, S, D: the bridge on that side of the cursor's island.
+    fn side_key(&mut self, code: u32) -> Act<BMove> {
+        // In the order of `nb`: right, down, left, up.
+        let Some(d) = char::from_u32(code).and_then(|c| "dsaw".find(c.to_ascii_lowercase())) else {
+            return Act::None;
+        };
+        let Some(i) = self.cursor.cell() else {
+            self.cursor.key(key::ENTER);
+            return Act::Redraw;
+        };
+        self.click_side(i, d)
+    }
+
     fn island_colours(&self, i: usize, t: &Theme) -> (u32, u32) {
         use std::cmp::Ordering::*;
         match self.have[i].cmp(&self.num[i]) {
@@ -631,101 +680,9 @@ impl BridgesGame {
             Less => (t.ink, t.cell),
         }
     }
-}
 
-impl Rules for BridgesGame {
-    type Move = BMove;
-
-    fn size(&self) -> (f32, f32) {
-        (self.lay.w as f32, self.lay.h as f32)
-    }
-
-    fn input(&mut self, input: &Input) -> Act<BMove> {
-        let (w, h) = (self.lay.w, self.lay.h);
-        match *input {
-            Input::Down { x, y, button } => {
-                self.from = None;
-                if button == Button::Middle {
-                    return Act::None;
-                }
-                let Some(cell) = cell_at(x, y, w, h) else { return Act::None };
-                let isl = self.lay.island_at[cell];
-                if isl != NONE {
-                    self.from = Some(isl);
-                    return Act::None;
-                }
-                match self.link_under(cell, x.fract(), y.fract()) {
-                    Some(l) => self.click(l, button),
-                    None => Act::None,
-                }
-            }
-            Input::Up { x, y, button } => {
-                let Some(from) = self.from.take() else { return Act::None };
-                let Some(cell) = cell_at(x, y, w, h) else { return Act::None };
-                let isl = self.lay.island_at[cell];
-                let ends_here = |l: u32| {
-                    l != NONE && (self.lay.links[l as usize].a == from || self.lay.links[l as usize].b == from)
-                };
-                let link = if isl != NONE {
-                    self.lay.nb[from as usize].iter().copied().find(|&l| {
-                        l != NONE && (self.lay.links[l as usize].a == isl || self.lay.links[l as usize].b == isl)
-                    })
-                } else if ends_here(self.lay.hl[cell]) {
-                    Some(self.lay.hl[cell])
-                } else if ends_here(self.lay.vl[cell]) {
-                    Some(self.lay.vl[cell])
-                } else {
-                    None
-                };
-                match link {
-                    Some(l) if isl != from => self.click(l as usize, button),
-                    _ => Act::None,
-                }
-            }
-            _ => Act::None,
-        }
-    }
-
-    fn apply(&mut self, mv: BMove) -> BMove {
-        let inverse = match mv {
-            BMove::Set(l, v) => {
-                let old = self.cnt[l as usize];
-                self.set(l as usize, v);
-                BMove::Set(l, old)
-            }
-            BMove::All(new) => {
-                let old = std::mem::take(&mut self.cnt);
-                self.cnt = vec![0; old.len()];
-                self.have.fill(0);
-                self.bad = self.num.iter().filter(|&&v| v != 0).count();
-                for (l, &v) in new.iter().enumerate() {
-                    self.set(l, v);
-                }
-                BMove::All(old)
-            }
-        };
-        self.refresh();
-        inverse
-    }
-
-    fn solved(&self) -> bool {
-        self.won
-    }
-
-    fn solve_move(&self) -> BMove {
-        BMove::All(self.sol.clone())
-    }
-
-    fn status(&self) -> String {
-        let n = self.lay.cells.len();
-        if self.bad == 0 && !self.won {
-            format!("{} of {} islands complete, but not all joined.", n, n)
-        } else {
-            format!("{} of {} islands complete.", n - self.bad, n)
-        }
-    }
-
-    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+    /// The board without the cursor.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let lay = &self.lay;
         let (w, h) = (lay.w, lay.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
@@ -835,9 +792,104 @@ impl Rules for BridgesGame {
     }
 }
 
+impl Rules for BridgesGame {
+    type Move = BMove;
+
+    fn size(&self) -> (f32, f32) {
+        (self.lay.w as f32, self.lay.h as f32)
+    }
+
+    fn input(&mut self, input: &Input) -> Act<BMove> {
+        let (w, h) = (self.lay.w, self.lay.h);
+        match *input {
+            Input::Down { x, y, button } => {
+                self.from = None;
+                let cell = cell_at(x, y, w, h);
+                let hidden = self.cursor.pointer(cell);
+                self.press(cell, x, y, button).or_redraw(hidden)
+            }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click_side(i, (button == Button::Right) as usize),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => self.side_key(code),
+            },
+            Input::Up { x, y, button } => {
+                let Some(from) = self.from.take() else { return Act::None };
+                let Some(cell) = cell_at(x, y, w, h) else { return Act::None };
+                let isl = self.lay.island_at[cell];
+                let ends_here = |l: u32| {
+                    l != NONE && (self.lay.links[l as usize].a == from || self.lay.links[l as usize].b == from)
+                };
+                let link = if isl != NONE {
+                    self.lay.nb[from as usize].iter().copied().find(|&l| {
+                        l != NONE && (self.lay.links[l as usize].a == isl || self.lay.links[l as usize].b == isl)
+                    })
+                } else if ends_here(self.lay.hl[cell]) {
+                    Some(self.lay.hl[cell])
+                } else if ends_here(self.lay.vl[cell]) {
+                    Some(self.lay.vl[cell])
+                } else {
+                    None
+                };
+                match link {
+                    Some(l) if isl != from => self.click(l as usize, button),
+                    _ => Act::None,
+                }
+            }
+            _ => Act::None,
+        }
+    }
+
+    fn apply(&mut self, mv: BMove) -> BMove {
+        let inverse = match mv {
+            BMove::Set(l, v) => {
+                let old = self.cnt[l as usize];
+                self.set(l as usize, v);
+                BMove::Set(l, old)
+            }
+            BMove::All(new) => {
+                let old = std::mem::take(&mut self.cnt);
+                self.cnt = vec![0; old.len()];
+                self.have.fill(0);
+                self.bad = self.num.iter().filter(|&&v| v != 0).count();
+                for (l, &v) in new.iter().enumerate() {
+                    self.set(l, v);
+                }
+                BMove::All(old)
+            }
+        };
+        self.refresh();
+        inverse
+    }
+
+    fn solved(&self) -> bool {
+        self.won
+    }
+
+    fn solve_move(&self) -> BMove {
+        BMove::All(self.sol.clone())
+    }
+
+    fn status(&self) -> String {
+        let n = self.lay.cells.len();
+        if self.bad == 0 && !self.won {
+            format!("{} of {} islands complete, but not all joined.", n, n)
+        } else {
+            format!("{} of {} islands complete.", n - self.bad, n)
+        }
+    }
+
+    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c);
+        self.cursor.draw(v, t, c);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
     use crate::{generate, load};
 
     fn make(params: &str, seed: &str) -> (Layout, Vec<u8>) {
@@ -1062,6 +1114,35 @@ mod tests {
         let mut game = load("bridges", &d).unwrap();
         assert!(game.solve() && game.solved());
         eprintln!("1500x1000 took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let d = generate("bridges", "", "keys").unwrap();
+        let g = parse_for_test(&d);
+        let mut game = load("bridges", &d).unwrap();
+        let w = g.lay.w;
+        // The first key only shows the cursor.
+        assert!(game.input(&Input::Key('d' as u32)) && !game.can_undo());
+        let mut at = 0;
+        for (l, &k) in g.sol.iter().enumerate() {
+            let lk = &g.lay.links[l];
+            let (a, b) = (g.lay.cells[lk.a as usize] as usize, g.lay.cells[lk.b as usize] as usize);
+            for n in 0..k {
+                assert!(!game.solved());
+                // By turns from both of the bridge's islands, with all six keys.
+                let (i, code) = match (lk.horiz, (l + n as usize) % 3) {
+                    (true, 0) => (a, 'd' as u32),
+                    (true, 1) => (a, key::ENTER),
+                    (true, _) => (b, 'A' as u32),
+                    (false, 0) => (a, 's' as u32),
+                    (false, 1) => (a, 'x' as u32),
+                    (false, _) => (b, 'w' as u32),
+                };
+                press_at(game.as_mut(), w, &mut at, i, code);
+            }
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 }
 
