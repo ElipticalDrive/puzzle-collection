@@ -17,6 +17,7 @@
 //! its window, and two global counters (undecided cells, numbers not met),
 //! all adjusted in constant time per changed cell.
 
+use crate::cursor::{Cursor, Keyed};
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
@@ -52,7 +53,8 @@ impl Puzzle for Mosaic {
          the other way. Dragging paints the state the first cell got. Numbers turn green when met with every \
          neighbour decided and red when they can no longer be met. Boards of up to 4000 cells have exactly one \
          answer that logic finds (hard needs comparing two numbers and trying single cells); larger boards show \
-         every number, which need not force one picture, and any picture that meets them wins."
+         every number, which need not force one picture, and any picture that meets them wins. Keys: the arrows move a \
+         frame, Enter clicks its cell, X right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -610,6 +612,7 @@ struct MosaicGame {
     und: usize,
     off: usize,
     paint: Option<u8>,
+    cursor: Cursor,
 }
 
 impl MosaicGame {
@@ -633,7 +636,19 @@ impl MosaicGame {
                 off += (nums[c] != 0) as usize;
             }
         }
-        Ok(MosaicGame { w, h, sol, t, b: vec![0; n], u, st: vec![0; n], und: n, off, paint: None })
+        Ok(MosaicGame {
+            w,
+            h,
+            sol,
+            t,
+            b: vec![0; n],
+            u,
+            st: vec![0; n],
+            und: n,
+            off,
+            paint: None,
+            cursor: Cursor::new(w, h),
+        })
     }
 
     fn truth(&self, c: usize) -> u8 {
@@ -674,80 +689,22 @@ impl MosaicGame {
     }
 }
 
-impl Rules for MosaicGame {
-    type Move = MosaicMove;
-
-    fn size(&self) -> (f32, f32) {
-        (self.w as f32, self.h as f32)
-    }
-
-    fn input(&mut self, input: &Input) -> Act<MosaicMove> {
-        match *input {
-            Input::Down { x, y, button: b @ (Button::Left | Button::Right) } => {
-                self.paint = None;
-                let Some(c) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                let new = match (self.st[c], b == Button::Left) {
-                    (0, true) | (2, false) => 1,
-                    (1, true) | (0, false) => 2,
-                    _ => 0,
-                };
-                self.paint = Some(new);
-                Act::Move(MosaicMove::Set(c as u32, new))
-            }
-            Input::Drag { x, y, .. } => match (self.paint, cell_at(x, y, self.w, self.h)) {
-                (Some(p), Some(c)) if self.st[c] != p => Act::Move(MosaicMove::Set(c as u32, p)),
-                _ => Act::None,
-            },
-            Input::Up { .. } => {
-                self.paint = None;
-                Act::None
-            }
-            _ => Act::None,
+impl MosaicGame {
+    /// Left cycles a cell from undecided to black to white and back, right the other way.
+    fn click(&self, i: usize, button: Button) -> Act<MosaicMove> {
+        if button == Button::Middle {
+            return Act::None;
         }
+        let new = match (self.st[i], button == Button::Left) {
+            (0, true) | (2, false) => 1,
+            (1, true) | (0, false) => 2,
+            _ => 0,
+        };
+        Act::Move(MosaicMove::Set(i as u32, new))
     }
 
-    fn apply(&mut self, mv: MosaicMove) -> MosaicMove {
-        match mv {
-            MosaicMove::Set(c, new) => {
-                let old = self.st[c as usize];
-                self.set(c as usize, new);
-                MosaicMove::Set(c, old)
-            }
-            MosaicMove::Many(list) => {
-                let mut back = Vec::with_capacity(list.len());
-                for &(c, new) in &list {
-                    back.push((c, self.st[c as usize]));
-                    self.set(c as usize, new);
-                }
-                MosaicMove::Many(back)
-            }
-        }
-    }
-
-    fn solved(&self) -> bool {
-        self.und == 0 && self.off == 0
-    }
-
-    fn solve_move(&self) -> MosaicMove {
-        MosaicMove::Many(
-            (0..self.w * self.h).filter(|&c| self.st[c] != self.truth(c)).map(|c| (c as u32, self.truth(c))).collect(),
-        )
-    }
-
-    fn status(&self) -> String {
-        if self.solved() {
-            return "Solved.".into();
-        }
-        format!(
-            "{} cell{} undecided, {} number{} off.",
-            self.und,
-            if self.und == 1 { "" } else { "s" },
-            self.off,
-            if self.off == 1 { "" } else { "s" }
-        )
-    }
-
-    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+    /// The board without the cursor.
+    fn board(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         let colour = |i: usize| match self.st[i] {
@@ -800,10 +757,94 @@ impl Rules for MosaicGame {
     }
 }
 
+impl Rules for MosaicGame {
+    type Move = MosaicMove;
+
+    fn size(&self) -> (f32, f32) {
+        (self.w as f32, self.h as f32)
+    }
+
+    fn input(&mut self, input: &Input) -> Act<MosaicMove> {
+        match *input {
+            Input::Down { x, y, button } => {
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                let act = cell.map_or(Act::None, |i| self.click(i, button));
+                // A drag paints what the first cell got.
+                self.paint = match act {
+                    Act::Move(MosaicMove::Set(_, new)) => Some(new),
+                    _ => None,
+                };
+                act.or_redraw(hidden)
+            }
+            Input::Drag { x, y, .. } => match (self.paint, cell_at(x, y, self.w, self.h)) {
+                (Some(p), Some(c)) if self.st[c] != p => Act::Move(MosaicMove::Set(c as u32, p)),
+                _ => Act::None,
+            },
+            Input::Up { .. } => {
+                self.paint = None;
+                Act::None
+            }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
+        }
+    }
+
+    fn apply(&mut self, mv: MosaicMove) -> MosaicMove {
+        match mv {
+            MosaicMove::Set(c, new) => {
+                let old = self.st[c as usize];
+                self.set(c as usize, new);
+                MosaicMove::Set(c, old)
+            }
+            MosaicMove::Many(list) => {
+                let mut back = Vec::with_capacity(list.len());
+                for &(c, new) in &list {
+                    back.push((c, self.st[c as usize]));
+                    self.set(c as usize, new);
+                }
+                MosaicMove::Many(back)
+            }
+        }
+    }
+
+    fn solved(&self) -> bool {
+        self.und == 0 && self.off == 0
+    }
+
+    fn solve_move(&self) -> MosaicMove {
+        MosaicMove::Many(
+            (0..self.w * self.h).filter(|&c| self.st[c] != self.truth(c)).map(|c| (c as u32, self.truth(c))).collect(),
+        )
+    }
+
+    fn status(&self) -> String {
+        if self.solved() {
+            return "Solved.".into();
+        }
+        format!(
+            "{} cell{} undecided, {} number{} off.",
+            self.und,
+            if self.und == 1 { "" } else { "s" },
+            self.off,
+            if self.off == 1 { "" } else { "s" }
+        )
+    }
+
+    fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.board(v, t, c);
+        self.cursor.draw(v, t, c);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{generate, load};
+    use crate::cursor::press_at;
+    use crate::{generate, key, load};
 
     fn parsed(params: &str, seed: &str) -> (Vec<u8>, MosaicGame) {
         let d = generate("mosaic", params, seed).unwrap();
@@ -912,6 +953,19 @@ mod tests {
             assert!(!game.solved());
             assert!(game.status().contains("number"));
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let (d, g) = parsed("", "keys");
+        let mut game = load("mosaic", &d).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for c in 0..g.w * g.h {
+            assert!(!game.solved());
+            press_at(&mut *game, g.w, &mut at, c, if g.truth(c) == 1 { key::ENTER } else { 'x' as u32 });
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

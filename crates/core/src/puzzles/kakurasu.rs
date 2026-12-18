@@ -11,6 +11,7 @@
 //! instead; such a line is forced by its sum alone, so this ends. Larger
 //! boards are left as drawn and any picture with the right sums wins.
 
+use crate::cursor::{Cursor, Keyed};
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
@@ -51,7 +52,8 @@ impl Puzzle for Kakurasu {
          shaded columns in a row must add up to the number at its right; the values of the shaded rows in a \
          column to the number below it. Click to shade or clear a cell, right-click to cross out a cell that \
          is surely clear; drag to repeat. Boards of up to 169 cells have exactly one solution; on larger ones \
-         any shading with the right sums wins."
+         any shading with the right sums wins. Keys: the arrows move a frame, Enter clicks its cell, X \
+         right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -390,6 +392,7 @@ struct Board {
     /// The drag: cells in state `from` turn to `to`.
     from: u8,
     to: u8,
+    cursor: Cursor,
 }
 
 enum Move {
@@ -411,6 +414,7 @@ impl Board {
             off_cols: 0,
             from: UNKNOWN,
             to: UNKNOWN,
+            cursor: Cursor::new(w, h).corner(1.0, 1.0),
         };
         board.recount();
         board
@@ -426,6 +430,16 @@ impl Board {
     /// The cell under a world position; the grid starts at (1, 1).
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
         cell_at(x - 1.0, y - 1.0, self.w, self.h)
+    }
+
+    /// Left shades a cell, right crosses it out; either clears it again.
+    fn click(&self, i: usize, button: Button) -> Act<Move> {
+        let mark = match button {
+            Button::Left => SHADED,
+            Button::Right => CLEAR,
+            Button::Middle => return Act::None,
+        };
+        Act::Move(Move::Set(i as u32, if self.cells[i] == mark { UNKNOWN } else { mark }))
     }
 
     fn paint(&self, x: f32, y: f32) -> Act<Move> {
@@ -469,17 +483,21 @@ impl Rules for Board {
             Input::Down { x, y, button } => {
                 // A stroke that starts off the grid paints nothing.
                 (self.from, self.to) = (UNKNOWN, UNKNOWN);
-                let Some(i) = self.hit(x, y) else { return Act::None };
-                let mark = match button {
-                    Button::Left => SHADED,
-                    Button::Right => CLEAR,
-                    Button::Middle => return Act::None,
-                };
-                self.from = self.cells[i];
-                self.to = if self.from == mark { UNKNOWN } else { mark };
-                self.paint(x, y)
+                let cell = self.hit(x, y);
+                let hidden = self.cursor.pointer(cell);
+                let act = cell.map_or(Act::None, |i| self.click(i, button));
+                // A drag repeats what the first cell got, on cells that were like it.
+                if let Act::Move(Move::Set(i, to)) = act {
+                    (self.from, self.to) = (self.cells[i as usize], to);
+                }
+                act.or_redraw(hidden)
             }
             Input::Drag { x, y, button } if button != Button::Middle => self.paint(x, y),
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             _ => Act::None,
         }
     }
@@ -601,13 +619,15 @@ impl Rules for Board {
         for x in [1.0, right] {
             c.line(x, 1.0 - e, x, bottom + e, 0.07, t.grid_bold);
         }
+        self.cursor.draw(v, t, c);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{generate, load};
+    use crate::cursor::press_at;
+    use crate::{generate, key, load};
 
     fn decode(desc: &[u8]) -> (usize, usize, Vec<bool>) {
         let mut r = Reader::new(desc);
@@ -690,6 +710,19 @@ mod tests {
             }
             assert_eq!(game.status(), "Rows 6 of 6, columns 8 of 8 match.");
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = generate("kakurasu", "", "keys").unwrap();
+        let (w, _, pic) = decode(&desc);
+        let mut game = load("kakurasu", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for (i, &on) in pic.iter().enumerate() {
+            press_at(&mut *game, w, &mut at, i, if on { key::ENTER } else { 'x' as u32 });
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
