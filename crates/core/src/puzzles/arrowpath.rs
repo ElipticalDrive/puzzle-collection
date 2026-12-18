@@ -32,6 +32,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::cursor::{Cursor, Keyed};
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
@@ -85,7 +86,10 @@ impl Puzzle for ArrowPath {
          holding a shown number are numbered; a chain whose numbers disagree turns red. Link every cell into \
          one chain from 1 to the star. Up to 20000 cells the shown numbers allow exactly one solution, found \
          by reasoning alone; on larger boards every fourth number is shown and any chain that follows the \
-         arrows and the shown numbers wins."
+         arrows and the shown numbers wins. Keys: the arrows move a frame; Enter picks up its cell, and Enter \
+         on another cell along that arrow links the two and goes on from there (on the same cell it puts it \
+         down, on a cell it cannot link to it picks that one up instead). X removes the links of the frame's \
+         cell."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -779,6 +783,9 @@ struct ArrowGame {
     bad: usize,
     /// The cell a left drag started on.
     from: Option<u32>,
+    /// The cell picked up with the keyboard.
+    held: Option<usize>,
+    cursor: Cursor,
 }
 
 impl ArrowGame {
@@ -815,6 +822,8 @@ impl ArrowGame {
             free: Vec::new(),
             bad: 0,
             from: None,
+            held: None,
+            cursor: Cursor::new(p.w, p.h),
         }
     }
 
@@ -952,6 +961,37 @@ impl ArrowGame {
         Some(ops)
     }
 
+    /// What a right click does to a cell: its links are removed.
+    fn unlink_cell(&self, c: usize) -> Act<Vec<Op>> {
+        let mut ops = Vec::new();
+        if self.pred[c] != NONE {
+            ops.push(Op::Unlink(self.pred[c], c as u32));
+        }
+        if self.succ[c] != NONE {
+            ops.push(Op::Unlink(c as u32, self.succ[c]));
+        }
+        if ops.is_empty() { Act::None } else { Act::Move(ops) }
+    }
+
+    /// Enter on cell `c`: the two ends of a drag, one press each. The second
+    /// cell is held in turn, so a path is followed press by press.
+    fn pick(&mut self, c: usize) -> Act<Vec<Op>> {
+        let Some(h) = self.held.replace(c) else { return Act::Redraw };
+        if h == c {
+            self.held = None;
+            return Act::Redraw;
+        }
+        match self.link_ops(h, c) {
+            Some(ops) => {
+                if self.dir[c] == STAR {
+                    self.held = None;
+                }
+                Act::Move(ops)
+            }
+            None => Act::Redraw,
+        }
+    }
+
     fn tint_index(&self, c: usize) -> usize {
         let head = self.chains[self.slot[c] as usize].head as u64;
         (head.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % (PALETTE.len() - 1)
@@ -990,21 +1030,26 @@ impl Rules for ArrowGame {
 
     fn input(&mut self, input: &Input) -> Act<Vec<Op>> {
         match *input {
-            Input::Down { x, y, button: Button::Left } => {
-                self.from = cell_at(x, y, self.w, self.h).map(|c| c as u32);
-                if self.from.is_some() { Act::Redraw } else { Act::None }
+            Input::Down { x, y, button } => {
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                self.held = None;
+                let act = match button {
+                    Button::Left => {
+                        self.from = cell.map(|c| c as u32);
+                        if cell.is_some() { Act::Redraw } else { Act::None }
+                    }
+                    Button::Right => cell.map_or(Act::None, |c| self.unlink_cell(c)),
+                    Button::Middle => Act::None,
+                };
+                act.or_redraw(hidden)
             }
-            Input::Down { x, y, button: Button::Right } => {
-                let Some(c) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                let mut ops = Vec::new();
-                if self.pred[c] != NONE {
-                    ops.push(Op::Unlink(self.pred[c], c as u32));
-                }
-                if self.succ[c] != NONE {
-                    ops.push(Op::Unlink(c as u32, self.succ[c]));
-                }
-                if ops.is_empty() { Act::None } else { Act::Move(ops) }
-            }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(c, Button::Left) => self.pick(c),
+                Keyed::Press(c, _) => self.unlink_cell(c),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             Input::Up { x, y, .. } => {
                 let Some(c) = self.from.take() else { return Act::None };
                 match cell_at(x, y, self.w, self.h).and_then(|d| self.link_ops(c as usize, d)) {
@@ -1060,6 +1105,14 @@ impl Rules for ArrowGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c);
+        self.cursor.draw(v, t, c);
+    }
+}
+
+impl ArrowGame {
+    /// The board without the cursor.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         if s > 1 {
@@ -1125,8 +1178,7 @@ impl Rules for ArrowGame {
                 }
             }
         }
-        if let Some(f) = self.from {
-            let f = f as usize;
+        if let Some(f) = self.from.map(|f| f as usize).or(self.held) {
             let (fx, fy) = self.centre(f);
             let (ex, ey) = ray(w, h, f, self.dir[f]).last().map_or((fx, fy), |e| self.centre(e));
             c.line(fx, fy, ex, ey, 0.1, t.accent);
@@ -1183,6 +1235,8 @@ impl Rules for ArrowGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
 
     fn make(params: &str, seed: &str) -> Parsed {
         parse(&crate::generate("arrowpath", params, seed).unwrap()).unwrap()
@@ -1325,6 +1379,24 @@ mod tests {
             assert!(game.undo());
             assert!(game.solved());
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("arrowpath", "", "keys").unwrap();
+        let p = parse(&desc).unwrap();
+        let mut cell = vec![0; p.w * p.h];
+        for (c, &k) in p.sol.iter().enumerate() {
+            cell[k as usize - 1] = c;
+        }
+        let mut game = crate::load("arrowpath", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for &c in &cell {
+            assert!(!game.solved());
+            press_at(&mut *game, p.w, &mut at, c, key::ENTER);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

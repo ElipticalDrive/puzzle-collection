@@ -24,9 +24,10 @@
 //! blocks standing in the marked block's way bounds the length from below,
 //! as each has to move at least once.
 
+use crate::cursor::{Cursor, Keyed};
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Writer, key,
 };
 
 pub struct SlidingBlocks;
@@ -84,7 +85,9 @@ impl Puzzle for SlidingBlocks {
          and the red block must reach the outlined spot. One drag of one block counts as one move. On small trays \
          (lanes up to 100 cells, free up to 30) the shortest solution is known exactly, and has the length asked for \
          unless that is more than the generator can find; on larger ones it is the shortest known, and a shorter \
-         one may exist."
+         one may exist. Keys: the arrows move a frame; Enter picks up the block under it, each arrow then \
+         slides that block one cell (one pick-up counts as one move), and Enter or X puts it down. Where the \
+         block's only possible move is a single cell, Enter makes that move, as a click does."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -932,6 +935,14 @@ struct Grip {
     dragged: bool,
 }
 
+/// A block picked up with the keyboard.
+struct Held {
+    block: usize,
+    /// Where it stood when picked up, and where the arrows have left it.
+    origin: u32,
+    at: u32,
+}
+
 struct Blocks {
     tray: Tray,
     grid: Vec<u32>,
@@ -941,6 +952,9 @@ struct Blocks {
     best: usize,
     moves: i64,
     grip: Option<Grip>,
+    /// The block picked up with the keyboard.
+    held: Option<Held>,
+    cursor: Cursor,
     /// The last move, for its animation: the block, where it was, and the
     /// corner it turned on the way (one of the two ends if it went straight).
     slid: Option<(usize, u32, u32)>,
@@ -1016,7 +1030,8 @@ impl Blocks {
         if end[0] != tray.goal {
             return Err(corrupt());
         }
-        Ok(Blocks { tray, grid, end, best, moves: 0, grip: None, slid: None })
+        let cursor = Cursor::new(w, h).corner(WALL, WALL);
+        Ok(Blocks { tray, grid, end, best, moves: 0, grip: None, held: None, cursor, slid: None })
     }
 
     /// Let the held block follow the pointer as far as it is free.
@@ -1067,6 +1082,48 @@ impl Blocks {
         (!on).then_some(to)
     }
 
+    /// The block in the keyboard's hand, unless undo or solve has moved it.
+    fn holding(&self) -> Option<usize> {
+        self.held.as_ref().filter(|h| self.tray.pos[h.block] == h.at).map(|h| h.block)
+    }
+
+    fn key(&mut self, code: u32) -> Act<BlockMove> {
+        // In the order of `DIRS`.
+        let arrow = [key::RIGHT, key::DOWN, key::LEFT, key::UP].iter().position(|&k| k == code);
+        if let (Some(d), Some(block)) = (arrow, self.holding()) {
+            let at = self.tray.pos[block];
+            let Some(to) = self.tray.step(&self.grid, block, at, d) else { return Act::None };
+            let h = self.held.as_mut().expect("a block is held");
+            h.at = to;
+            let count = (to != h.origin) as i64 - (at != h.origin) as i64;
+            self.cursor.key(code);
+            return Act::Move(BlockMove::Put { block, to, count, slide: true });
+        }
+        match self.cursor.key(code) {
+            Keyed::Press(i, button) => {
+                if self.holding().is_some() {
+                    self.held = None;
+                    return Act::Redraw;
+                }
+                if button != Button::Left || self.grid[i] == FREE {
+                    return Act::None;
+                }
+                let block = self.grid[i] as usize - 1;
+                let at = self.tray.pos[block];
+                let Some(to) = self.only_step(block) else {
+                    self.held = Some(Held { block, origin: at, at });
+                    return Act::Redraw;
+                };
+                // As a click does; the cursor goes along.
+                let d = (0..4).find(|&d| self.tray.step(&self.grid, block, at, d) == Some(to)).expect("one step");
+                self.cursor.key([key::RIGHT, key::DOWN, key::LEFT, key::UP][d]);
+                Act::Move(BlockMove::Put { block, to, count: 1, slide: true })
+            }
+            Keyed::Moved => Act::Redraw,
+            Keyed::Nothing => Act::None,
+        }
+    }
+
     /// Whether block `b` can slide from `at` straight along x, then along y,
     /// to `to` (or y first, with `across` false); the corner it turns if so.
     fn corner(&self, b: usize, mut at: u32, to: u32, across: bool) -> Option<u32> {
@@ -1107,9 +1164,12 @@ impl Rules for Blocks {
         match *input {
             Input::Down { x, y, button } => {
                 self.grip = None;
+                self.held = None;
                 let (x, y) = (x - WALL, y - WALL);
                 let w = self.tray.w;
-                if let (Button::Left, Some(c)) = (button, crate::game::cell_at(x, y, w, self.tray.h))
+                let cell = crate::game::cell_at(x, y, w, self.tray.h);
+                let hidden = self.cursor.pointer(cell);
+                if let (Button::Left, Some(c)) = (button, cell)
                     && self.grid[c] != FREE
                 {
                     let block = self.grid[c] as usize - 1;
@@ -1117,8 +1177,9 @@ impl Rules for Blocks {
                     let (dx, dy) = (x - (at as usize % w) as f32, y - (at as usize / w) as f32);
                     self.grip = Some(Grip { block, dx, dy, origin: at, at, dragged: false });
                 }
-                Act::None
+                Act::None.or_redraw(hidden)
             }
+            Input::Key(code) => self.key(code),
             Input::Drag { x, y, button: Button::Left } => self.follow(x - WALL, y - WALL),
             Input::Up { x, y, button: Button::Left } => {
                 let act = self.follow(x - WALL, y - WALL);
@@ -1178,6 +1239,7 @@ impl Rules for Blocks {
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
         self.paint(v, t, c, 1.0);
+        self.marks(v, t, c, 1.0);
     }
 
     fn anim_ms(&self) -> u32 {
@@ -1186,6 +1248,7 @@ impl Rules for Blocks {
 
     fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
         self.paint(v, th, c, t);
+        self.marks(v, th, c, t);
     }
 }
 
@@ -1211,6 +1274,32 @@ impl Blocks {
         if b == 0 {
             c.disc(x + bw / 2.0, y + bh / 2.0, 0.2, t.cell);
         }
+    }
+
+    /// What the keyboard shows: a frame round the held block, and the cursor.
+    fn marks(&self, v: &View, t: &Theme, c: &mut Canvas, done: f32) {
+        if let Some(b) = self.holding() {
+            let w = self.tray.w;
+            let p = self.tray.pos[b] as usize;
+            let (x, y) = match self.slid.filter(|m| m.0 == b && done < 1.0) {
+                Some((_, from, turn)) => self.on_the_way(b, from, turn, done),
+                None => ((p % w) as f32, (p / w) as f32),
+            };
+            let (x, y) = (WALL + x, WALL + y);
+            let (bw, bh) = (self.tray.shape[b].0 as f32, self.tray.shape[b].1 as f32);
+            // At least a few pixels wide on the largest trays.
+            let unit = (2.0 / (0.08 * v.scale)).max(1.0);
+            for (inset, width, colour) in [(0.08, 0.08, t.accent), (0.15, 0.05, t.cell)] {
+                let (inset, width) = (inset * unit, width * unit);
+                let (a, z) = (x + inset, x + bw - inset);
+                let (top, bottom) = (y + inset, y + bh - inset);
+                c.line(a - width / 2.0, top, z + width / 2.0, top, width, colour);
+                c.line(a - width / 2.0, bottom, z + width / 2.0, bottom, width, colour);
+                c.line(a, top, a, bottom, width, colour);
+                c.line(z, top, z, bottom, width, colour);
+            }
+        }
+        self.cursor.draw(v, t, c);
     }
 
     /// The tray with the last move `done` of the way through, 1 being at rest.
@@ -1302,6 +1391,7 @@ impl Blocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
     use std::collections::{HashSet, VecDeque};
 
     const SMALL: [&str; 5] = [
@@ -1547,6 +1637,46 @@ mod tests {
         let moved = game.input(&Input::Drag { x: to.0 + WALL, y: to.1 + WALL, button });
         game.input(&Input::Up { x: to.0 + WALL, y: to.1 + WALL, button });
         moved
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("slidingblocks", "", "keys").unwrap();
+        let g = Blocks::read(&desc).unwrap();
+        let w = g.tray.w;
+        let mut pos: Vec<usize> = g.tray.pos.iter().map(|&p| p as usize).collect();
+        let mut game = crate::load("slidingblocks", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let (mut at, mut held) = (0, None);
+        for (b, d, dist) in stored(&desc) {
+            assert!(!game.solved());
+            let step = DIRS[d].1 * w as isize + DIRS[d].0;
+            let mut left = dist;
+            if held != Some(b) {
+                if held.take().is_some() {
+                    let here = at;
+                    press_at(&mut *game, w, &mut at, here, key::ENTER);
+                }
+                let before = game.status();
+                press_at(&mut *game, w, &mut at, pos[b], key::ENTER);
+                if game.status() == before {
+                    held = Some(b);
+                } else {
+                    // Its only move: Enter has made it.
+                    assert_eq!(dist, 1);
+                    at = (at as isize + step) as usize;
+                    pos[b] = at;
+                    left = 0;
+                }
+            }
+            for _ in 0..left {
+                assert!(game.input(&Input::Key([key::RIGHT, key::DOWN, key::LEFT, key::UP][d])));
+                at = (at as isize + step) as usize;
+                pos[b] = at;
+            }
+        }
+        assert!(game.solved(), "{}", game.status());
+        assert_eq!(game.status(), format!("{0} moves (shortest known {0})", g.best));
     }
 
     #[test]

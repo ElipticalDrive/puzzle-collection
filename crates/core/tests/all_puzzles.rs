@@ -322,6 +322,7 @@ fn saved_games_resume_as_they_were_left() {
 #[rustfmt::skip]
 const WITH_CURSOR: &[&str] = &[
     "akari",
+    "arrowpath",
     "binairo",
     "bridges",
     "dominosa",
@@ -347,6 +348,7 @@ const WITH_CURSOR: &[&str] = &[
     "pegs",
     "shikaku",
     "slants",
+    "slidingblocks",
     "slither",
     "starbattle",
     "tents",
