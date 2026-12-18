@@ -57,7 +57,7 @@ rather than stored. It shares no code with it. What is different here:
 | Numberlink | Join each pair of equal numbers with a path; paths never cross or share a cell. |
 | Nurikabe | Shade cells so that every unshaded island holds one number equal to its size and the shaded sea is connected. |
 | Peg Solitaire | Jump pegs over their neighbours into empty holes, removing the jumped pegs, until one peg is left. |
-| Pipes | Rotate the pipe pieces until they all join into one network with no loose ends. With "Wrap around" on, the network continues across the edges. |
+| Pipes | Rotate the pipe pieces until they all join into one network with no loose ends. With "Wrap around" on, the network continues across the edges; with "Unique solution" on (as in every preset) the board is proven to have exactly one answer. |
 | Planar Untangle | Drag the points until no two lines cross. |
 | Ray Deduction | Fire rays into a box and deduce where the hidden balls are from how the rays come out. |
 | Ripple Effect | Fill each room with 1 to its size, keeping at least n cells between two n's in a row or column. |
