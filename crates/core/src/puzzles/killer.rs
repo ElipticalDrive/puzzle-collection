@@ -35,7 +35,12 @@ const CAGE_SCALE: f32 = 14.0;
 /// Smallest pencil mark text height in pixels.
 const MARK_PIXELS: f32 = 6.0;
 /// Distance of the cage outline from the cell edge.
-const INSET: f32 = 0.08;
+const INSET: f32 = 0.09;
+/// Width of the cage outline.
+const OUTLINE: f32 = 0.04;
+/// Left and top of the cage sum: just outside the outline, so that the sum
+/// breaks its corner.
+const SUM_AT: f32 = 0.05;
 
 static DIFF: [&str; 2] = ["easy", "hard"];
 static SPEC: [ParamSpec; 3] = [
@@ -831,6 +836,11 @@ impl KillerGame {
         if self.tool < self.n { self.tool as u8 + 1 } else { 0 }
     }
 
+    /// Text height of the cage sums, larger in small cells to stay readable.
+    fn sum_size(scale: f32) -> f32 {
+        (10.0 / scale).clamp(0.32, 0.4)
+    }
+
     /// The dashed outline and sum of cell (x, y).
     fn draw_cage(&self, x: usize, y: usize, scale: f32, t: &Theme, c: &mut Canvas) {
         let n = self.n as isize;
@@ -840,6 +850,7 @@ impl KillerGame {
             let (a, b) = (cx + dx, cy + dy);
             a >= 0 && b >= 0 && a < n && b < n && self.cage[(b * n + a) as usize] == k
         };
+        let ink = mix(t.ink, t.cell, 0.75);
         // Each side: outward direction and the direction along it.
         for (ox, oy, ax, ay) in [(0, -1, 1, 0), (0, 1, 1, 0), (-1, 0, 0, 1), (1, 0, 0, 1)] {
             if same(ox, oy) {
@@ -858,21 +869,22 @@ impl KillerGame {
             };
             let (lo, hi) = (-end(-1), 1.0 + end(1));
             let across = 0.5 + (0.5 - INSET) * (ox + oy) as f32;
-            for (a, b) in [(lo, lo + 0.2), (0.4, 0.6), (hi - 0.2, hi)] {
+            // Three dashes a cell, joining evenly along a straight run.
+            for (a, b) in [(lo, (lo + 0.1).max(0.1)), (0.233, 0.433), (0.567, 0.767), ((hi - 0.1).min(0.9), hi)] {
                 let (fx, fy) = (x as f32, y as f32);
                 if ax == 1 {
-                    c.line(fx + a, fy + across, fx + b, fy + across, 0.02, t.ink_soft);
+                    c.line(fx + a, fy + across, fx + b, fy + across, OUTLINE, ink);
                 } else {
-                    c.line(fx + across, fy + a, fx + across, fy + b, 0.02, t.ink_soft);
+                    c.line(fx + across, fy + a, fx + across, fy + b, OUTLINE, ink);
                 }
             }
         }
         let k = k as usize;
         if self.cages[k][0] as usize == y * self.n + x {
-            let size = if scale < 24.0 { 0.34 } else { 0.27 };
+            let size = Self::sum_size(scale);
             let digits = self.sum[k].checked_ilog10().unwrap_or(0) + 1;
             let width = size * 0.6 * digits as f32 + 0.04;
-            let (fx, fy) = (x as f32 + 0.05, y as f32 + 0.05);
+            let (fx, fy) = (x as f32 + SUM_AT, y as f32 + SUM_AT);
             let back = if self.clashes(y * self.n + x) { t.err_bg } else { self.shade(y * self.n + x, t) };
             c.rect(fx, fy, width, size, back);
             let colour = if self.bad[k] { t.err } else { t.ink };
@@ -884,6 +896,14 @@ impl KillerGame {
     fn shade(&self, i: usize, t: &Theme) -> u32 {
         if self.digit() != 0 && self.val[i] == self.digit() { t.accent_bg } else { t.cell }
     }
+}
+
+/// The colour `share` of the way from `under` to `over`.
+fn mix(over: u32, under: u32, share: f32) -> u32 {
+    [16, 8, 0].iter().fold(0, |out, &at| {
+        let (a, b) = ((under >> at & 0xFF) as f32, (over >> at & 0xFF) as f32);
+        out | ((a + (b - a) * share).round() as u32) << at
+    })
 }
 
 impl Rules for KillerGame {
@@ -1018,8 +1038,9 @@ impl Rules for KillerGame {
             return;
         }
         let (bw, bh) = (self.bw as f32, self.bh as f32);
-        // Marks sit below the cage sum, in the lower part of the cell.
-        let (left, top, wide, high) = (0.12, 0.34, 0.76, 0.54);
+        // Digits and marks sit below the cage sum, in the lower part of the cell.
+        let top = SUM_AT + Self::sum_size(v.scale);
+        let (left, wide, high) = (0.12, 0.76, 0.9 - top);
         let mark = (wide / bw).min(high / bh);
         let marks = mark * v.scale >= MARK_PIXELS;
         for y in y0..y1 {
@@ -1031,7 +1052,7 @@ impl Rules for KillerGame {
                 let d = self.val[i];
                 if d != 0 {
                     let colour = if self.clashes(i) { t.err } else { t.accent };
-                    c.num(x as f32 + 0.5, y as f32 + 0.57, if d >= 10 { 0.46 } else { 0.56 }, colour, d as u64);
+                    c.num(x as f32 + 0.5, y as f32 + 0.6, if d >= 10 { 0.46 } else { 0.54 }, colour, d as u64);
                 } else if marks && self.marks[i] != 0 {
                     let mut m = self.marks[i];
                     while m != 0 {
