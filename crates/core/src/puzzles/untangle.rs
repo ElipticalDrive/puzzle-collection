@@ -82,6 +82,17 @@ const NEAR: usize = 6;
 const GEN_BUCKET: i64 = 4;
 /// No edge of a solution is longer than this along either axis, in lattice steps.
 const REACH: i64 = 3 * GEN_BUCKET;
+/// Where the generator's neighbours ([`SPACING`] apart) are at least this many
+/// screen pixels apart, lines and points are drawn large; at [`CLOSE`] and
+/// below they are thin and small, and in between in between.
+const ROOMY: f32 = 20.0;
+const CLOSE: f32 = 6.0;
+/// The large sizes in screen pixels: a line's width and a point's radius.
+const WIDE: f32 = 2.0;
+const DOT: f32 = 4.5;
+/// Lines are drawn wide up to the first number of them, thin from the second.
+const FEW_LINES: f32 = 150.0;
+const MANY_LINES: f32 = 600.0;
 /// With at most this many points in view all their lines are drawn.
 const ALL_LINES: usize = 300;
 /// With more points in view than this all are drawn small.
@@ -184,6 +195,19 @@ impl Puzzle for Untangle {
         let (ends, sol, order, open) = decode(desc)?;
         Ok(Session::boxed(Tangle::new(ends, &sol, &order, open)))
     }
+}
+
+/// How far from [`CLOSE`] to [`ROOMY`] neighbours are at `px` screen pixels a
+/// unit: 0 to 1.
+fn roominess(px: f32) -> f32 {
+    ((SPACING as f32 * px - CLOSE) / (ROOMY - CLOSE)).clamp(0.0, 1.0)
+}
+
+/// A point's radius in screen pixels where neighbours leave it room: from 0.12
+/// units (at most [`DOT`]) where they are close to [`DOT`].
+fn point_radius(px: f32) -> f32 {
+    let small = (0.12 * px).min(DOT);
+    small + roominess(px) * (DOT - small)
 }
 
 /// Lattice units per side of the square the solution is scattered in.
@@ -1889,6 +1913,11 @@ impl Rules for Tangle {
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let s = v.scale.max(1e-6);
+        // Sizes are chosen in the pixels seen, which full detail paints
+        // smaller than `s`.
+        let p = if c.shown > 0.0 { c.shown } else { s };
+        let room = roominess(p);
+        let dot = point_radius(p);
         let f = FP as f64;
         let w = (self.wf / FP) as f32;
         if self.open {
@@ -1896,7 +1925,7 @@ impl Rules for Tangle {
         } else {
             c.rect(0.0, 0.0, w, w, t.cell);
         }
-        let pad = 0.12f32.max(7.0 / s);
+        let pad = 0.12f32.max(7.0 / s).max(if room > 0.0 { DOT / p } else { 0.0 });
         let to_fp = |v: f32| (v as f64 * f) as i64;
         let (vx0, vy0, vx1, vy1) = (to_fp(v.x0 - pad), to_fp(v.y0 - pad), to_fp(v.x1 + pad), to_fp(v.y1 + pad));
         let in_view = |p: Pt| p.0 >= vx0 && p.0 <= vx1 && p.1 >= vy0 && p.1 <= vy1;
@@ -1964,7 +1993,11 @@ impl Rules for Tangle {
                 if self.now.cross[e as usize] > 0 { red.push(e) } else { ink.push(e) }
             }
         }
-        let width = if red.len() + ink.len() > 150 { 0.0 } else { (2.0 / s).max(0.02) };
+        // Nothing is wider than a pixel of the screen (0) where points are
+        // close or lines many.
+        let lines = (red.len() + ink.len()) as f32;
+        let few = ((MANY_LINES - lines) / (MANY_LINES - FEW_LINES)).clamp(0.0, 1.0);
+        let width = WIDE * room * few / p;
         for (ids, colour) in [(ink, t.ink), (red, t.err)] {
             for e in ids {
                 let (a, b) = self.end_pts(e);
@@ -1977,14 +2010,16 @@ impl Rules for Tangle {
         // when there are many, are squares of three pixels, one per such place.
         let sized = pts.len() <= MAX_SIZED;
         let radius = |i: u32| {
-            let p = self.now.pos[i as usize];
-            let most = 7.0 / s as f64 * f;
+            let p0 = self.now.pos[i as usize];
+            // Closer in than the large size covers, a point grows with the board.
+            let want = (dot / p).max(0.12);
+            let most = want as f64 * f;
             let reach = (most / 0.4) as i64;
             let mut near = reach as f64;
-            self.pg.rect(p.0 - reach, p.1 - reach, p.0 + reach, p.1 + reach, |ids| {
+            self.pg.rect(p0.0 - reach, p0.1 - reach, p0.0 + reach, p0.1 + reach, |ids| {
                 for &j in ids.iter().filter(|&&j| j != i && Some(j) != dragged) {
                     let q = self.now.pos[j as usize];
-                    let (dx, dy) = ((p.0 - q.0) as f64, (p.1 - q.1) as f64);
+                    let (dx, dy) = ((p0.0 - q.0) as f64, (p0.1 - q.1) as f64);
                     near = near.min((dx * dx + dy * dy).sqrt());
                 }
             });
@@ -2013,23 +2048,24 @@ impl Rules for Tangle {
                 let (a, b) = self.ends[e as usize];
                 let other = if a == i { b } else { a };
                 let (ox, oy) = unit(self.now.pos[other as usize]);
-                c.line(x, y, ox, oy, (2.0 / s).max(0.02), t.accent);
+                c.line(x, y, ox, oy, WIDE / p, t.accent);
             }
-            c.disc(x, y, (7.0 / s).clamp(0.12, 0.3).max(4.0 / s), t.good);
+            // Larger than the points around it.
+            c.disc(x, y, (7.0 / s).clamp(0.12, 0.3).max(4.0 / s).max((dot / p).max(0.12) + 2.0 / p), t.good);
         }
 
         if self.ring {
             let at = self.carried().map_or(self.now.pos[self.chosen as usize], |h| h.2);
             if in_view(at) {
                 let (x, y) = unit(at);
-                let r = (12.0 / s).max(0.38);
+                let r = (12.0 / p).max(0.38);
                 let corner = |k: usize| {
                     let (sin, cos) = sin_cos(k as f64 / 24.0 * std::f64::consts::TAU);
                     (x + r * cos as f32, y + r * sin as f32)
                 };
                 for k in 0..24 {
                     let ((x1, y1), (x2, y2)) = (corner(k), corner(k + 1));
-                    c.line(x1, y1, x2, y2, 2.5 / s, t.accent);
+                    c.line(x1, y1, x2, y2, 2.5 / p, t.accent);
                 }
             }
         }
@@ -2703,6 +2739,55 @@ mod tests {
             };
         }
         assert!(through > 0 && squares == 0, "{through} lines, {squares} squares");
+    }
+
+    #[test]
+    fn lines_and_points_grow_with_the_room_between_points() {
+        let drawn = |n: usize, scale: f32, shown: f32| {
+            let (ends, sol, order, open) = make(n, "demo");
+            let g = Tangle::new(ends, &sol, &order, open);
+            let w = g.size().0;
+            let mut c = Canvas { shown, ..Canvas::default() };
+            g.draw(&View { x0: 0.0, y0: 0.0, x1: w, y1: w, scale }, &Theme::LIGHT, &mut c);
+            let (mut width, mut radius, mut i) = (0.0f32, 0.0f32, 0);
+            while i < c.cmds.len() {
+                let f = &c.cmds[i..];
+                i += match f[0] as u32 {
+                    1 => 6,
+                    2 => {
+                        width = width.max(f[5]);
+                        7
+                    }
+                    3 => {
+                        radius = radius.max(f[3]);
+                        5
+                    }
+                    op => panic!("command {op}"),
+                };
+            }
+            let px = if shown > 0.0 { shown } else { scale };
+            (width * px, radius * px)
+        };
+        // Roomy: the same on the screen, also where full detail draws at 48.
+        for (scale, shown) in [(25.0, 0.0), (48.0, 25.0), (48.0, 12.0), (36.0, 0.0)] {
+            let (width, radius) = drawn(10, scale, shown);
+            assert!((width - WIDE).abs() < 0.01 && (radius - DOT).abs() < 0.01, "{scale} {shown}: {width} {radius}");
+        }
+        // Closer in still, a point is 0.12 units.
+        let (width, radius) = drawn(10, 100.0, 0.0);
+        assert!((width - WIDE).abs() < 0.01 && (radius - 12.0).abs() < 0.01, "{width} {radius}");
+        // Close: a pixel of the screen, and points of 0.12 units.
+        let (width, radius) = drawn(200, 48.0, 3.0);
+        assert!(width == 0.0 && (radius - 0.36).abs() < 0.01, "{width} {radius}");
+        // No jump in between.
+        let mut last = (0.0, 0.0);
+        for k in 0..=200 {
+            let px = 1.0 + k as f32 * 0.1;
+            let now = (WIDE * roominess(px), point_radius(px));
+            assert!(now.0 >= last.0 && now.1 >= last.1, "{px}");
+            assert!(k == 0 || (now.0 - last.0 < 0.05 && now.1 - last.1 < 0.1), "{px}: {now:?} {last:?}");
+            last = now;
+        }
     }
 
     /// Frame times of a 1920x1080 window: fitted, and zoomed in on points at
