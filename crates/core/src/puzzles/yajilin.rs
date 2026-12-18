@@ -14,8 +14,12 @@
 //!    added. Then branch tips are clipped, first where no cell nearby is off
 //!    the loop, until about a quarter of the cells are off it.
 //! 2. Cells off the loop, in random order: shaded if no neighbour is shaded,
-//!    else a clue. Each clue looks the way that tells the most (the fewest
-//!    shadings of that line agree with its count).
+//!    else a clue. A clue's number counts to the board's edge, so to keep
+//!    numbers small it looks along at most [`RAY_CAP`] cells; one farther
+//!    than that from every edge looks to the nearest. Of the directions
+//!    left it takes the one that tells the most (the fewest shadings of
+//!    that line agree with its count). A corner of a long side has no short
+//!    ray, so there it is shaded and its neighbours are the clues.
 //! 3. Up to [`SOLVE_LIMIT`] cells a solver proves the answer unique (cells:
 //!    shaded / loop / unknown, edges: line / no line / unknown; clue counts
 //!    along a line, shaded cells' neighbours are loop, loop cells have two
@@ -46,6 +50,9 @@ const STEPS_PER_CELL: u64 = 3000;
 const ATTEMPTS: usize = 40;
 /// Rounds of adding clues and reshaping the loop per board.
 const ROUNDS: usize = 60;
+/// A clue looks along at most this many cells where one of its directions
+/// is that short, else along its shortest.
+const RAY_CAP: usize = 12;
 /// Below this many pixels per cell the board is drawn as flat samples.
 const DETAIL_SCALE: f32 = 5.0;
 
@@ -104,6 +111,25 @@ fn ray(w: usize, h: usize, i: usize, d: usize) -> impl Iterator<Item = usize> {
         y += dy;
         (x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h).then(|| y as usize * w + x as usize)
     })
+}
+
+/// The number of cells in [`ray`].
+fn ray_len(w: usize, h: usize, i: usize, d: usize) -> usize {
+    let (x, y) = (i % w, i / w);
+    [w - 1 - x, h - 1 - y, x, y][d]
+}
+
+/// The longest ray a clue at `i` may look along: [`RAY_CAP`], or its
+/// shortest where all are longer.
+fn reach(w: usize, h: usize, i: usize) -> usize {
+    let shortest = (0..4).map(|d| ray_len(w, h, i, d)).filter(|&len| len > 0).min();
+    shortest.unwrap_or(0).max(RAY_CAP)
+}
+
+/// Whether `i` is a corner with no ray within [`RAY_CAP`]: never a clue.
+fn far_corner(w: usize, h: usize, i: usize) -> bool {
+    let (x, y) = (i % w, i / w);
+    (x == 0 || x == w - 1) && (y == 0 || y == h - 1) && reach(w, h, i) > RAY_CAP
 }
 
 fn is_clue(k: u8) -> bool {
@@ -212,14 +238,25 @@ fn make_board(w: usize, h: usize, rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// Kind for a cell that has just left the loop: shaded if no neighbour is,
-/// else a clue looking the most telling way.
+/// else a clue looking the most telling way. A [`far_corner`] is shaded in
+/// any case, and its shaded neighbours become clues.
 fn mark_off(w: usize, h: usize, kind: &mut [u8], i: usize, t: &InfoTables, rng: &mut Rng) {
     let touching = (0..4).any(|d| side(w, h, i, d).is_some_and(|(_, j)| kind[j] == SHADED));
-    if touching {
+    if !touching {
+        kind[i] = SHADED;
+    } else if far_corner(w, h, i) {
+        kind[i] = SHADED;
+        for d in 0..4 {
+            if let Some((_, j)) = side(w, h, i, d)
+                && kind[j] == SHADED
+            {
+                kind[j] = CLUE;
+                kind[j] = CLUE + best_direction(w, h, kind, j, t, rng);
+            }
+        }
+    } else {
         kind[i] = CLUE;
         kind[i] = CLUE + best_direction(w, h, kind, i, t, rng);
-    } else {
-        kind[i] = SHADED;
     }
 }
 
@@ -231,7 +268,7 @@ fn add_clues(w: usize, h: usize, kind: &mut [u8], state: &[u8], t: &InfoTables, 
     rng.shuffle(&mut open);
     let mut added = 0;
     for &u in open.iter().take(1 + open.len() / 10) {
-        if kind[u] == SHADED && rng.below(2) == 0 {
+        if kind[u] == SHADED && !far_corner(w, h, u) && rng.below(2) == 0 {
             // An undecided shaded cell becomes a clue itself.
             kind[u] = CLUE;
             kind[u] = CLUE + best_direction(w, h, kind, u, t, rng);
@@ -242,8 +279,9 @@ fn add_clues(w: usize, h: usize, kind: &mut [u8], state: &[u8], t: &InfoTables, 
         let mut cands: Vec<(usize, u8)> = Vec::new();
         for d in 0..4 {
             for j in ray(w, h, u, d) {
-                if kind[j] == SHADED {
-                    cands.push((j, ((d + 2) % 4) as u8));
+                let back = (d + 2) % 4;
+                if kind[j] == SHADED && !far_corner(w, h, j) && ray_len(w, h, j, back) <= reach(w, h, j) {
+                    cands.push((j, back as u8));
                 }
             }
         }
@@ -531,19 +569,18 @@ impl InfoTables {
     }
 }
 
-/// The direction (among those with cells) whose count tells the most.
+/// The direction (among those with cells, within [`reach`]) whose count tells
+/// the most.
 fn best_direction(w: usize, h: usize, kind: &[u8], i: usize, t: &InfoTables, rng: &mut Rng) -> u8 {
     let mut best = Vec::with_capacity(4);
     let mut top = f64::NEG_INFINITY;
+    let reach = reach(w, h, i);
     for d in 0..4 {
-        let (mut len, mut k) = (0, 0);
-        for j in ray(w, h, i, d) {
-            len += 1;
-            k += (kind[j] == SHADED) as usize;
-        }
-        if len == 0 {
+        let len = ray_len(w, h, i, d);
+        if len == 0 || len > reach {
             continue;
         }
+        let k = ray(w, h, i, d).filter(|&j| kind[j] == SHADED).count();
         let v = t.info(len, k);
         if v > top + 1e-9 {
             top = v;
@@ -1901,6 +1938,31 @@ mod tests {
         let mut bad = d.clone();
         bad[2] ^= 8;
         assert!(load("yajilin", &bad).is_err());
+    }
+
+    #[test]
+    fn clues_look_along_short_rays() {
+        let (w, h) = (100, 70);
+        let (kind, sol) = board(w, h, 1);
+        obeys_rules(w, h, &kind, &sol);
+        let want = clue_counts(w, h, &kind);
+        for i in [0, w - 1, w * (h - 1), w * h - 1] {
+            assert!(!is_clue(kind[i]), "a corner clue looks along a whole side");
+        }
+        let (mut near, mut far) = (0, 0);
+        for i in (0..w * h).filter(|&i| is_clue(kind[i])) {
+            let len = ray_len(w, h, i, (kind[i] - CLUE) as usize);
+            let shortest = (0..4).map(|d| ray_len(w, h, i, d)).filter(|&l| l > 0).min().unwrap();
+            if shortest <= RAY_CAP {
+                assert!(len <= RAY_CAP, "clue {i} looks along {len}");
+                assert!(want[i] as usize <= RAY_CAP.div_ceil(2));
+                near += 1;
+            } else {
+                assert_eq!(len, shortest, "clue {i} does not look to the nearest edge");
+                far += 1;
+            }
+        }
+        assert!(near > 0 && far > 0);
     }
 
     #[test]
