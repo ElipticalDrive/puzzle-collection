@@ -201,6 +201,12 @@ function fit() {
   if (!current) return;
   // The bars above may just have changed height: measure the stage as it is now.
   resize();
+  fitView();
+  requestRender();
+}
+
+/** Point the camera at the whole board, for the canvas as it is. */
+function fitView() {
   const [x0, y0, x1, y1] = shownRect();
   const cw = canvas.clientWidth;
   const ch = canvas.clientHeight;
@@ -211,7 +217,6 @@ function fit() {
   view.ox = (x0 + x1) / 2 - cw / (2 * view.scale);
   view.oy = (y0 + y1) / 2 - ch / (2 * view.scale);
   view.fitted = true;
-  requestRender();
 }
 
 function zoomAt(clientX, clientY, factor) {
@@ -279,7 +284,7 @@ function resize() {
   const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
   const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
   if (canvas.width === w && canvas.height === h) return;
-  // Keep the centre of the view where it was.
+  // A view the player has moved keeps its centre and scale; a fitted one is fitted again.
   const cx = view.ox + canvas.width / dpr / (2 * view.scale);
   const cy = view.oy + canvas.height / dpr / (2 * view.scale);
   canvas.width = w;
@@ -288,7 +293,9 @@ function resize() {
   if (iconsBegun) icons.make(isDark());
   view.ox = cx - canvas.clientWidth / (2 * view.scale);
   view.oy = cy - canvas.clientHeight / (2 * view.scale);
-  if (current) {
+  if (current && view.fitted) {
+    fitView();
+  } else if (current) {
     const [x0, y0, x1, y1] = shownRect();
     view.fitScale = Math.max(1e-4, Math.min(canvas.clientWidth / (x1 - x0), canvas.clientHeight / (y1 - y0)));
   }

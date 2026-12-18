@@ -888,6 +888,71 @@ async def narrow_screens(board):
     return "at 390 and 320 px no page runs wide, a fresh board is wholly in the canvas, every button in reach"
 
 
+# The ink of the canvas' middle `w` by `h` CSS pixels, as points from its corner (one pixel a CSS pixel).
+MIDDLE = f"""((w, h) => {{
+  const c = {CANVAS}, x = c.getContext('2d'), paper = x.getImageData(0, 0, 1, 1).data;
+  const d = x.getImageData(Math.floor((c.width - w) / 2), Math.floor((c.height - h) / 2), w, h).data;
+  const ink = [];
+  for (let i = 0; i < d.length; i += 4) {{
+    if (Math.abs(d[i] - paper[0]) + Math.abs(d[i + 1] - paper[1]) + Math.abs(d[i + 2] - paper[2]) >= 100) ink.push([i / 4 % w, Math.floor(i / 4 / w)]);
+  }}
+  return ink;
+}})"""
+
+
+def strays(a, b, w, h):
+    """How many points of `a`, away from the edges, have none of `b` within 2 pixels."""
+    near = {(x + i, y + j) for x, y in b for i in range(-2, 3) for j in range(-2, 3)}
+    return sum((x, y) not in near for x, y in a if 3 <= x < w - 3 and 3 <= y < h - 3)
+
+
+async def turned(board):
+    """A fitted view is fitted again when the screen turns; a zoomed one keeps its centre and scale."""
+    page = board.page
+
+    async def turn(width, height):
+        await page.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1,
+                        mobile=True)
+        await page.until(f"innerWidth === {width} && innerHeight === {height}", f"a {width}x{height} screen", 10)
+        await board.picture()
+
+    async def size():
+        return await page.js(f"[{CANVAS}.width, {CANVAS}.height]")
+
+    try:
+        for puzzle, params in [("slither", "w=7,h=7"), ("nonogram", "w=30,h=10"), ("untangle", "n=10")]:
+            await turn(390, 844)
+            await board.open(puzzle, params, "turned")
+            for width, height in [(844, 390), (390, 844)]:
+                what = f"{puzzle} turned to {width}x{height}"
+                await turn(width, height)
+                seen = await page.js(DRAWN)
+                await board.shot(f"turned_{puzzle}_{width}")
+                await board.button("fit")
+                await board.picture()
+                fresh = await page.js(DRAWN)
+                check(seen is not None and fresh is not None, f"{what}: nothing is drawn")
+                x0, y0, x1, y1, cw, ch = seen
+                check(x0 > 0 and y0 > 0 and x1 < cw and y1 < ch, f"{what}: the board is cut, {seen}")
+                check(all(abs(a - b) <= 1 for a, b in zip(seen, fresh)), f"{what}: {seen}, a fresh fit is {fresh}")
+            await board.wheel(0, 0, -500)
+            await board.picture()
+            tall = await size()
+            await turn(844, 390)
+            wide = await size()
+            w, h = min(tall[0], wide[0]), min(tall[1], wide[1])
+            after = await page.js(f"{MIDDLE}({w}, {h})")
+            await turn(390, 844)
+            before = await page.js(f"{MIDDLE}({w}, {h})")
+            off = strays(before, after, w, h) + strays(after, before, w, h)
+            check(len(before) > 100 and off <= len(before) // 50,
+                  f"{puzzle}, zoomed and turned: {off} of {len(before)} points of the middle moved")
+    finally:
+        await page.call("Emulation.clearDeviceMetricsOverride")
+        await board.settle()
+    return "a fitted board is fitted again after a turn, a zoomed one keeps its centre and scale"
+
+
 async def tree_lanes(board):
     """A row of the undo tree is whole however many branch lanes are left of it. 50000 moves
     allow 16 lanes, and a tree that has them takes thousands of moves to play: the rows here are
@@ -933,7 +998,7 @@ async def tree_lanes(board):
 
 
 PARTS = [("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("narrow screens", narrow_screens),
-         ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
+         ("turned screen", turned), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),
          ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
