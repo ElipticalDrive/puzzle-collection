@@ -2,8 +2,8 @@
 //!
 //!   web    build the WebAssembly engine into web/pkg/ (add --debug for a fast build)
 //!   run    `web`, then run the server on the source tree (arguments are passed on)
-//!   dist   a deployable ./dist: the server binary and the site with
-//!          precompressed files
+//!   dist   a deployable ./dist: the server binary and the site, stamped
+//!          with a version and with precompressed files
 //!   pages  ./target/pages: the site alone, for a static host that reads a
 //!          `_headers` file (Cloudflare Pages)
 
@@ -54,13 +54,18 @@ fn copy_tree(from: &Path, to: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn dist() {
-    web(true);
-    cargo(&["build", "--package", "efpc-server", "--release"]);
-    let dist = root().join("dist");
-    let _ = fs::remove_dir_all(&dist);
+/// The server's sign-in page and its script. They are no part of the version the browser keeps:
+/// they are of no use without the server, and the page loads Google's script under headers of its
+/// own (not cross-origin isolated), so it is always asked of the server.
+const SIGN_IN: [&str; 2] = ["signin.html", "signin.js"];
+
+/// The site of `web` as `efpc-server` hands it out, in `out`: stamped, then each file also
+/// compressed, so that the compressed copies hold the stamped text.
+fn server_site(web: &Path, out: &Path) {
     let mut files = Vec::new();
-    copy_tree(&root().join("web"), &dist.join("web"), &mut files);
+    copy_tree(web, out, &mut files);
+    let kept: Vec<PathBuf> = files.iter().filter(|f| !SIGN_IN.iter().any(|n| **f == out.join(n))).cloned().collect();
+    stamp(out, &kept);
     for file in &files {
         let data = fs::read(file).expect("read file");
         let mut gz_name = file.clone().into_os_string();
@@ -70,6 +75,14 @@ fn dist() {
         gz.write_all(&data).expect("compress");
         gz.finish().expect("compress");
     }
+}
+
+fn dist() {
+    web(true);
+    cargo(&["build", "--package", "efpc-server", "--release"]);
+    let dist = root().join("dist");
+    let _ = fs::remove_dir_all(&dist);
+    server_site(&root().join("web"), &dist.join("web"));
     let exe = if cfg!(windows) { "efpc-server.exe" } else { "efpc-server" };
     fs::copy(root().join("target/release").join(exe), dist.join(exe)).expect("copy server");
     println!("dist/ is ready: copy it to the server and run `./{exe} --listen 0.0.0.0:8080` inside it");
@@ -125,7 +138,7 @@ fn pages() {
     let mut files = Vec::new();
     copy_tree(&root().join("web"), &out, &mut files);
     // No server part there: the sign-in page would lead nowhere.
-    for name in ["signin.html", "signin.js"] {
+    for name in SIGN_IN {
         let _ = fs::remove_file(out.join(name));
     }
     files.retain(|f| f.is_file());
@@ -157,5 +170,45 @@ fn main() {
             eprintln!("usage: cargo xtask <web [--debug] | run [server arguments] | dist | pages>");
             exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn the_servers_site_is_stamped_before_it_is_compressed() {
+        let dir = std::env::temp_dir().join(format!("efpc-xtask-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (web, out) = (dir.join("web"), dir.join("out"));
+        fs::create_dir_all(web.join("pkg")).unwrap();
+        for (name, text) in [
+            ("index.html", "<meta charset=\"utf-8\">"),
+            ("sw.js", "const VERSION = 'dev';\nconst FILES = [];\n"),
+            ("pkg/efpc.wasm", "engine"),
+            ("signin.html", "in"),
+            ("signin.js", "enter"),
+        ] {
+            fs::write(web.join(name), text).unwrap();
+        }
+        server_site(&web, &out);
+        let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+        let unpacked = |name: &str| {
+            let mut text = String::new();
+            let file = fs::File::open(out.join(format!("{name}.gz"))).unwrap();
+            flate2::read::GzDecoder::new(file).read_to_string(&mut text).unwrap();
+            text
+        };
+        let (index, sw) = (read("index.html"), read("sw.js"));
+        let version = sw.split("const VERSION = '").nth(1).unwrap().split('\'').next().unwrap();
+        assert_eq!(version.len(), 16);
+        assert!(index.contains(&format!("content=\"{version}\"")), "{index}");
+        assert!(sw.contains("const FILES = ['index.html', 'pkg/efpc.wasm'];"), "{sw}");
+        for name in ["index.html", "sw.js", "pkg/efpc.wasm", "signin.html", "signin.js"] {
+            assert_eq!(unpacked(name), read(name), "{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

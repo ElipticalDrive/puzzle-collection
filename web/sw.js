@@ -1,5 +1,6 @@
-// The service worker of a built site (`cargo xtask pages` fills in the two
-// constants below; the page registers it only when its index names a version).
+// The service worker of a built site (`cargo xtask pages` and `dist` fill in
+// the two constants below; the page registers it only when its index names a
+// version).
 //
 // It keeps one whole version of the site and answers the page from it alone,
 // so that a visitor never has a mix of files from two deployments, and the
@@ -43,7 +44,7 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET' || !request.url.startsWith(SCOPE)) return;
   const file = new URL(request.url).pathname.slice(new URL(SCOPE).pathname.length) || 'index.html';
-  // Anything else (the server's api/, say) is the network's.
+  // Anything else (the server's api/, healthz and sign-in page) is the network's.
   if (!KNOWN.has(file)) return;
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);

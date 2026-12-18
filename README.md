@@ -113,6 +113,10 @@ disk, compresses nothing at run time and keeps no state unless told to (next
 section), so it is at home on a very small virtual machine. Put it behind a TLS-terminating proxy for
 public use. `/healthz` answers `ok`.
 
+The site served this way updates itself and opens without a network, as on a
+static host (below). To put a new build in place, stop the server while copying,
+so that no browser fetches half of each.
+
 ### On a static host
 
 The site needs no server of ours: any static host will do, and progress is then
