@@ -219,6 +219,68 @@ async def pan_and_zoom(board):
     return "zoomed and panned, a click acts on the cell under the pointer (Lights Off)"
 
 
+async def touch(board, *path, steps=8):
+    """One finger down at the first point of `path`, through the rest, and up."""
+    async def send(kind, points):
+        await board.page.call("Input.dispatchTouchEvent", type=kind,
+                              touchPoints=[{"x": x, "y": y} for x, y in points])
+
+    await send("touchStart", [path[0]])
+    for a, b in zip(path, path[1:]):
+        for i in range(1, steps + 1):
+            await send("touchMove", [[a[k] + (b[k] - a[k]) * i / steps for k in (0, 1)]])
+    await send("touchEnd", [])
+    await board.settle()
+
+
+async def drag_to_pan(board):
+    await board.open("lights", "w=5,h=5", "hand")
+    await board.fitted(5, 5)
+    blank, start = await board.picture(), await board.status()
+    undo = "document.getElementById('undo').disabled"
+    pressed = "document.getElementById('hand').getAttribute('aria-pressed')"
+
+    async def untouched(what):
+        check(await board.status() == start and await board.page.js(undo), f"{what} reached the game")
+
+    async def moved(by, path, what):
+        before = await board.picture()
+        await by(path)
+        board.x -= (path[-1][0] - path[0][0]) / board.scale
+        board.y -= (path[-1][1] - path[0][1]) / board.scale
+        check(await board.picture() != before, f"{what} did not move the view")
+        await untouched(what)
+        # The camera is where the drag says: the cell clicked there is the one under the pointer.
+        await board.button("fit")
+        await board.fitted(5, 5)
+        check(await board.picture() == blank, f"Fit after {what} shows another board")
+
+    mouse = lambda path: board.drag(path)
+    finger = lambda path: touch(board, *path)
+    for by, name in ((mouse, "a mouse drag"), (finger, "a finger drag")):
+        # From beside the board, across it.
+        await moved(by, [await board.at(-1, 2.5), await board.at(3.5, 3.5)], f"{name} from beside the board")
+    await board.button("hand")
+    check(await board.page.js(pressed) == "true", "the hand button does not show that it is on")
+    for by, name in ((mouse, "a mouse drag"), (finger, "a finger drag")):
+        await moved(by, [await board.at(1.5, 1.5), await board.at(3.5, 4.5)], f"{name} on the board, hand on")
+    await board.click(2.5, 2.5)
+    await untouched("a click, hand on,")
+    await touch(board, await board.at(2.5, 2.5))
+    await untouched("a tap, hand on,")
+    await board.page.js(f"{CANVAS}.focus()")
+    await board.page.call("Input.dispatchKeyEvent", type="keyDown", key="h", code="KeyH", text="h")
+    await board.page.call("Input.dispatchKeyEvent", type="keyUp", key="h", code="KeyH")
+    check(await board.page.js(pressed) == "false", "the h key did not switch the hand off")
+    for by, name in ((mouse, "a mouse drag"), (finger, "a finger drag")):
+        # From a cell to beside the board: the cell is pressed and the view stays.
+        await by([await board.at(1.5, 1.5), await board.at(-1, 1.5)])
+        check(await board.status() != start, f"hand off, {name} on the board did not play")
+        await board.button("undo")
+        check(await board.picture() == blank, f"hand off, {name} on the board moved the view")
+    return "a drag from beside the board, or any drag with the hand on, pans and makes no move; otherwise it plays"
+
+
 async def leaving(board):
     page = board.page
     await board.open("lights", "w=5,h=5", "leaving")
@@ -245,4 +307,5 @@ async def leaving(board):
 
 
 PARTS = [("Masyu drag", masyu_drag), ("Map drag", map_drag),
-         ("open space", open_space), ("pan and zoom", pan_and_zoom), ("leaving", leaving)]
+         ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
+         ("leaving", leaving)]

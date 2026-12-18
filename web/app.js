@@ -894,10 +894,15 @@ const pointers = new Map();
 let stroke = null;
 /** A camera drag: { id, x, y }. */
 let pan = null;
+/** The hand switch: every left or one-finger drag moves the view and none reaches the game. */
+let handOn = false;
 /** Two fingers down: the gesture's starting state. */
 let pinch = null;
-/** One finger down, not yet known to be a tap, a drag or a long press. */
-let touch = null;
+/**
+ * A press the game has not been told of yet: one finger (a tap, a drag or a long press), or the
+ * left button outside the board (a click or a pan).
+ */
+let held = null;
 let spaceHeld = false;
 
 function send(kind, button, clientX, clientY) {
@@ -912,9 +917,32 @@ function endStroke(clientX, clientY) {
   refresh();
 }
 
-function dropTouch() {
-  if (touch) clearTimeout(touch.timer);
-  touch = null;
+function dropHeld() {
+  if (held) clearTimeout(held.timer);
+  held = null;
+}
+
+/** A drag that starts off the board moves the view. */
+function onBoard(clientX, clientY) {
+  const [x, y] = worldAt(clientX, clientY);
+  const [x0, y0, x1, y1] = shownRect();
+  return x >= x0 && x <= x1 && y >= y0 && y <= y1;
+}
+
+function startPan(id, x, y) {
+  pan = { id, x, y };
+  canvas.classList.add('panning');
+}
+
+function endPan() {
+  pan = null;
+  canvas.classList.remove('panning');
+}
+
+function setHand(on) {
+  handOn = on;
+  $('hand').setAttribute('aria-pressed', String(on));
+  canvas.classList.toggle('hand', on);
 }
 
 function pinchState() {
@@ -930,13 +958,18 @@ canvas.addEventListener('pointerdown', (e) => {
 
   if (e.pointerType === 'touch') {
     if (pointers.size === 2) {
-      dropTouch();
+      dropHeld();
+      endPan();
       endStroke(e.clientX, e.clientY);
       const rect = canvas.getBoundingClientRect();
       const p = pinchState();
       pinch = { ...p, scale: view.scale, wx: view.ox + (p.mx - rect.left) / view.scale, wy: view.oy + (p.my - rect.top) / view.scale };
     } else if (pointers.size === 1) {
-      const t = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false, fired: false, timer: 0 };
+      if (handOn) {
+        startPan(e.pointerId, e.clientX, e.clientY);
+        return;
+      }
+      const t = { id: e.pointerId, x: e.clientX, y: e.clientY, slop: 8, moved: false, fired: false, timer: 0 };
       t.timer = setTimeout(() => {
         // Press and hold: a right-click.
         t.fired = true;
@@ -945,18 +978,21 @@ canvas.addEventListener('pointerdown', (e) => {
         send(2, 1, t.x, t.y);
         refresh();
       }, 450);
-      touch = t;
+      held = t;
     }
     return;
   }
 
-  if (e.button === 1 || (e.button === 0 && spaceHeld)) {
-    pan = { id: e.pointerId, x: e.clientX, y: e.clientY };
-    canvas.classList.add('panning');
+  if (e.button === 1 || (e.button === 0 && (spaceHeld || handOn))) {
+    startPan(e.pointerId, e.clientX, e.clientY);
     e.preventDefault();
     return;
   }
-  if (stroke || (e.button !== 0 && e.button !== 2)) return;
+  if (stroke || held || (e.button !== 0 && e.button !== 2)) return;
+  if (e.button === 0 && !onBoard(e.clientX, e.clientY)) {
+    held = { id: e.pointerId, x: e.clientX, y: e.clientY, slop: 4, moved: false, fired: false, timer: 0 };
+    return;
+  }
   stroke = { id: e.pointerId, button: e.button === 2 ? 1 : 0 };
   if (send(0, stroke.button, e.clientX, e.clientY)) refresh();
 });
@@ -978,6 +1014,19 @@ canvas.addEventListener('pointermove', (e) => {
     requestRender();
     return;
   }
+  if (held && held.id === e.pointerId && !held.moved && !held.fired) {
+    if (Math.hypot(e.clientX - held.x, e.clientY - held.y) < held.slop) return;
+    clearTimeout(held.timer);
+    held.moved = true;
+    if (onBoard(held.x, held.y)) {
+      // The finger travelled: this is a drag with the left button.
+      stroke = { id: e.pointerId, button: 0 };
+      send(0, 0, held.x, held.y);
+    } else {
+      startPan(e.pointerId, held.x, held.y);
+      dropHeld();
+    }
+  }
   if (pan && pan.id === e.pointerId) {
     view.ox -= (e.clientX - pan.x) / view.scale;
     view.oy -= (e.clientY - pan.y) / view.scale;
@@ -986,14 +1035,6 @@ canvas.addEventListener('pointermove', (e) => {
     view.fitted = false;
     requestRender();
     return;
-  }
-  if (touch && touch.id === e.pointerId && !touch.moved && !touch.fired) {
-    if (Math.hypot(e.clientX - touch.x, e.clientY - touch.y) < 8) return;
-    // The finger travelled: this is a drag with the left button.
-    clearTimeout(touch.timer);
-    touch.moved = true;
-    stroke = { id: e.pointerId, button: 0 };
-    send(0, 0, touch.x, touch.y);
   }
   if (stroke && stroke.id === e.pointerId) {
     // Fast drags skip pixels between events; replay the points in between.
@@ -1013,14 +1054,13 @@ function pointerEnd(e) {
     return;
   }
   if (pan && pan.id === e.pointerId) {
-    pan = null;
-    canvas.classList.remove('panning');
+    endPan();
     return;
   }
-  if (touch && touch.id === e.pointerId) {
-    const tap = !touch.moved && !touch.fired && e.type === 'pointerup';
-    const { x, y } = touch;
-    dropTouch();
+  if (held && held.id === e.pointerId) {
+    const tap = !held.moved && !held.fired && e.type === 'pointerup';
+    const { x, y } = held;
+    dropHeld();
     if (tap) {
       send(0, 0, x, y);
       send(2, 0, x, y);
@@ -1065,6 +1105,7 @@ const SHORTCUTS = [
   { keys: ['+', '='], does: 'Zoom in', run: () => zoomCentre(1.25) },
   { keys: ['-'], does: 'Zoom out', run: () => zoomCentre(0.8) },
   { keys: ['0', 'f'], button: 'fit', does: 'Fit the board to the window', run: () => fit() },
+  { keys: ['h'], button: 'hand', does: 'Hand: drag anywhere to move the view', once: true, run: () => setHand(!handOn) },
   {
     keys: ['Shift+ArrowLeft', 'Shift+ArrowUp', 'Shift+ArrowRight', 'Shift+ArrowDown'],
     does: 'Move the view (without Shift too, if the puzzle has no use for arrows)',
@@ -1665,6 +1706,7 @@ $('redo').addEventListener('click', () => command('redo'));
 $('restart').addEventListener('click', () => command('restart'));
 $('solve').addEventListener('click', () => command('solve'));
 $('fit').addEventListener('click', fit);
+$('hand').addEventListener('click', () => setHand(!handOn));
 $('cancel').addEventListener('click', abandon);
 $('screenshot').addEventListener('click', saveScreenshot);
 
