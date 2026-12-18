@@ -10,7 +10,7 @@ place (the same files under another version name, the title changed) and checks:
   3. with the host gone the site still opens, game kept.
 Needs the `websockets` module. Exit code 0: all held.
 """
-import asyncio, json, shutil, sys, tempfile
+import asyncio, json, os, shutil, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -30,6 +30,10 @@ def put(site, name):
     for file in ("sw.js", "index.html"):
         text = (site / file).read_text().replace(built, name)
         (site / file).write_text(text.replace("<title>", f"<title>{name} "))
+        # The test's host answers "not modified" by the file's time in whole seconds, and the
+        # versions here follow each other faster than that.
+        later = time.time() + 10 * ("one", "two", "three").index(name)
+        os.utime(site / file, (later, later))
 
 
 async def read_state(page):

@@ -93,8 +93,13 @@ class Page:
             except RuntimeError:
                 pass
             await asyncio.sleep(0.05)
-        seen = await self.js("[location.href, document.title, document.getElementById('fatal')?.textContent,"
-                             " document.getElementById('tools')?.hidden, document.getElementById('busy')?.hidden]")
+        seen = await self.js(
+            "(async () => { const r = await navigator.serviceWorker?.getRegistration();"
+            " return [location.href, document.title, document.getElementById('fatal')?.textContent,"
+            " document.getElementById('busy')?.hidden, document.getElementById('status')?.textContent,"
+            " 'version ' + document.querySelector('meta[name=\"efpc-version\"]')?.content,"
+            " 'workers ' + [r?.installing?.state, r?.waiting?.state, r?.active?.state],"
+            " 'controlled ' + !!navigator.serviceWorker?.controller]; })()")
         raise AssertionError(f"never happened: {what}; the page: {seen}")
 
     async def click(self, selector):
