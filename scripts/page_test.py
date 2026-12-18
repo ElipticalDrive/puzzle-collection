@@ -4,7 +4,8 @@
     cargo xtask web && scripts/page_test.py
 
 Serves web/, opens the start page, then every puzzle of the chooser at its default parameters
-with a fixed seed, and left-clicks the middle of each board. Fails on an uncaught exception, a
+with a fixed seed, and left-clicks the middle of each board; then drags, turns the wheel, moves the
+view and leaves the page (page_moves.py), printing a line for each part that holds. Fails on an uncaught exception, a
 failed load, a `console.error` (of the page or its worker), or a puzzle that does not come on
 screen; each is printed with the puzzle it happened on and, where known, file and line.
 Needs the `websockets` module. Exit code 0: all held."""
@@ -13,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import cdp  # noqa: E402
+import page_moves  # noqa: E402
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 SEED = "page"
@@ -56,10 +58,10 @@ async def watch(page, message):
             problem(entry["text"], entry.get("url"), entry.get("lineNumber"))
 
 
-async def shown(page, puzzle):
-    """Wait until the game of `puzzle` (None: any) is on screen, then click its board."""
+async def opened(page, puzzle, seed=SEED):
+    """Wait until the game of `puzzle` (None: any) is on screen; false, and a problem, if it is not."""
     last = f"#{puzzle}/" if puzzle else "#"
-    end = f"/{SEED}" if puzzle else ""
+    end = f"/{seed}" if puzzle else ""
     there = (f"(localStorage.getItem('efpc.last') || '').startsWith('{last}')"
              f" && localStorage.getItem('efpc.last').endsWith('{end}')"
              " && document.getElementById('busy').hidden && document.getElementById('status').textContent !== ''")
@@ -75,6 +77,13 @@ async def shown(page, puzzle):
         problem(complaint or "not on screen")
         return False
     await page.js(SETTLED)
+    return True
+
+
+async def shown(page, puzzle):
+    """Wait until the game is on screen, then click its board."""
+    if not await opened(page, puzzle):
+        return False
     await page.click("#board")
     await page.js(SETTLED)
     complaint = await page.js(COMPLAINT)
@@ -101,6 +110,16 @@ async def run(browser, site):
             await shown(page, puzzle)
         await asyncio.sleep(1)  # what is still under way: saves, icons
         await page.js(SETTLED)
+        board = page_moves.Board(page, site, opened, SETTLED)
+        for name, part in page_moves.PARTS:
+            showing, before = name, len(problems)
+            try:
+                line = await part(board)
+            except AssertionError as failure:
+                problem(str(failure))
+            else:
+                if len(problems) == before:
+                    print(f"ok: {line}", flush=True)
         return len(ids)
 
 
