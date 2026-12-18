@@ -39,6 +39,11 @@ use crate::{
 
 pub struct Map;
 
+/// The most regions a board of this size is given: one for every two squares.
+fn most_regions(w: usize, h: usize) -> usize {
+    w * h / 2
+}
+
 const MAX_SIDE: usize = 3000;
 const MAX_COLOURS: usize = 64;
 /// Above this many colours some look alike, so coloured regions show numbers.
@@ -101,9 +106,13 @@ impl Puzzle for Map {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        p.set("n", p.get("n").min(most_regions(p.usize("w"), p.usize("h")) as i64));
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, c) = (p.usize("w"), p.usize("h"), p.usize("c"));
-        let n = p.usize("n").clamp(2, w * h / 2);
+        let n = p.usize("n").clamp(2, most_regions(w, h));
         let grid = Lattice { w, h, m: p.usize("m") };
         let (cells, sol) = loop {
             let mut cells = grow(&grid, n, rng);
@@ -1344,6 +1353,40 @@ mod tests {
         let adj = Adj::build(&grid, &cells, sol.len());
         let clue = clues(&adj, &sol, c, &mut rng);
         (adj, sol, clue, n)
+    }
+
+    #[test]
+    fn region_count_is_shown_as_capped_and_no_board_changes() {
+        // FNV-1a of boards made before the cap was part of normalizing.
+        let before: [(&str, u64); 4] = [
+            ("w=10,h=10,n=500", 0x1eed74ab8a802229),
+            ("w=10,h=10,n=30", 0xd737f11d529c0e2d),
+            ("w=5,h=5", 0x2e295a42de69c33b),
+            ("w=12,h=9,n=999,c=3,m=2", 0x7ea8eaea103def2f),
+        ];
+        for (params, want) in before {
+            let desc = crate::generate("map", params, "cap").unwrap();
+            let got = desc.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+            assert_eq!(got, want, "{params}");
+            let shown = crate::normalize("map", params).unwrap();
+            assert_eq!(crate::normalize("map", &shown).unwrap(), shown);
+        }
+        let n = |p: &str| crate::normalize("map", p).unwrap();
+        assert_eq!(n("w=10,h=10,n=500"), "w=10,h=10,n=50,c=4,m=1");
+        assert_eq!(n("w=5,h=5"), "w=5,h=5,n=12,c=4,m=1");
+        assert_eq!(n("w=10,h=10,n=30"), "w=10,h=10,n=30,c=4,m=1");
+    }
+
+    #[test]
+    fn a_save_with_an_uncapped_region_count_resumes() {
+        // As saved before the cap was part of normalizing: the parameters and the mark name n=500.
+        let params = "w=10,h=10,n=500,c=4,m=1";
+        let desc = crate::generate("map", params, "cap").unwrap();
+        let play = Play::new("map", params, "cap", &desc).unwrap();
+        let save = play.save();
+        let saved = Saved::parse(&save).unwrap();
+        assert_eq!(saved.params, params);
+        saved.resume(&desc).unwrap();
     }
 
     #[test]

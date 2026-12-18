@@ -187,6 +187,11 @@ pub trait Puzzle: Sync {
     /// How to play: controls.
     fn help(&self) -> &'static str;
     fn params(&self) -> &'static [ParamSpec];
+    /// Bring a value that depends on other parameters within its bound, so
+    /// that [`crate::normalize`] shows what the player gets. Doing it twice
+    /// must change nothing more. [`Puzzle::generate`] is seeded and called
+    /// with the parameters as they were before this, and keeps the bound itself.
+    fn adjust(&self, _params: &mut Params) {}
     /// Named parameter strings offered in the client's menu.
     fn presets(&self) -> &'static [(&'static str, &'static str)];
     /// Whether moves of this kind are animated (see [`Rules::anim_ms`]).

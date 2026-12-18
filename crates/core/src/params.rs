@@ -70,6 +70,12 @@ impl Params {
         self.vals[i]
     }
 
+    /// Replace the value of `key`, for [`crate::Puzzle::adjust`].
+    pub fn set(&mut self, key: &str, value: i64) {
+        let i = self.spec.iter().position(|s| s.key == key).expect("parameter exists");
+        self.vals[i] = value;
+    }
+
     pub fn usize(&self, key: &str) -> usize {
         self.get(key) as usize
     }

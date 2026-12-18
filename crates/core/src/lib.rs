@@ -54,10 +54,13 @@ pub fn load(id: &str, desc: &[u8]) -> Result<Box<dyn Game>, String> {
     puzzle.load(desc)
 }
 
-/// Canonical form of a parameter string: defaults filled in, values clamped.
+/// Canonical form of a parameter string: defaults filled in, values clamped,
+/// also to bounds that depend on other values ([`Puzzle::adjust`]).
 pub fn normalize(id: &str, params: &str) -> Result<String, String> {
     let puzzle = find(id).ok_or_else(|| format!("unknown puzzle '{id}'"))?;
-    Ok(Params::parse(puzzle.params(), params)?.encode())
+    let mut params = Params::parse(puzzle.params(), params)?;
+    puzzle.adjust(&mut params);
+    Ok(params.encode())
 }
 
 /// Other names a puzzle goes by, keyed by id and sorted: words for the client's search, never a

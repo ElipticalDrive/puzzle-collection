@@ -30,7 +30,7 @@
 //!
 //! `dx` and `dy` are zigzag `var`s: steps from the pointer's last position.
 
-use crate::{Button, Game, Input, Params, Reader, Writer, find, load, normalize};
+use crate::{Button, Game, Input, Params, Reader, Writer, find, load};
 
 /// The first byte of a save. Raise it when the layout changes.
 pub const VERSION: u8 = 1;
@@ -138,10 +138,12 @@ pub struct Play {
 impl Play {
     /// Start the puzzle `id`/`params`/`seed`, of which `desc` is the description.
     pub fn new(id: &str, params: &str, seed: &str, desc: &[u8]) -> Result<Play, String> {
-        let params = normalize(id, params)?;
+        let puzzle = find(id).ok_or_else(|| format!("unknown puzzle '{id}'"))?;
+        // Not [`crate::normalize`]: a save keeps the parameters its board was
+        // made from, before `Puzzle::adjust`, which the mark depends on.
+        let parsed = Params::parse(puzzle.params(), params)?;
+        let (params, stable) = (parsed.encode(), parsed.stable());
         let game = load(id, desc)?;
-        let puzzle = find(id).ok_or("unknown puzzle")?;
-        let stable = Params::parse(puzzle.params(), &params)?.stable();
         let mark = hash(&[id.as_bytes(), b"/", stable.as_bytes(), b"/", seed.as_bytes(), b"/", desc]);
         Ok(Play {
             game,
