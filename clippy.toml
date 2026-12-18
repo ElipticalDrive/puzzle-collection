@@ -1,0 +1,2 @@
+# The oldest toolchain the code is built with here: keeps clippy from asking for newer library functions.
+msrv = "1.96"

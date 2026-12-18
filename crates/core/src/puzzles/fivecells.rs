@@ -613,8 +613,8 @@ fn solve(w: usize, h: usize, k: usize, clue: &[u8]) -> Result<Vec<u8>, Vec<u8>> 
         for (i, p) in parent.iter_mut().enumerate() {
             *p = i as u32;
         }
-        for e in 0..2 * n {
-            if lc.edge[e] == OPEN {
+        for (e, &edge) in lc.edge.iter().enumerate().take(2 * n) {
+            if edge == OPEN {
                 let (a, b) = ends(w, e);
                 let (ra, rb) = (find(&mut parent, a as u32), find(&mut parent, b as u32));
                 if ra != rb {
@@ -633,8 +633,8 @@ fn solve(w: usize, h: usize, k: usize, clue: &[u8]) -> Result<Vec<u8>, Vec<u8>> 
         }
         // Components with a wall between them belong to different regions.
         apart.clear();
-        for e in 0..2 * n {
-            if lc.edge[e] == WALL {
+        for (e, &edge) in lc.edge.iter().enumerate().take(2 * n) {
+            if edge == WALL {
                 let (a, b) = ends(w, e);
                 let (ra, rb) = (find(&mut parent, a as u32), find(&mut parent, b as u32));
                 if ra == rb {
@@ -722,8 +722,8 @@ fn solve(w: usize, h: usize, k: usize, clue: &[u8]) -> Result<Vec<u8>, Vec<u8>> 
         pass += 1;
         if let Some(from) = checked {
             let r = k;
-            for idx in from..lc.trail.len() {
-                let a = lc.trail[idx] as usize / 2;
+            for &entry in lc.trail.iter().skip(from) {
+                let a = entry as usize / 2;
                 let (ax, ay) = (a % w, a / w);
                 for y in ay.saturating_sub(r)..=(ay + r + 1).min(h - 1) {
                     hot[y * w + ax.saturating_sub(r)..=y * w + (ax + r + 1).min(w - 1)].fill(pass);

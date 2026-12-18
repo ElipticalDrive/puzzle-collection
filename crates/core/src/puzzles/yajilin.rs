@@ -663,10 +663,10 @@ impl<'a> Solver<'a> {
                 s.unk_cells += 1;
             }
         }
-        for e in 0..2 * n {
+        for (e, edge) in s.edge.iter_mut().enumerate().take(2 * n) {
             let (a, b) = ends(w, e);
             if !edge_exists(w, h, e) || is_clue(kind[a]) || is_clue(kind[b]) {
-                s.edge[e] = NO;
+                *edge = NO;
             }
         }
         for (i, &k) in kind.iter().enumerate() {
@@ -1785,13 +1785,13 @@ mod tests {
         let g = parse(&d).unwrap();
         let mut game = load("yajilin", &d).unwrap();
         let w = g.w;
-        for i in 0..w * g.h {
-            if g.kind[i] == SHADED {
+        for (i, &kind) in g.kind.iter().enumerate().take(w * g.h) {
+            if kind == SHADED {
                 click(&mut game, centre(w, i), Button::Left);
             }
         }
-        for e in 0..2 * w * g.h {
-            if g.sol[e] == YES {
+        for (e, &sol) in g.sol.iter().enumerate().take(2 * w * g.h) {
+            if sol == YES {
                 assert!(!game.solved());
                 let (x, y) = centre(w, e / 2);
                 let p = if e & 1 == 0 { (x + 0.5, y) } else { (x, y + 0.5) };
@@ -1813,8 +1813,8 @@ mod tests {
         let g = parse(&d).unwrap();
         let mut game = load("yajilin", &d).unwrap();
         let (w, h) = (g.w, g.h);
-        for i in 0..w * h {
-            if g.kind[i] == SHADED {
+        for (i, &kind) in g.kind.iter().enumerate().take(w * h) {
+            if kind == SHADED {
                 click(&mut game, centre(w, i), Button::Left);
             }
         }
@@ -1873,8 +1873,8 @@ mod tests {
         }
         let mut g = parse(&out.0).unwrap();
         let mut mv: YajilinMove = Vec::new();
-        for i in 0..n {
-            if g.kind[i] == SHADED {
+        for (i, &kind) in g.kind.iter().enumerate().take(n) {
+            if kind == SHADED {
                 mv.push(((2 * n + i) as u32, 1));
             }
         }

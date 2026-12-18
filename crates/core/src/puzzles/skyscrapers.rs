@@ -246,8 +246,8 @@ impl Solver<'_> {
         let n = self.n;
         let mut cand: Vec<u32> =
             (0..n * n).map(|i| if given(i) != 0 { 1 << (given(i) - 1) } else { (1 << n) - 1 }).collect();
-        for k in 0..4 * n {
-            let v = self.clue[k] as usize;
+        for (k, &clue) in self.clue.iter().enumerate().take(4 * n) {
+            let v = clue as usize;
             if v == 0 {
                 continue;
             }
@@ -341,9 +341,9 @@ impl Solver<'_> {
         if !e.found {
             return false;
         }
-        for d in 0..n {
+        for (d, &allowed) in e.allowed.iter().enumerate().take(n) {
             let i = (s + d as isize * st) as usize;
-            let nc = cand[i] & e.allowed[d];
+            let nc = cand[i] & allowed;
             if nc != cand[i] {
                 cand[i] = nc;
                 *changed = true;
@@ -372,11 +372,11 @@ impl Solver<'_> {
         }
         if cand.iter().all(|c| c & (c - 1) == 0) {
             // A full grid: check the shown clues.
-            for k in 0..4 * n {
-                if self.clue[k] != 0 {
+            for (k, &clue) in self.clue.iter().enumerate().take(4 * n) {
+                if clue != 0 {
                     let (s, st) = clue_line(n, k);
                     let v = visible((0..n as isize).map(|d| cand[(s + d * st) as usize].trailing_zeros() as u8 + 1));
-                    if v != self.clue[k] {
+                    if v != clue {
                         return false;
                     }
                 }

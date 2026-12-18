@@ -1170,8 +1170,8 @@ impl Rules for TracksGame {
                 mv.push((e as u32, self.sol[e]));
             }
         }
-        for i in 0..n {
-            if self.mark[i] != 0 {
+        for (i, &mark) in self.mark.iter().enumerate().take(n) {
+            if mark != 0 {
                 mv.push(((2 * n + i) as u32, 0));
             }
         }

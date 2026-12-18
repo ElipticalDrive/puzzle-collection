@@ -1044,8 +1044,8 @@ mod tests {
         }
         let g = game.g;
         let want = [g.hedge(0, 0), g.hedge(1, 0), g.hedge(2, 0), g.vedge(3, 0)];
-        for e in 0..g.edges() {
-            assert_eq!(game.e[e] == LINE, want.contains(&e), "edge {e}");
+        for (e, &edge) in game.e.iter().enumerate().take(g.edges()) {
+            assert_eq!(edge == LINE, want.contains(&e), "edge {e}");
         }
         assert_eq!(game.bad_verts, 2);
     }

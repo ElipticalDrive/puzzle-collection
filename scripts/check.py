@@ -5,7 +5,7 @@
   check.py all                                          every check
 
   fmt      cargo fmt --all --check
-  clippy   cargo clippy on the whole workspace, warnings are errors
+  clippy   cargo clippy on the whole workspace, warnings are errors; on stable (as CI) if installed
   test     cargo test on the whole workspace; with FILTERs (words after `test` that are not
            check names), only efpc-core tests whose name contains one of them
   wasm     the engine builds for wasm32-unknown-unknown (release)
@@ -42,6 +42,15 @@ def run(name, *cmd):
     return True
 
 
+def stable():
+    """`+stable` for cargo when rustup lists that toolchain, else nothing."""
+    try:
+        r = subprocess.run(["rustup", "toolchain", "list"], cwd=REPO, capture_output=True, text=True)
+    except FileNotFoundError:
+        return []
+    return ["+stable"] if any(l.startswith("stable") for l in r.stdout.splitlines()) else []
+
+
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
@@ -65,7 +74,7 @@ def main():
         if name == "fmt":
             ok &= run("fmt", "cargo", "fmt", "--all", "--check")
         elif name == "clippy":
-            ok &= run("clippy", "cargo", "clippy", "-q", "--workspace", "--all-targets", "--", "-D", "warnings")
+            ok &= run("clippy", "cargo", *stable(), "clippy", "-q", "--workspace", "--all-targets", "--", "-D", "warnings")
         elif name == "test" and filters:
             for f in filters:
                 ok &= run(f"test-{f}", "cargo", "test", "-q", "-p", "efpc-core", f)

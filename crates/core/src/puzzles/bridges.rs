@@ -471,10 +471,10 @@ impl<'a> Solver<'a> {
             }
             let mut need = vec![0i32; n];
             let mut size = vec![0usize; n];
-            for i in 0..n {
+            for (i, &num) in self.num.iter().enumerate().take(n) {
                 let r = find(&mut parent, i as u32) as usize;
                 size[r] += 1;
-                need[r] += self.num[i];
+                need[r] += num;
             }
             for (l, lk) in lay.links.iter().enumerate() {
                 if lo[l] > 0 {

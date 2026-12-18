@@ -441,10 +441,10 @@ impl Rules for Breaker {
                 t.given
             };
             c.rect(0.0, cy, w, 1.0, bg);
-            for i in 0..self.n {
+            for (i, &code) in self.code.iter().enumerate().take(self.n) {
                 let (x, y) = (i as f32 + 0.5, cy + 0.5);
                 if over {
-                    peg(c, x, y, self.code[i], t.ink_soft);
+                    peg(c, x, y, code, t.ink_soft);
                 } else {
                     c.ring(x, y, 0.3, 0.05, t.ink_soft);
                     if text {

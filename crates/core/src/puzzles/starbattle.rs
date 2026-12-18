@@ -388,8 +388,8 @@ impl Solver {
         let b = 1u32 << x;
         let wide = b | b << 1 | b >> 1;
         s.star[y] |= b;
-        for row in y.saturating_sub(1)..(y + 2).min(self.n) {
-            s.free[row] &= !wide;
+        for free in &mut s.free[y.saturating_sub(1)..(y + 2).min(self.n)] {
+            *free &= !wide;
         }
     }
 
