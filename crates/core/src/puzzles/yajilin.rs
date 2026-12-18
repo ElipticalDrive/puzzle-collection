@@ -22,8 +22,9 @@
 //!    ray, so there it is shaded and its neighbours are the clues.
 //!    No number exceeds [`CLUE_CAP`]: a clue that would looks another way,
 //!    or shaded cells of its ray become clues. Boards too wide for that in
-//!    both directions ([`sparse`], unproven ones) instead keep every other
-//!    line along the short side nearly free of shading (see [`mark_sparse`]).
+//!    both directions ([`sparse`], unproven ones) instead shade each line
+//!    along the short side mostly within one stretch of it, at a random
+//!    place, and put the clues mostly outside (see [`mark_sparse`]).
 //! 3. Up to [`SOLVE_LIMIT`] cells a solver proves the answer unique (cells:
 //!    shaded / loop / unknown, edges: line / no line / unknown; clue counts
 //!    along a line, shaded cells' neighbours are loop, loop cells have two
@@ -60,6 +61,10 @@ const ROUNDS: usize = 60;
 const RAY_CAP: usize = 12;
 /// No clue's number is larger, on any board.
 const CLUE_CAP: usize = 9;
+/// The loud stretch of a line on a [`sparse`] board is at least a
+/// `1 / LOUD_MIN` of the line, plus up to a `1 / LOUD_SPREAD` of it.
+const LOUD_MIN: usize = 4;
+const LOUD_SPREAD: usize = 4;
 /// Below this many pixels per cell the board is drawn as flat samples.
 const DETAIL_SCALE: f32 = 5.0;
 
@@ -227,7 +232,7 @@ fn make_board(w: usize, h: usize, rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
             kind[i] = CLUE;
         }
         if sparse(w, h) {
-            mark_sparse(w, h, &mut kind, &off, &tables);
+            mark_sparse(w, h, &mut kind, &off, &tables, rng);
         } else {
             for &i in &off {
                 mark_off(w, h, &mut kind, i, &tables, rng);
@@ -282,23 +287,44 @@ fn mark_off(w: usize, h: usize, kind: &mut [u8], i: usize, t: &InfoTables, rng: 
     }
 }
 
-/// Shading for a [`sparse`] board, where `off` are the cells off the loop,
-/// all clues so far. Lines run along the short side. Odd lines shade whatever
-/// no neighbour forbids (the loop has no two cells off it one after the other
-/// there, see [`Blob::grow`], so they need next to no clues); even lines hold
-/// at most [`CLUE_CAP`] shaded cells each, and their other cells are clues,
-/// which can always look along their own line.
-fn mark_sparse(w: usize, h: usize, kind: &mut [u8], off: &[usize], t: &InfoTables) {
+/// Shading for a [`sparse`] board, where `off` are the cells off the loop (in
+/// random order), all clues so far. Lines run along the short side, and each
+/// has a loud stretch of random place and length, which shades whatever no
+/// neighbour forbids. The quiet rest, on either side of it, shades at most
+/// [`CLUE_CAP`] cells a side, so its clues can look along their own line to
+/// that edge. The other cells are clues: they lie mostly in the quiet parts,
+/// which differ from line to line, so no columns or rows stand out.
+fn mark_sparse(w: usize, h: usize, kind: &mut [u8], off: &[usize], t: &InfoTables, rng: &mut Rng) {
     let columns = h <= w;
-    let line = |i: usize| if columns { i % w } else { i / w };
-    let mut used = vec![0usize; if columns { w } else { h }];
-    for parity in [1, 0] {
-        for &i in off.iter().filter(|&&i| line(i) % 2 == parity) {
-            let touching = (0..4).any(|d| side(w, h, i, d).is_some_and(|(_, j)| kind[j] == SHADED));
-            if !touching && (parity == 1 || used[line(i)] < CLUE_CAP) {
-                kind[i] = SHADED;
-                used[line(i)] += 1;
+    let (lines, len) = if columns { (w, h) } else { (h, w) };
+    let place = |i: usize| if columns { (i % w, i / w) } else { (i / w, i % w) };
+    // A stretch may run over an end of its line, where it is cut off.
+    let loud: Vec<(usize, usize)> = (0..lines)
+        .map(|_| {
+            let long = len / LOUD_MIN + rng.below(len / LOUD_SPREAD + 1);
+            let end = 1 + rng.below(len + long - 1);
+            (end.saturating_sub(long), end.min(len))
+        })
+        .collect();
+    // Shaded cells so far before and after each line's loud stretch.
+    let mut used = vec![[0usize; 2]; lines];
+    for quiet in [false, true] {
+        for &i in off {
+            let (line, along) = place(i);
+            let (from, to) = loud[line];
+            if (along < from || along >= to) != quiet
+                || (0..4).any(|d| side(w, h, i, d).is_some_and(|(_, j)| kind[j] == SHADED))
+            {
+                continue;
             }
+            if quiet {
+                let used = &mut used[line][(along >= to) as usize];
+                if *used == CLUE_CAP {
+                    continue;
+                }
+                *used += 1;
+            }
+            kind[i] = SHADED;
         }
     }
     // Directions, from the finished shading. A short ray that tells the most;
@@ -583,17 +609,6 @@ impl Blob {
                     continue;
                 }
                 let freed: Vec<usize> = b.corners(q).into_iter().filter(|&c| b.around[c] == 1).collect();
-                // On a sparse board odd lines get no two cells off the loop
-                // one after the other: the second would be a clue there.
-                let split = !sparse(w, h) || {
-                    let columns = h <= w;
-                    freed.iter().all(|&c| {
-                        let (cx, cy) = (c % w, c / w);
-                        let (line, along, len, step) = if columns { (cx, cy, h, w) } else { (cy, cx, w, 1) };
-                        let off = |k: usize| freed.contains(&k) || !b.on_loop(k);
-                        line % 2 == 0 || !(along > 0 && off(c - step) || along + 1 < len && off(c + step))
-                    })
-                };
                 let lonely = freed.iter().all(|&c| {
                     let (cx, cy) = ((c % w) as isize, (c / w) as isize);
                     (cy - radius..=cy + radius).all(|y| {
@@ -605,7 +620,7 @@ impl Blob {
                         })
                     })
                 });
-                if split && lonely {
+                if lonely {
                     b.toggle(q);
                 }
             }
@@ -2151,6 +2166,48 @@ mod tests {
         let want = clue_counts(w, h, &kind);
         assert_eq!(want[0] as usize, CLUE_CAP);
         assert!(want.iter().all(|&k| k as usize <= CLUE_CAP));
+    }
+
+    /// Boards with a side under 39 keep the board their seed always gave.
+    #[test]
+    fn small_boards_keep_their_seeds() {
+        let fnv = |d: &[u8]| d.iter().fold(0xcbf29ce484222325u64, |a, &b| (a ^ b as u64).wrapping_mul(0x100000001b3));
+        let got: Vec<u64> = ["w=10,h=10", "w=25,h=20", "w=100,h=38", "w=38,h=100"]
+            .iter()
+            .map(|p| fnv(&generate("yajilin", p, "pin").unwrap()))
+            .collect();
+        assert_eq!(got, [387674196568382678, 5443487508720991947, 15860362865794614094, 4177655589096909576]);
+    }
+
+    /// Big boards' clues show no stripes: neither parity of columns or rows
+    /// holds most of them, no column or row is without one, and about as many
+    /// cells are off the loop as on small boards.
+    #[test]
+    fn big_boards_scatter_their_clues() {
+        for (w, h) in [(60, 60), (100, 100)] {
+            for seed in 0..4 {
+                let (kind, sol) = board(w, h, seed);
+                obeys_rules(w, h, &kind, &sol);
+                assert!(clue_counts(w, h, &kind).iter().all(|&k| k as usize <= CLUE_CAP));
+                let off = kind.iter().filter(|&&k| k != LOOP_CELL).count();
+                let shaded = kind.iter().filter(|&&k| k == SHADED).count();
+                let clues: Vec<usize> = (0..w * h).filter(|&i| is_clue(kind[i])).collect();
+                let odd_columns = clues.iter().filter(|&&i| i % w % 2 == 1).count();
+                let odd_rows = clues.iter().filter(|&&i| i / w % 2 == 1).count();
+                let parity = [odd_columns, odd_rows].map(|k| k.max(clues.len() - k) * 100 / clues.len());
+                let bare = (0..w).filter(|&x| clues.iter().all(|&i| i % w != x)).count()
+                    + (0..h).filter(|&y| clues.iter().all(|&i| i / w != y)).count();
+                println!(
+                    "{w}x{h} seed {seed}: off {:.1}%, shaded {:.1}%, clues {}, parity {parity:?}%, bare lines {bare}",
+                    off as f64 * 100.0 / (w * h) as f64,
+                    shaded as f64 * 100.0 / (w * h) as f64,
+                    clues.len()
+                );
+                assert!(off * 100 >= w * h * 22, "{w}x{h}: {off} off the loop");
+                assert!(parity.iter().all(|&p| p < 60), "{w}x{h}: {parity:?}");
+                assert_eq!(bare, 0);
+            }
+        }
     }
 
     #[test]
