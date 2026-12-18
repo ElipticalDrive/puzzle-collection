@@ -23,6 +23,89 @@ pub const ROOT: u32 = 0;
 /// No node.
 pub const NONE: u32 = u32::MAX;
 
+/// The most characters a move's row has in the menu.
+pub const LABEL: usize = 32;
+
+/// A move's words and how many moves of its stroke follow it, in at most
+/// [`LABEL`] characters. What fits is left as it is. Else, one after another
+/// until it does: "and 12 more" becomes "+12"; the second of a pair of cells
+/// keeps only the column or row that differs, then goes; some words go or give
+/// way to shorter ones; the end is cut off behind an ellipsis.
+pub fn fit(text: &str, more: u64) -> String {
+    let fits = |s: &str| s.chars().count() <= LABEL;
+    let full = if more == 0 { text.to_string() } else { format!("{text} and {more} more") };
+    if fits(&full) {
+        return full;
+    }
+    let tail = match more {
+        0 => String::new(),
+        1..1_000_000 => format!(" +{more}"),
+        _ => format!(" +{}M", more / 1_000_000),
+    };
+    let mut head = text.to_string();
+    if !fits(&format!("{head}{tail}"))
+        && let Some((joint, second, end)) = second_cell(&head)
+    {
+        let (first_row, first_col) = cell_before(&head[..joint]);
+        let (row, col) = cell_before(&head[..end]);
+        let part = if row == first_row {
+            Some(format!("c{col}"))
+        } else if col == first_col {
+            Some(format!("r{row}"))
+        } else {
+            None
+        };
+        let short = part.map(|p| format!("{}{p}{}", &head[..second], &head[end..]));
+        head = match short {
+            Some(short) if fits(&format!("{short}{tail}")) => short,
+            _ => format!("{}{}", &head[..joint], &head[end..]),
+        };
+    }
+    let shorter = [
+        (" at ", " "),
+        (" of ", " "),
+        (" from ", " "),
+        (" taken ", " "),
+        (" removed", " cut"),
+        (" empty above ", " dry over "),
+        (" filled ", " "),
+    ];
+    for (word, short) in shorter {
+        if !fits(&format!("{head}{tail}")) {
+            head = head.replacen(word, short, 1);
+        }
+    }
+    if !fits(&format!("{head}{tail}")) {
+        head = head.chars().take(LABEL - 1 - tail.len()).collect::<String>() + "…";
+    }
+    head + &tail
+}
+
+/// The length of the cell ("r3c14") that `text` starts with.
+fn cell_at_start(text: &str) -> Option<usize> {
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let row = digits(text.strip_prefix('r')?);
+    let col = digits(text.get(1 + row..)?.strip_prefix('c')?);
+    (row > 0 && col > 0).then_some(2 + row + col)
+}
+
+/// Row and column of the cell that `text` ends with.
+fn cell_before(text: &str) -> (&str, &str) {
+    text.rfind('r').and_then(|r| text[r + 1..].split_once('c')).unwrap_or_default()
+}
+
+/// Of the first pair of cells ("r1c1-r1c5", "r1c1 to r2c2"): where the joint
+/// begins, where the second cell does and where it ends.
+fn second_cell(text: &str) -> Option<(usize, usize, usize)> {
+    text.match_indices('r').find_map(|(at, _)| {
+        let joint = at + cell_at_start(&text[at..])?;
+        let rest = &text[joint..];
+        let link = ["-", " to "].into_iter().find(|&link| rest.starts_with(link))?;
+        let second = joint + link.len();
+        Some((joint, second, second + cell_at_start(&text[second..])?))
+    })
+}
+
 /// What an entry was.
 pub enum Entry {
     Start,
@@ -284,8 +367,7 @@ impl Tree {
         match &node.entry {
             Entry::Start => "Start".into(),
             Entry::Move(None) => format!("Move {}", node.depth),
-            Entry::Move(Some(text)) if node.moves > 1 => format!("{text} and {} more", node.moves - 1),
-            Entry::Move(Some(text)) => text.to_string(),
+            Entry::Move(Some(text)) => fit(text, node.moves.saturating_sub(1) as u64),
             Entry::Solve(_, 1) => "Solve".into(),
             Entry::Solve(step, of) => format!("Solve, {step} of {of}"),
         }

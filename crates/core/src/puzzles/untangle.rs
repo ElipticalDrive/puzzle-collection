@@ -1718,6 +1718,35 @@ impl Tangle {
 impl Rules for Tangle {
     type Move = TMove;
 
+    /// The point, by its number from 1, and which way it went. What that did
+    /// to the crossings is not known before the move is made.
+    fn label(&self, mv: &TMove) -> Option<String> {
+        let TMove::Point(i, to) = *mv else { return None };
+        let from = *self.now.pos.get(i as usize)?;
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        // Within about 27 degrees of an axis is along it.
+        let across = if 2 * dx.abs() < dy.abs() {
+            ""
+        } else if dx < 0 {
+            "left"
+        } else {
+            "right"
+        };
+        let along = if 2 * dy.abs() < dx.abs() {
+            ""
+        } else if dy < 0 {
+            "up"
+        } else {
+            "down"
+        };
+        let way = match (along, across) {
+            _ if dx == 0 && dy == 0 => "moved".into(),
+            ("", one) | (one, "") => one.into(),
+            (a, b) => format!("{a}-{b}"),
+        };
+        Some(format!("point {} {way}", i + 1))
+    }
+
     fn size(&self) -> (f32, f32) {
         let w = (self.wf / FP) as f32;
         (w, w)
@@ -2033,6 +2062,28 @@ mod tests {
     fn make(n: usize, seed: &str) -> Parts {
         let desc = crate::generate("untangle", &format!("n={n}"), seed).unwrap();
         decode(&desc).unwrap()
+    }
+
+    #[test]
+    fn a_move_is_named_by_its_point_and_way() {
+        let desc = crate::generate("untangle", "n=10", "label").unwrap();
+        let mut game = crate::load("untangle", &desc).unwrap();
+        assert_eq!(game.node_label(0), "Start");
+        let start = circle(&decode(&desc).unwrap().2);
+        let world = game.size().0;
+        let step = 1.0 / FP as f32;
+        // Drag point 3 to a place beside where it is.
+        for (dx, dy, way) in [(0.0, -1.0, "up"), (1.0, 1.0, "down-right"), (-1.0, 0.1, "left")] {
+            let (x, y) = (start[2].0 as f32 * step, start[2].1 as f32 * step);
+            let (x2, y2) = ((x + dx).clamp(0.0, world), (y + dy).clamp(0.0, world));
+            let button = Button::Left;
+            game.input(&Input::Down { x, y, button });
+            game.input(&Input::Drag { x: x2, y: y2, button });
+            game.input(&Input::Up { x: x2, y: y2, button });
+            let head = game.history().iter().find(|r| r.flags & crate::history::Row::HEAD != 0).unwrap().node;
+            assert_eq!(game.node_label(head), format!("point 3 {way}"));
+            assert!(game.undo());
+        }
     }
 
     /// Independent count per edge: every pair of edges, closed segments in
