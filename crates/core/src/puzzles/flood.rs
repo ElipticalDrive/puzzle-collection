@@ -28,7 +28,7 @@ use crate::{
 pub struct Flood;
 
 const MAX_SIDE: usize = 2000;
-const MAX_SLACK: usize = 20;
+const MAX_SLACK: usize = 1000;
 /// The mark on the top-left cell; dark in both themes, as it sits on a palette colour.
 const MARK: u32 = 0x1B1C1F;
 

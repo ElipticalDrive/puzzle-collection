@@ -1,4 +1,4 @@
-//! Futoshiki: an n×n Latin square (n from 3 to 40) with "greater than" signs
+//! Futoshiki: an n×n Latin square (n from 3 to 50) with "greater than" signs
 //! between neighbouring cells, or, in "adjacent" mode, bars between
 //! neighbours whose numbers differ by exactly one (no bar: they do not).
 //!
@@ -26,7 +26,7 @@ use crate::{
 pub struct Futoshiki;
 
 const MIN_N: usize = 3;
-const MAX_N: usize = 40;
+const MAX_N: usize = 50;
 /// Largest board whose clues are pruned.
 const PRUNE_LIMIT: usize = 30;
 /// Largest board on which "hard" searches.

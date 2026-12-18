@@ -19,7 +19,7 @@ use crate::{
 pub struct Kakurasu;
 
 const MIN_SIDE: usize = 3;
-const MAX_SIDE: usize = 400;
+const MAX_SIDE: usize = 1000;
 /// Up to this many cells the solution is proven unique.
 const PROVEN_CELLS: usize = 169;
 /// Search nodes allowed for one proof.

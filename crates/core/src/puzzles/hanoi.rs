@@ -16,9 +16,9 @@ use crate::{
 
 pub struct Hanoi;
 
-const MAX_DISCS: usize = 64;
+const MAX_DISCS: usize = 100;
 const MIN_PEGS: usize = 3;
-const MAX_PEGS: usize = 8;
+const MAX_PEGS: usize = 10;
 /// World width given to each peg.
 const SLOT: f32 = 4.0;
 /// Height above the pegs, where a lifted disc hangs.
@@ -49,7 +49,7 @@ impl Puzzle for Hanoi {
     }
     fn help(&self) -> &'static str {
         "Click a peg to lift its top disc, then click another peg to drop it, or drag from peg to peg. \
-         Clicking the same peg (or right-clicking) puts the disc back. Keys 1-8 act as clicks on the pegs. \
+         Clicking the same peg (or right-clicking) puts the disc back. Keys 1-9 and 0 (the tenth) act as clicks on the pegs. \
          The goal is the last peg, with the green base. The status compares your moves with the least \
          needed: exact on three pegs, the best known number for a tower on more pegs."
     }
@@ -326,7 +326,7 @@ impl Rules for HanoiGame {
                 _ => Act::None,
             },
             Input::Key(k) => match char::from_u32(k).and_then(|c| c.to_digit(10)) {
-                Some(d) if d >= 1 && d as usize <= self.pegs.len() => self.choose(d as usize - 1),
+                Some(d) if (d as usize + 9) % 10 < self.pegs.len() => self.choose((d as usize + 9) % 10),
                 _ => Act::None,
             },
             _ => Act::None,

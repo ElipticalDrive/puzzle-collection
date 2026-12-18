@@ -22,7 +22,7 @@ use crate::{
 
 pub struct Haunted;
 
-const MAX_SIDE: usize = 300;
+const MAX_SIDE: usize = 1000;
 /// Up to this many cells the generator proves the solution unique.
 const PROVE_LIMIT: usize = 3000;
 /// Up to this many cells "hard" adds a bounded search to the proof.
