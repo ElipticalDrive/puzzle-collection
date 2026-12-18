@@ -13,8 +13,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Theme, View, Writer, key,
 };
 
 pub struct Dominosa;
@@ -49,7 +49,8 @@ impl Puzzle for Dominosa {
         "Click near the border between two cells to place a domino there (or to remove it); it replaces any domino \
          it overlaps. Right-click a border to mark it as \"not a domino\". A domino shows red when its pair of \
          numbers is placed twice. Up to 80 (easy) or 30 (hard) the solution is unique; above that, any \
-         pairing that uses every pair once wins."
+         pairing that uses every pair once wins. Keys: the arrows move a frame; W, A, S and D place or remove the \
+         domino joining its cell to the one above, left, below or right; Enter does as D and X as S."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -91,6 +92,7 @@ impl Puzzle for Dominosa {
             dup: 0,
             uncovered: nn,
             placed: 0,
+            cursor: Cursor::new(l.w, l.h),
         };
         g.recount();
         Ok(Session::boxed(g))
@@ -569,6 +571,7 @@ struct DomGame {
     dup: usize,
     uncovered: usize,
     placed: usize,
+    cursor: Cursor,
 }
 
 enum Mv {
@@ -660,6 +663,49 @@ impl DomGame {
         best.map(|(_, o)| (i, o))
     }
 
+    /// A click on the border between the neighbouring cells `a` and `b`:
+    /// place or remove a domino (left), or mark it as none (right).
+    fn click(&mut self, a: usize, b: usize, button: Button) -> Act<Mv> {
+        let e = self.edge_of(a, b);
+        match button {
+            Button::Left => {
+                if self.mate[a] as usize == b {
+                    return Act::Move(Mv::Edit { add: [NONE; 3], del: [e, NONE, NONE] });
+                }
+                Act::Move(Mv::Edit { add: [e, NONE, NONE], del: [self.dom_at(a), self.dom_at(b), NONE] })
+            }
+            Button::Right => Act::Move(Mv::Mark(e)),
+            Button::Middle => Act::None,
+        }
+    }
+
+    /// The left click between cell `i` and its neighbour on side `d` (right,
+    /// down, left, up), if it has one there.
+    fn click_side(&mut self, i: usize, d: usize) -> Act<Mv> {
+        let (w, h) = (self.w, self.h);
+        let j = match d {
+            0 => (i % w + 1 < w).then(|| i + 1),
+            1 => (i / w + 1 < h).then(|| i + w),
+            2 => (!i.is_multiple_of(w)).then(|| i - 1),
+            _ => (i >= w).then(|| i - w),
+        };
+        j.map_or(Act::None, |j| self.click(i.min(j), i.max(j), Button::Left))
+    }
+
+    /// W, A, S, D: the side of the cursor's cell. While the cursor is hidden
+    /// they only show it, as its own keys do.
+    fn side_key(&mut self, code: u32) -> Act<Mv> {
+        // In the order of `click_side`.
+        let Some(d) = char::from_u32(code).and_then(|c| "dsaw".find(c.to_ascii_lowercase())) else {
+            return Act::None;
+        };
+        let Some(i) = self.cursor.cell() else {
+            self.cursor.key(key::ENTER);
+            return Act::Redraw;
+        };
+        self.click_side(i, d)
+    }
+
     fn cell_fill(&self, i: usize, t: &Theme) -> u32 {
         let m = self.mate[i];
         if m == NONE {
@@ -680,18 +726,19 @@ impl Rules for DomGame {
     }
 
     fn input(&mut self, input: &Input) -> Act<Mv> {
-        let Input::Down { x, y, button } = *input else { return Act::None };
-        let Some((a, b)) = self.hit(x, y) else { return Act::None };
-        let e = self.edge_of(a, b);
-        match button {
-            Button::Left => {
-                if self.mate[a] as usize == b {
-                    return Act::Move(Mv::Edit { add: [NONE; 3], del: [e, NONE, NONE] });
-                }
-                Act::Move(Mv::Edit { add: [e, NONE, NONE], del: [self.dom_at(a), self.dom_at(b), NONE] })
+        match *input {
+            Input::Down { x, y, button } => {
+                let hidden = self.cursor.pointer(cell_at(x, y, self.w, self.h));
+                self.hit(x, y).map_or(Act::None, |(a, b)| self.click(a, b, button)).or_redraw(hidden)
             }
-            Button::Right => Act::Move(Mv::Mark(e)),
-            Button::Middle => Act::None,
+            // The pointer acts on borders, so the keys name a side of the
+            // cursor's cell: Enter the right one, X the one below.
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click_side(i, (button == Button::Right) as usize),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => self.side_key(code),
+            },
+            _ => Act::None,
         }
     }
 
@@ -735,6 +782,14 @@ impl Rules for DomGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c);
+        self.cursor.draw(v, t, c);
+    }
+}
+
+impl DomGame {
+    /// The board without the cursor.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         if s > 1 || v.scale < 6.0 {
@@ -807,6 +862,7 @@ impl Rules for DomGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
     use std::time::Instant;
 
     fn generate_desc(n: usize, hard: bool, seed: u64) -> (Vec<u16>, Vec<u32>, bool) {
@@ -958,6 +1014,30 @@ mod tests {
             game.undo();
             assert!(!game.solved());
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("dominosa", "", "keys").unwrap();
+        let l = parse(&desc).unwrap();
+        let mut game = crate::load("dominosa", &desc).unwrap();
+        assert!(game.input(&Input::Key('d' as u32)) && !game.can_undo());
+        let mut at = 0;
+        let pairs = l.mate.iter().enumerate().map(|(i, &m)| (i, m as usize)).filter(|&(i, m)| m > i);
+        for (k, (i, m)) in pairs.enumerate() {
+            assert!(!game.solved());
+            // From either end of the domino, and by Enter and X.
+            let (cell, code) = match (m == i + 1, k % 3) {
+                (true, 0) => (i, 'd' as u32),
+                (true, 1) => (m, 'a' as u32),
+                (true, _) => (i, key::ENTER),
+                (false, 0) => (i, 's' as u32),
+                (false, 1) => (m, 'W' as u32),
+                (false, _) => (i, 'x' as u32),
+            };
+            press_at(game.as_mut(), l.w, &mut at, cell, code);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

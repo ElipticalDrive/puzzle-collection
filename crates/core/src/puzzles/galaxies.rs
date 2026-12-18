@@ -28,8 +28,10 @@
 //! at a second dot or beyond [`MAX_GALAXY`] cells (the solution's largest
 //! galaxy, if that is bigger). Solved: every cell is in a shaded region.
 
+use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 
 pub struct Galaxies;
@@ -74,7 +76,8 @@ impl Puzzle for Galaxies {
          the walls enclose must hold exactly one dot and map onto itself when turned half a turn around that \
          dot. Once no wall end is left loose, finished regions are tinted. Boards of up to 2500 cells (50x50) \
          have exactly one solution, found by reasoning (hard ones may need a case tried ahead); larger boards \
-         accept any valid division."
+         accept any valid division. Keys: the arrows move a frame, Enter draws or erases the wall on the right of its \
+         cell, X the one below it."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -173,6 +176,7 @@ fn decode(desc: &[u8]) -> Result<GalaxiesGame, String> {
         limit,
         b,
         sol,
+        cursor: Cursor::new(w, h),
         stroke: None,
     })
 }
@@ -995,6 +999,7 @@ struct GalaxiesGame {
     stamp: u32,
     region: Vec<u32>,
     stack: Vec<u32>,
+    cursor: Cursor,
     /// The wall state a drag sets.
     stroke: Option<u8>,
 }
@@ -1143,6 +1148,12 @@ impl GalaxiesGame {
         }
     }
 
+    /// Draw or erase the wall on edge `e`; a drag goes on with the same.
+    fn click(&mut self, e: usize) -> Act<GalaxiesMove> {
+        self.stroke = Some(self.walls[e] ^ 1);
+        Act::Move(GalaxiesMove::Toggle(e as u32))
+    }
+
     fn fill(&self, c: usize, t: &Theme) -> u32 {
         if self.shaded[c] { t.good_bg } else { t.cell }
     }
@@ -1175,14 +1186,29 @@ impl Rules for GalaxiesGame {
 
     fn input(&mut self, input: &Input) -> Act<GalaxiesMove> {
         match *input {
-            Input::Down { x, y, button: Button::Left | Button::Right } => {
-                let Some(e) = self.edge_at(x, y) else {
-                    self.stroke = None;
-                    return Act::None;
-                };
-                self.stroke = Some(self.walls[e] ^ 1);
-                Act::Move(GalaxiesMove::Toggle(e as u32))
+            Input::Down { x, y, button } => {
+                let hidden = self.cursor.pointer(cell_at(x, y, self.b.w, self.b.h));
+                self.stroke = None;
+                let e = self.edge_at(x, y).filter(|_| button != Button::Middle);
+                e.map_or(Act::None, |e| self.click(e)).or_redraw(hidden)
             }
+            // The pointer acts on edges, so the keys name one: Enter the side
+            // right of the cursor's cell, X the side below.
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => {
+                    let (w, h) = (self.b.w, self.b.h);
+                    let (x, y) = (i % w, i / w);
+                    let e = match button {
+                        Button::Left => (x + 1 < w).then(|| self.b.ve(x, y)),
+                        _ => (y + 1 < h).then(|| self.b.he(x, y)),
+                    };
+                    let act = e.map_or(Act::None, |e| self.click(e));
+                    self.stroke = None;
+                    act
+                }
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             Input::Drag { x, y, button: Button::Left | Button::Right } => match (self.stroke, self.edge_at(x, y)) {
                 (Some(s), Some(e)) if self.walls[e] != s => Act::Move(GalaxiesMove::Toggle(e as u32)),
                 _ => Act::None,
@@ -1231,6 +1257,14 @@ impl Rules for GalaxiesGame {
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        self.paint(v, t, c);
+        self.cursor.draw(v, t, c);
+    }
+}
+
+impl GalaxiesGame {
+    /// The board without the cursor.
+    fn paint(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let (w, h) = (self.b.w, self.b.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         if s > 1 {
@@ -1329,6 +1363,8 @@ impl Rules for GalaxiesGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::press_at;
+    use crate::key;
 
     fn solution_ok(w: usize, h: usize, g: &Gen) {
         let b = Board::new(w, h, g.dots.clone());
@@ -1521,6 +1557,21 @@ mod tests {
         click(&mut game, 1.0, 0.5);
         assert!(game.solved());
         assert_eq!(game.status(), "2 of 2 galaxies complete");
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("galaxies", "", "keys").unwrap();
+        let g = decode(&desc).unwrap();
+        let mut game = crate::load("galaxies", &desc).unwrap();
+        assert!(game.input(&Input::Key(key::ENTER)) && !game.can_undo());
+        let mut at = 0;
+        for e in (0..g.sol.len()).filter(|&e| g.sol[e] != 0) {
+            assert!(!game.solved());
+            let code = if e < g.b.vedges() { key::ENTER } else { 'x' as u32 };
+            press_at(game.as_mut(), g.b.w, &mut at, g.b.cells(e).0, code);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
