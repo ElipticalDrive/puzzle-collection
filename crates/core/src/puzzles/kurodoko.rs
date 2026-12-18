@@ -25,7 +25,7 @@ use crate::{
 
 pub struct Kurodoko;
 
-const MAX_SIDE: usize = 1000;
+const MAX_SIDE: usize = 2000;
 /// Above this many cells numbers are not pruned and uniqueness is not promised.
 const PRUNE_LIMIT: usize = 1600;
 /// Above the limit: the share of white cells that keeps its number.

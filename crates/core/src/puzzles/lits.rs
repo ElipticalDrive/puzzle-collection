@@ -38,7 +38,7 @@ use crate::{
 pub struct Lits;
 
 const MIN_SIDE: usize = 4;
-const MAX_SIDE: usize = 600;
+const MAX_SIDE: usize = 2000;
 /// Boards up to this many cells get a proven unique solution.
 const UNIQUE_LIMIT: usize = 250;
 /// Search nodes allowed per uniqueness proof.

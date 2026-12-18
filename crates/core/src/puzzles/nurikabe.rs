@@ -31,7 +31,7 @@ use crate::{
 
 pub struct Nurikabe;
 
-const MAX_SIDE: usize = 1000;
+const MAX_SIDE: usize = 2000;
 /// Boards with at most this many cells are proven to have one solution.
 const PROVE_LIMIT: usize = 2000;
 /// Largest size an island is grown to on purpose (merges may exceed it).

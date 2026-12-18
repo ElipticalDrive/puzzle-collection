@@ -35,7 +35,7 @@ use crate::{
 
 pub struct Masyu;
 
-const MAX_SIDE: usize = 1000;
+const MAX_SIDE: usize = 2000;
 /// Up to this many cells the generator proves the loop unique.
 const PROVE_LIMIT: usize = 1600;
 /// Loops grown before the generator gives up proving and accepts any valid loop.

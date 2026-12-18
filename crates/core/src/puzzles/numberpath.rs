@@ -20,7 +20,7 @@ use crate::{
 
 pub struct NumberPath;
 
-const MAX_SIDE: usize = 600;
+const MAX_SIDE: usize = 2000;
 /// Up to this many cells the solution is proven unique.
 const PRUNE_LIMIT: usize = 400;
 /// Up to this many cells the path is shaken as one piece.

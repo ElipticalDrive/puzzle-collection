@@ -24,7 +24,7 @@ use crate::{
 
 pub struct Numberlink;
 
-const MAX_SIDE: usize = 1000;
+const MAX_SIDE: usize = 2000;
 /// Boards up to this many cells, and [`PROVEN_SIDE`] on the shorter side,
 /// have exactly one full covering.
 const PROVEN_CELLS: usize = 360;

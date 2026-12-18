@@ -25,7 +25,7 @@ use crate::{
 pub struct Norinori;
 
 const MIN_SIDE: usize = 4;
-const MAX_SIDE: usize = 1000;
+const MAX_SIDE: usize = 2000;
 /// Boards of up to this many cells are proven to have one solution.
 const PROOF_LIMIT: usize = 500;
 /// The same for boards with a side under 8, where proofs come much harder.
