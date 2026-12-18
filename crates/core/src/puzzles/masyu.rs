@@ -85,7 +85,8 @@ impl Puzzle for Masyu {
     }
     fn help(&self) -> &'static str {
         "Click near the border between two cells to draw or remove a line across it, or drag from cell to cell \
-         to draw a line; drag back along it to take it back. Right-click (or right-drag) to mark a border with a \
+         to draw a line; drag back onto any cell of the stroke to take back what \
+         came after it, so one stroke never closes a loop by itself. Right-click (or right-drag) to mark a border with a \
          cross. At a black circle the loop turns and goes straight through the cells on both sides; at a white \
          circle it goes straight and turns in the cell before or after it. Up to 1600 cells the loop is unique \
          and follows by reasoning: easy boards have many circles and need only the circles and loose ends, normal \
@@ -180,6 +181,7 @@ fn parse(desc: &[u8]) -> Result<MasyuGame, String> {
         last: (0.0, 0.0),
         tip: 0,
         path: Vec::new(),
+        passed: vec![false; n],
         drag: None,
         dragged: false,
         stroke: None,
@@ -811,6 +813,8 @@ struct MasyuGame {
     /// the edge's state before it. They are on the board but not yet a move.
     tip: usize,
     path: Vec<Segment>,
+    /// Per cell: the left stroke has a segment starting there, so it is behind the head.
+    passed: Vec<bool>,
     /// The right stroke: its last cell and the state it sets.
     drag: Option<usize>,
     dragged: bool,
@@ -927,6 +931,7 @@ impl MasyuGame {
         let Some(seg) = self.path.pop() else { return false };
         self.set_edge(seg.edge, seg.old);
         self.tip = seg.from;
+        self.passed[seg.from] = false;
         true
     }
 
@@ -990,12 +995,16 @@ impl MasyuGame {
                 (false, _, false) => 3,
             };
             let next = self.g.step(self.tip, d).expect("the goal is on the board");
-            if self.path.last().is_some_and(|s| s.from == next) {
-                self.retract();
+            if self.passed[next] {
+                // Back onto the stroke: it never closes or crosses itself.
+                while self.tip != next {
+                    self.retract();
+                }
             } else {
                 let edge = self.g.edge(self.tip, d).expect("the goal is on the board");
                 let old = self.set_edge(edge, LINE);
                 self.path.push(Segment { from: self.tip, edge, old });
+                self.passed[self.tip] = true;
                 self.tip = next;
             }
         }
@@ -1428,10 +1437,13 @@ mod tests {
                 game.apply(m);
             }
         };
-        drag(&mut game, &[(0.5, 0.5), (1.5, 0.5), (1.5, 1.5), (0.5, 1.5), (0.5, 0.5)]);
+        // One stroke cannot close a loop, so each square takes two.
+        drag(&mut game, &[(0.5, 0.5), (1.5, 0.5), (1.5, 1.5), (0.5, 1.5)]);
+        drag(&mut game, &[(0.5, 1.5), (0.5, 0.5)]);
         assert_eq!(game.lines, 4);
         assert!(game.solved(), "one square with no circles is one loop");
-        drag(&mut game, &[(3.5, 1.5), (4.5, 1.5), (4.5, 2.5), (3.5, 2.5), (3.5, 1.5)]);
+        drag(&mut game, &[(3.5, 1.5), (4.5, 1.5), (4.5, 2.5), (3.5, 2.5)]);
+        drag(&mut game, &[(3.5, 2.5), (3.5, 1.5)]);
         assert_eq!(game.lines, 8);
         assert_eq!(game.bad_deg, 0);
         assert!(!game.solved(), "two loops win");
@@ -1526,6 +1538,59 @@ mod tests {
         assert!(!game.can_undo(), "a stroke is more than one undo step");
         assert!(game.redo());
         assert_eq!(drawn(&*game), clicked(6, 6, &[(0.5, 0.95), (0.5, 1.95), (0.95, 2.5)]));
+    }
+
+    #[test]
+    fn pulling_the_head_onto_the_stroke_retracts_to_that_cell() {
+        let mut game = blank(6, 6);
+        let start = drawn(&*game);
+        let square = [(1.5, 0.5), (2.5, 0.5), (2.5, 1.5), (2.5, 2.5), (1.5, 2.5), (0.5, 2.5)];
+        down(&mut game, 0.5, 0.5);
+        drag(&mut game, &square);
+        drag(&mut game, &[(1.5, 0.5)]);
+        up(&mut game);
+        assert_eq!(drawn(&*game), clicked(6, 6, &[(0.95, 0.5)]));
+        assert!(game.undo());
+        assert_eq!(drawn(&*game), start);
+        assert!(!game.can_undo());
+        down(&mut game, 0.5, 0.5);
+        drag(&mut game, &square);
+        drag(&mut game, &[(0.5, 1.5), (0.5, 0.5)]);
+        up(&mut game);
+        assert_eq!(drawn(&*game), start);
+        assert!(!game.can_undo());
+    }
+
+    #[test]
+    fn a_second_stroke_closes_the_loop_and_wins() {
+        let mut game = parsed(7, 7, "close");
+        let (g, sol) = (game.g, game.sol.clone());
+        let line = |i: usize, d: usize| g.edge(i, d).is_some_and(|e| sol[e / 2] >> (e % 2) & 1 == 1);
+        let start = (0..49).find(|&i| sol[i] != 0).unwrap();
+        let (mut cells, mut from) = (vec![start], usize::MAX);
+        loop {
+            let cur = *cells.last().unwrap();
+            let d = (0..4).find(|&d| line(cur, d) && g.step(cur, d) != Some(from)).unwrap();
+            from = cur;
+            cells.push(g.step(cur, d).unwrap());
+            if cells.last() == Some(&start) {
+                break;
+            }
+        }
+        let centre = |i: usize| ((i % 7) as f32 + 0.5, (i / 7) as f32 + 0.5);
+        let half = cells.len() / 2;
+        for part in [&cells[..=half], &cells[half..]] {
+            assert!(!game.solved());
+            let (x, y) = centre(part[0]);
+            game.input(&Input::Down { x, y, button: Button::Left });
+            for &c in &part[1..] {
+                let (x, y) = centre(c);
+                game.input(&Input::Drag { x, y, button: Button::Left });
+            }
+            let Act::Move(mv) = game.input(&Input::Up { x, y, button: Button::Left }) else { panic!("no move") };
+            game.apply(mv);
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
