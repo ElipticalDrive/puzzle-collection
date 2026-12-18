@@ -84,6 +84,7 @@ rather than stored. It shares no code with it. What is different here:
 | Star Battle | Place stars so that every row, column and region holds the same number and no two touch. |
 | Sudoku | Fill the grid so that every row, column and box holds each digit exactly once. |
 | Suguru | Fill every region of s cells with 1 to s so that equal numbers never touch, even diagonally. |
+| Tapa | Shade one connected wall without a 2×2 block, so that each clue's one to four numbers are the lengths of the shaded runs around it. |
 | Tents | Give every tree its own tent next to it, with no two tents touching, and match the counts on the edges. |
 | Thermometers | Fill the thermometers so that every row and column holds the given number of filled cells. |
 | Tower of Hanoi | Move all the discs to the last peg without ever putting a larger disc on a smaller one. |
