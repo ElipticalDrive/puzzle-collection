@@ -31,6 +31,7 @@ rather than stored. It shares no code with it. What is different here:
 | Aquarium | Fill the tanks with level water so that each row and column has the shown number of filled cells. |
 | Arrow Path | Number the cells in order so that each number's successor lies somewhere along its arrow. |
 | Battleships | Find the hidden fleet: ships never touch, and the numbers count the ship cells in each row and column. |
+| Beam Sums | Turn every lantern to shine one way, never two at each other, so that each number is the sum of the distances to the lanterns that shine on it. |
 | Binairo | Fill the grid with two colours: no three alike in a row, and every line has as many of each. |
 | Box Pusher | Push every box onto a target square; boxes cannot be pulled. |
 | Calcudoku | Fill the grid with 1 to n, once per row and column, so that every cage's numbers make its target. |

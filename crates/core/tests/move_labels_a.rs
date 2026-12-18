@@ -8,6 +8,7 @@ const LABELLED: &[&str] = &[
     "aquarium",
     "arrowpath",
     "battleships",
+    "beamsums",
     "binairo",
     "boxpusher",
     "bridges",
