@@ -16,16 +16,60 @@ function css(color) {
 let greys = new Set();
 /** Colours the engine mixed from a shared colour, to that colour: they go grey with it. */
 const mixed = new Map();
+// The player's own colours: the engine's value of a shared colour to the one chosen for it.
+let chosen = new Map();
 const boardCache = new Map();
+/** What the engine mixes shared colours over: the theme's `cell` and `given`, light and dark. */
+const UNDER = [0xffffff, 0xe9e6df, 0x24262b, 0x33363d];
 
 /** A colour as the board shows it. */
 export function boardCss(color) {
   let s = boardCache.get(color);
   if (s === undefined) {
-    s = css(greys.has(sharedOf(color)) ? greyOf(color) : color);
+    s = css(shownColour(color));
     boardCache.set(color, s);
   }
   return s;
+}
+
+/** The value `boardCss` paints: grey, else by the player's colour, else as it is. */
+export function shownColour(color) {
+  const of = sharedOf(color);
+  if (greys.has(of)) return greyOf(color);
+  const to = chosen.get(of);
+  if (to === undefined) return color;
+  return color === of ? to : retint(color, of, to);
+}
+
+/**
+ * `mixed` came from `of`; what the same mixing makes of `to`. The engine mixes `k` of `n` parts of
+ * a colour over a theme colour, rounding down: that is found again and applied to `to`. Any other
+ * mixture changes by the whole change in colour.
+ */
+function retint(mixed, of, to) {
+  const rgb = (c) => [c >> 16 & 255, c >> 8 & 255, c & 255];
+  const pack = (channels) => channels.reduce((out, v) => out << 8 | Math.max(0, Math.min(255, v)), 0);
+  const m = rgb(mixed), o = rgb(of), t = rgb(to);
+  const mix = (top, under, k, n) => top.map((v, i) => Math.floor((v * k + under[i] * (n - k)) / n));
+  for (const under of UNDER) {
+    const u = rgb(under);
+    const d = o.map((v, i) => v - u[i]);
+    const part = d.reduce((sum, v, i) => sum + v * (m[i] - u[i]), 0) / d.reduce((sum, v) => sum + v * v, 0);
+    if (!(part > 0 && part < 1.01)) continue;
+    // The smallest `n` that gives `mixed` exactly; `k` is next to `part * n`.
+    for (let n = 1; n <= 256; n++) {
+      for (const k of [Math.floor(part * n), Math.ceil(part * n)]) {
+        if (k > 0 && k <= n && pack(mix(o, u, k, n)) === mixed) return pack(mix(t, u, k, n));
+      }
+    }
+  }
+  return pack(m.map((v, i) => v + t[i] - o[i]));
+}
+
+/** Paint these shared colours (engine value to chosen one). Sprites made before must be made again. */
+export function setColours(map) {
+  chosen = new Map(map);
+  boardCache.clear();
 }
 
 /** The grey of the same relative luminance, so that contrast with anything is what it was. */

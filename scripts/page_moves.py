@@ -185,7 +185,7 @@ async def greys(board):
                 const rgb = d[i] << 16 | d[i + 1] << 8 | d[i + 2];
                 n[rgb] = (n[rgb] || 0) + 1;
             }}
-            return [...document.querySelectorAll('#swatches button')].map((b) => n[b.dataset.rgb] || 0);
+            return [...document.querySelectorAll('#swatches button.show')].map((b) => n[b.dataset.rgb] || 0);
         }})()""")
 
     await board.button("colours")
@@ -193,7 +193,7 @@ async def greys(board):
     shown = [k for k, n in enumerate(before) if n > 100]
     check(len(shown) >= 2, f"the popup lists too few colours of the board: pixels {before}")
     gone, stays = shown[:2]
-    await board.page.click(f"#swatches button:nth-child({gone + 1})")
+    await board.page.click(f"#swatches > :nth-child({gone + 1}) .show")
     await board.picture()
     after = await pixels()
     check(after[gone] == 0 and after[stays] == before[stays], f"one colour off: pixels {before}, then {after}")
@@ -303,6 +303,84 @@ async def grey_list(board):
     check(await board.page.js(listed), "the lamp's colour is not listed on a 400x400 board")
     await board.button("colours")
     return "a colour on a few cells of a 400x400 board is listed among the Colours"
+
+
+async def own_colours(board):
+    """A colour of the player's own on Map Coloring, kept over a reload, and a tint that follows it."""
+    new = 0xFF00C8
+
+    async def count(rgb):
+        return await board.page.js(f"""(() => {{
+            const c = {CANVAS}, d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+            let n = 0;
+            for (let i = 0; i < d.length; i += 4) n += (d[i] << 16 | d[i + 1] << 8 | d[i + 2]) === {rgb};
+            return n;
+        }})()""")
+
+    async def choose(rgb):
+        await board.page.js(f"""(() => {{
+            const input = document.querySelector("#swatches [data-rgb='{rgb}'] input");
+            input.value = '#{new:06x}';
+            input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        }})()""")
+        await board.picture()
+
+    async def reload(puzzle):
+        await board.page.js("window.old = true")
+        await board.page.call("Page.reload")
+        await board.page.until("!window.old", "the page reloaded")
+        check(await board.opened(board.page, puzzle, "greys"), f"{puzzle} did not come back")
+
+    await board.open("map", "w=8,h=8,n=10,c=4", "greys")
+    start = await board.picture()
+    await board.button("colours")
+    listed = await board.page.js("[...document.querySelectorAll('#swatches > div')].map((s) => +s.dataset.rgb)")
+    old = None
+    for rgb in listed:
+        if await count(rgb) > 100:
+            old = rgb
+            break
+    check(old is not None, f"no listed colour is on the board: {listed}")
+    await choose(old)
+    check(await count(old) == 0 and await count(new) > 100, "the chosen colour did not replace the old on the board")
+    show = f"#swatches [data-rgb='{old}'] .show"
+    await board.page.click(show)
+    await board.picture()
+    check(await count(new) == 0, "a colour switched to grey still shows the chosen one")
+    await board.page.click(show)
+    await reload("map")
+    await board.picture()
+    check(await count(old) == 0 and await count(new) > 100, "the chosen colour was not kept over a reload")
+    await board.button("theme")
+    await board.picture()
+    check(await count(new) == 0, "a colour chosen in one theme shows in the other")
+    await board.button("theme")
+    await board.button("colours")
+    await board.page.click(f"#swatches [data-rgb='{old}'] button:last-child")
+    check(await board.picture() == start and await count(new) == 0, "Reset did not bring the old colour back")
+    await choose(old)
+    await board.page.click("#colour-all [data-set=reset]")
+    check(await board.picture() == start, "Reset all did not bring the old colour back")
+    await board.button("colours")
+    # Battleships' water is a quarter of colour 2: with that changed, no bluish pixel is left.
+    await board.open("battleships", "w=8,h=8", "own")
+    await board.fitted(9, 10.6)
+    await board.mouse("mousePressed", await board.at(3.5, 3.5), button="right", buttons=2, clickCount=1)
+    await board.mouse("mouseReleased", await board.at(3.5, 3.5), button="right", buttons=0, clickCount=1)
+    await board.picture()
+    # A quarter of the colour over the theme's cell, and of pink over it.
+    dark = await board.page.js("matchMedia('(prefers-color-scheme: dark)').matches")
+    water, pink = (0x2D4058, 0x5A1C52) if dark else (0xD1E3F7, 0xFFBFF1)
+    await board.button("colours")
+    check(await count(water) > 500, "no water to be seen")
+    await choose(0x4A8FE0)
+    left, now = await count(water), await count(pink)
+    await board.page.click("#colour-all [data-set=reset]")
+    await board.button("colours")
+    await board.page.js("localStorage.removeItem('efpc.theme'); delete document.documentElement.dataset.theme")
+    check(left == 0 and now > 500, f"the water did not follow its colour: {left} old pixels, {now} new")
+    return ("a chosen colour replaces the old on Map Coloring, gives way to grey, holds over a reload and in its theme "
+            "only, Reset and Reset all undo it, and Battleships' water follows")
 
 
 async def open_space(board):
@@ -547,6 +625,6 @@ async def undo_tree(board):
 
 
 PARTS = [("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
-         ("grey list", grey_list),
+         ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
          ("leaving", leaving), ("first visit", first_visit)]

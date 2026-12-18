@@ -2,7 +2,7 @@
 // any particular puzzle; everything puzzle-specific comes from the engine.
 
 import { loadEngine } from './engine.js';
-import { paint, css, boardCss, coloursIn, setGreys } from './paint.js';
+import { paint, css, boardCss, shownColour, greyOf, coloursIn, setGreys, setColours } from './paint.js';
 import { TileView } from './tiles.js';
 import { Icons } from './icons.js';
 import { HistoryList } from './history.js';
@@ -790,7 +790,7 @@ function showPuzzle() {
     if (tool.color !== null) {
       button.dataset.color = '';
       button.dataset.rgb = tool.color;
-      button.style.background = boardCss(tool.color);
+      paintSwatch(button, tool.color);
     }
     if (tool.label.length > 2) button.classList.add('word');
     button.addEventListener('click', () => {
@@ -1138,7 +1138,7 @@ const SHORTCUTS = [
     does: 'Move the view (without Shift too, if the puzzle has no use for arrows)',
     run: (key) => panArrow(key),
   },
-  { keys: ['c'], button: 'colours', does: 'Colours: show some of them in grey', once: true, run: () => openColours() },
+  { keys: ['c'], button: 'colours', does: 'Colours: change them or show them in grey', once: true, run: () => openColours() },
   { keys: ['['], does: 'Previous tool', run: () => stepTool(-1) },
   { keys: [']'], does: 'Next tool', run: () => stepTool(1) },
   { keys: ['/'], button: 'pick', does: 'Choose another puzzle, or find one by name', once: true, run: () => openChooser() },
@@ -1258,11 +1258,11 @@ window.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (target && target.closest('input, select, textarea')) return;
+  if (target && target.closest('input:not([type=color]), select, textarea')) return;
   // In a panel to read or scroll, the arrows and Space are the browser's and the game gets nothing.
   const reading = target && target.closest('#chooser, #how-text, #colour-menu, #tree-menu');
   if (reading && (e.code === 'Space' || e.key.startsWith('Arrow'))) return;
-  const onControl = target && target.closest('button, a, summary');
+  const onControl = target && target.closest('button, a, summary, input');
 
   if (e.code === 'Space') {
     if (onControl) return;
@@ -1492,16 +1492,100 @@ let greysFor = null;
 function showGreys(colours) {
   off = colours;
   setGreys(off);
+  repaintColours();
+}
+
+/** The player's own colours, by theme: palette index to '#rrggbb'. Kept for all puzzles. */
+const OWN_KEY = 'efpc.colours';
+const own = readOwn();
+
+function readOwn() {
+  const out = { light: new Map(), dark: new Map() };
+  try {
+    const stored = JSON.parse(store.get(OWN_KEY));
+    for (const theme of Object.keys(out)) {
+      for (const [k, value] of Object.entries(stored?.[theme] ?? {})) {
+        if (/^\d+$/.test(k) && /^#[0-9a-f]{6}$/.test(value)) out[theme].set(Number(k), value);
+      }
+    }
+  } catch { /* not ours: the palette as it is */ }
+  return out;
+}
+
+const ownNow = () => own[isDark() ? 'dark' : 'light'];
+
+/** Give palette colour `k` the colour `value` in this theme; none: its own again. */
+function chooseColour(k, value) {
+  if (value) ownNow().set(k, value);
+  else ownNow().delete(k);
+  store.set(OWN_KEY, JSON.stringify({ light: Object.fromEntries(own.light), dark: Object.fromEntries(own.dark) }));
+  applyColours();
+}
+
+/** Paint by the choices for the theme on screen. */
+function applyColours() {
+  if (!engine) return;
+  const palette = engine.palette();
+  setColours(Array.from(ownNow(), ([k, value]) => [palette[k], parseInt(value.slice(1), 16)]));
+  repaintColours();
+}
+
+/** Show anew all that has palette colours on it. */
+function repaintColours() {
   tileView.reset();
   for (const button of $('tools').querySelectorAll('[data-rgb]')) {
-    button.style.background = boardCss(Number(button.dataset.rgb));
+    paintSwatch(button, Number(button.dataset.rgb));
   }
-  for (const button of $('swatches').children) {
-    const rgb = Number(button.dataset.rgb);
-    button.setAttribute('aria-pressed', String(!off.has(rgb)));
-    button.style.background = boardCss(rgb);
-  }
+  for (const swatch of $('swatches').children) showSwatch(swatch);
   requestRender();
+}
+
+/** A button in the colour `rgb` as the board shows it, its label readable on it. */
+function paintSwatch(button, rgb) {
+  button.style.background = boardCss(rgb);
+  button.style.color = (greyOf(shownColour(rgb)) & 255) < 110 ? '#fff' : '#16171a';
+}
+
+function showSwatch(swatch) {
+  const rgb = Number(swatch.dataset.rgb);
+  const [show, input, reset] = swatch.children;
+  const value = ownNow().get(Number(swatch.dataset.k));
+  show.setAttribute('aria-pressed', String(!off.has(rgb)));
+  paintSwatch(show, rgb);
+  input.value = value ?? css(rgb);
+  reset.disabled = !value;
+}
+
+function newSwatch(k, rgb) {
+  const swatch = document.createElement('div');
+  swatch.dataset.k = k;
+  swatch.dataset.rgb = rgb;
+  const show = document.createElement('button');
+  show.type = 'button';
+  show.className = 'show';
+  show.textContent = k + 1;
+  show.title = `Colour ${k + 1}: shown, or grey`;
+  show.dataset.rgb = rgb;
+  show.addEventListener('click', () => {
+    const next = new Set(off);
+    if (!next.delete(rgb)) next.add(rgb);
+    showGreys(next);
+  });
+  const input = document.createElement('input');
+  input.type = 'color';
+  input.title = input.ariaLabel = `Change colour ${k + 1}`;
+  input.addEventListener('input', () => chooseColour(k, input.value));
+  const reset = document.createElement('button');
+  reset.type = 'button';
+  reset.textContent = '↺';
+  reset.title = reset.ariaLabel = `Reset colour ${k + 1}`;
+  reset.addEventListener('click', () => {
+    chooseColour(k, null);
+    input.focus();
+  });
+  swatch.append(show, input, reset);
+  showSwatch(swatch);
+  return swatch;
 }
 
 // A board too large to draw whole in one frame is gone through in squares of `side` cells, for
@@ -1515,23 +1599,11 @@ function listColours(used, scanning) {
   const list = $('swatches');
   for (const [k, rgb] of engine.palette().entries()) {
     if (!used.has(rgb) || list.querySelector(`[data-rgb="${rgb}"]`)) continue;
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = k + 1;
-    button.title = `Colour ${k + 1}: shown, or grey`;
-    button.dataset.rgb = rgb;
-    button.setAttribute('aria-pressed', String(!off.has(rgb)));
-    button.style.background = boardCss(rgb);
-    button.addEventListener('click', () => {
-      const next = new Set(off);
-      if (!next.delete(rgb)) next.add(rgb);
-      showGreys(next);
-    });
-    list.insertBefore(button, Array.from(list.children).find((other) => Number(other.textContent) > k + 1) ?? null);
+    list.insertBefore(newSwatch(k, rgb), Array.from(list.children).find((other) => Number(other.dataset.k) > k) ?? null);
   }
   const none = list.children.length === 0;
   $('colour-note').textContent = !none
-    ? 'A colour switched off is shown in grey.'
+    ? 'A colour switched off is shown in grey. The square beside it changes the colour.'
     : scanning ? 'Looking through the board…' : 'This puzzle shows none of the colours that can be switched.';
   $('colour-all').hidden = none;
   list.toggleAttribute('data-scanning', scanning);
@@ -1600,7 +1672,7 @@ function openColours() {
   $('colours').setAttribute('aria-expanded', 'true');
   findColours();
   showGreys(off);
-  ($('swatches').firstElementChild ?? $('colour-menu')).focus();
+  ($('swatches').querySelector('.show') ?? $('colour-menu')).focus();
   return true;
 }
 
@@ -1617,7 +1689,12 @@ $('colours').addEventListener('click', () => {
 $('colour-all').addEventListener('click', (e) => {
   const how = e.target.dataset.set;
   if (!how) return;
-  const listed = Array.from($('swatches').children, (button) => Number(button.dataset.rgb));
+  if (how === 'reset') {
+    ownNow().clear();
+    chooseColour(0, null);
+    return;
+  }
+  const listed = Array.from($('swatches').children, (swatch) => Number(swatch.dataset.rgb));
   showGreys(new Set(listed.filter((rgb) => how === 'none' || (how === 'invert' && !off.has(rgb)))));
 });
 $('colour-menu').addEventListener('focusout', (e) => {
@@ -1969,6 +2046,7 @@ $('theme').addEventListener('click', () => {
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', themeChanged);
 
 function themeChanged() {
+  applyColours();
   requestRender();
   if (iconsBegun) icons.make(isDark(), !$('chooser').hidden);
 }
@@ -2079,6 +2157,7 @@ async function boot() {
     engine = await loadEngine();
     tileView = new TileView(engine);
     catalog = engine.catalog();
+    applyColours();
   } catch (err) {
     const fatal = $('fatal');
     fatal.textContent = `The puzzle engine could not be loaded: ${err.message}`;
