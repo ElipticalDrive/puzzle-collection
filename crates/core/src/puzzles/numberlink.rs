@@ -16,6 +16,7 @@
 //!    Then paths are joined again wherever the answer stays unique.
 //! 3. Above that any valid answer wins.
 
+use crate::draw::tint;
 use crate::game::{cell_at, key};
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
@@ -968,11 +969,6 @@ impl LinkGame {
     }
 }
 
-/// `k` sixteenths of colour `b` over `a`.
-fn mix(a: u32, b: u32, k: u32) -> u32 {
-    [16, 8, 0].iter().fold(0, |out, s| out | ((((a >> s & 255) * (16 - k) + (b >> s & 255) * k) / 16) << s))
-}
-
 /// Whether dark text reads better than light text on `c`.
 fn is_light(c: u32) -> bool {
     (c >> 16) * 30 + (c >> 8 & 255) * 59 + (c & 255) * 11 > 135 * 100
@@ -989,7 +985,7 @@ impl LinkGame {
             0 => t.cell,
             q if lines => {
                 if q & LINKS != 0 {
-                    mix(t.cell, colour(q >> OWN), 4)
+                    tint(colour(q >> OWN), t.cell, 4, 16)
                 } else {
                     t.cell
                 }

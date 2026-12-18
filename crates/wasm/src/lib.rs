@@ -457,7 +457,7 @@ pub extern "C" fn efpc_text_len() -> usize {
     state().canvas.text.len()
 }
 
-/// Page background for the theme, so the client and the board agree.
+/// Shared colour `k`: see [`efpc_core::draw::colour`].
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_palette(k: u32) -> u32 {
     efpc_core::draw::colour(k as usize)
@@ -469,6 +469,19 @@ pub extern "C" fn efpc_palette_len() -> u32 {
     efpc_core::draw::COLOURS as u32
 }
 
+/// How many mixed colours have been made: see [`efpc_core::draw::tint_at`].
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_tint_count() -> u32 {
+    efpc_core::draw::tint_count() as u32
+}
+
+/// Mixed colour `k` (`of` 0) or the shared colour it follows (`of` 1).
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_tint(k: u32, of: u32) -> u32 {
+    efpc_core::draw::tint_at(k as usize).map_or(0, |(mixed, from)| if of == 0 { mixed } else { from })
+}
+
+/// Page background for the theme, so the client and the board agree.
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_background(dark: u32) -> u32 {
     theme(dark).bg

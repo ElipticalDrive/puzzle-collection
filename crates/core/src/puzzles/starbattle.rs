@@ -14,6 +14,7 @@
 //! the rules, so larger boards accept any valid arrangement.
 
 use crate::cursor::{Cursor, Keyed};
+use crate::draw;
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
@@ -787,12 +788,6 @@ impl StarGame {
     }
 }
 
-/// `a` shifted `num`/256 of the way towards `b`.
-fn blend(a: u32, b: u32, num: u32) -> u32 {
-    let mix = |shift: u32| (((a >> shift & 0xFF) * (256 - num) + (b >> shift & 0xFF) * num) >> 8) << shift;
-    mix(16) | mix(8) | mix(0)
-}
-
 fn draw_star(c: &mut Canvas, x: f32, y: f32, colour: u32) {
     // The corners of a pentagon, joined every other one.
     const P: [(f32, f32); 5] = [(0.0, -1.0), (0.951, -0.309), (0.588, 0.809), (-0.588, 0.809), (-0.951, -0.309)];
@@ -875,7 +870,7 @@ impl Rules for StarGame {
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let n = self.n;
         let (x0, y0, x1, y1, s) = v.cells(n, n);
-        let tint = |i: usize| blend(t.cell, PALETTE[self.tint[self.region[i] as usize] as usize], 56);
+        let tint = |i: usize| draw::tint(PALETTE[self.tint[self.region[i] as usize] as usize], t.cell, 56, 256);
         let flat = |i: usize| if s > 1 && self.mark[i] == STAR { t.accent } else { tint(i) };
         for y in (y0..y1).step_by(s) {
             let mut x = x0;

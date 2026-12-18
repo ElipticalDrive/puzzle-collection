@@ -33,6 +33,7 @@
 use std::collections::BTreeSet;
 
 use crate::cursor::{Cursor, Keyed};
+use crate::draw::tint;
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
@@ -1004,21 +1005,13 @@ impl ArrowGame {
         } else if self.is_bad(s) {
             t.err_bg
         } else {
-            mix(PALETTE[self.tint_index(c)], t.cell, 40)
+            tint(PALETTE[self.tint_index(c)], t.cell, 40, 100)
         }
     }
 
     fn centre(&self, c: usize) -> (f32, f32) {
         ((c % self.w) as f32 + 0.5, (c / self.w) as f32 + 0.5)
     }
-}
-
-/// `pct` percent of `a` over `b`, per channel.
-fn mix(a: u32, b: u32, pct: u32) -> u32 {
-    (0..3).fold(0, |out, i| {
-        let (x, y) = ((a >> (8 * i)) & 255, (b >> (8 * i)) & 255);
-        out | ((x * pct + y * (100 - pct)) / 100) << (8 * i)
-    })
 }
 
 impl Rules for ArrowGame {

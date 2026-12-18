@@ -14,6 +14,7 @@
 //! arrangement wins (the description's flag says so). Above the limit all
 //! numbers are kept and any valid arrangement wins.
 
+use crate::draw::tint;
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
@@ -668,15 +669,6 @@ impl AkariGame {
     }
 }
 
-/// A light tint of the lamp colour over the empty-cell colour.
-fn mix(a: u32, b: u32, num: u32) -> u32 {
-    let ch = |s: u32| {
-        let (x, y) = ((a >> s) & 0xFF, (b >> s) & 0xFF);
-        (x * (100 - num) + y * num) / 100
-    };
-    (ch(16) << 16) | (ch(8) << 8) | ch(0)
-}
-
 impl Rules for AkariGame {
     type Move = AkariMove;
 
@@ -754,7 +746,7 @@ impl Rules for AkariGame {
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
-        let warm = mix(t.cell, PALETTE[3], 40);
+        let warm = tint(PALETTE[3], t.cell, 40, 100);
         let fill = |i: usize| {
             if self.kind[i] != WHITE {
                 t.ink

@@ -15,6 +15,7 @@
 
 use std::cell::Cell;
 
+use crate::draw::tint;
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
@@ -897,11 +898,6 @@ fn piece(canvas: &mut Canvas, x: f32, y: f32, size: f32, shape: Option<u8>, colo
     }
 }
 
-/// Three parts `a` to one part `b`.
-fn tint(a: u32, b: u32) -> u32 {
-    [16, 8, 0].iter().fold(0, |out, &s| out | (((a >> s & 0xFF) * 3 + (b >> s & 0xFF)) / 4) << s)
-}
-
 impl Rules for ShipsGame {
     type Move = Move;
 
@@ -956,7 +952,7 @@ impl Rules for ShipsGame {
     fn draw(&self, view: &View, t: &Theme, canvas: &mut Canvas) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = view.cells(w, h);
-        let water = tint(t.cell, PALETTE[1]);
+        let water = tint(PALETTE[1], t.cell, 1, 4);
         let detail = s == 1 && view.scale >= 9.0;
         for y in (y0..y1).step_by(s) {
             // Merge runs of one colour.
@@ -965,7 +961,7 @@ impl Rules for ShipsGame {
                 let i = y * w + x;
                 let color = match self.cells[i] {
                     SHIP if !detail => t.ink,
-                    WATER if self.revealed[i] => tint(t.given, PALETTE[1]),
+                    WATER if self.revealed[i] => tint(PALETTE[1], t.given, 1, 4),
                     WATER => water,
                     _ if self.revealed[i] => t.given,
                     _ => t.cell,

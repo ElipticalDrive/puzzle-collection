@@ -16,7 +16,9 @@
 //! | 5  | ring: cx cy r width colour          |
 //!
 //! The client knows a colour of [`colour`] by its value alone (to show it in
-//! grey on request), so no theme colour equals one.
+//! grey on request), so no theme colour equals one. A colour a puzzle mixes
+//! from one of them is made with [`tint`] (or told with [`follows`]), so that
+//! it goes grey with it.
 //!
 //! Text is centred on (x, y); offset/length index the separate text buffer.
 
@@ -69,6 +71,61 @@ fn hsl(hue: u32, saturation: u32, lightness: u32) -> [u32; 3] {
     };
     let low = lightness - chroma / 2;
     rgb.map(|v| ((v + low) * 255 + 500) / 1000)
+}
+
+thread_local! {
+    /// The mixed colours made so far, each with the shared colour it follows.
+    static TINTS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `part` of `whole` parts of the shared colour `of`, the rest of `under`.
+pub fn tint(of: u32, under: u32, part: u32, whole: u32) -> u32 {
+    let mixed = [16, 8, 0]
+        .iter()
+        .fold(0, |out, &s| out | (((of >> s & 255) * part + (under >> s & 255) * (whole - part)) / whole) << s);
+    follows(mixed, of)
+}
+
+/// Note that `mixed` was made from the shared colour `of`; returns `mixed`. A
+/// theme colour or a shared colour follows no other.
+pub fn follows(mixed: u32, of: u32) -> u32 {
+    let own = |t: &Theme| {
+        [
+            t.bg,
+            t.cell,
+            t.given,
+            t.grid,
+            t.grid_bold,
+            t.ink,
+            t.ink_soft,
+            t.accent,
+            t.accent_bg,
+            t.good,
+            t.good_bg,
+            t.err,
+            t.err_bg,
+        ]
+        .contains(&mixed)
+    };
+    if mixed != of && !own(&Theme::LIGHT) && !own(&Theme::DARK) {
+        TINTS.with_borrow_mut(|tints| {
+            if !tints.contains(&(mixed, of)) && !(0..COLOURS).any(|k| colour(k) == mixed) {
+                tints.push((mixed, of));
+            }
+        });
+    }
+    mixed
+}
+
+/// Mixed colour number `k` of those made so far, as (colour, the shared colour
+/// it follows). The list only grows.
+pub fn tint_at(k: usize) -> Option<(u32, u32)> {
+    TINTS.with_borrow(|tints| tints.get(k).copied())
+}
+
+/// How many [`tint_at`] has.
+pub fn tint_count() -> usize {
+    TINTS.with_borrow(Vec::len)
 }
 
 pub struct Theme {
@@ -281,6 +338,18 @@ mod tests {
                 assert!(!theme.contains(&colour(k)), "colour {k} is a theme colour");
             }
         }
+    }
+
+    #[test]
+    fn a_tint_is_noted_with_its_shared_colour() {
+        let before = tint_count();
+        let water = tint(PALETTE[1], Theme::LIGHT.cell, 1, 4);
+        assert_eq!(tint(PALETTE[1], Theme::LIGHT.cell, 1, 4), water);
+        assert_eq!(tint_count(), before + 1);
+        assert_eq!(tint_at(before), Some((water, PALETTE[1])));
+        assert_eq!(tint(PALETTE[1], Theme::LIGHT.cell, 0, 4), Theme::LIGHT.cell);
+        assert_eq!(tint(PALETTE[1], Theme::LIGHT.cell, 4, 4), PALETTE[1]);
+        assert_eq!(tint_count(), before + 1, "a theme or shared colour follows none");
     }
 
     fn linear(colour: u32) -> [f64; 3] {

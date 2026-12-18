@@ -110,6 +110,11 @@ class Board:
         self.y += dy / self.scale * (1 - 1 / factor)
         self.scale *= factor
 
+    async def key(self, name, code):
+        for kind in ("keyDown", "keyUp"):
+            await self.page.call("Input.dispatchKeyEvent", type=kind, key=name, code=name, windowsVirtualKeyCode=code)
+        await self.settle()
+
     async def pan(self, dx, dy, space=False):
         """Move the view by dragging with the middle button, or with Space held."""
         left, top, w, h = await self.rect()
@@ -196,6 +201,58 @@ async def greys(board):
     check(await board.picture() == start, "All did not bring the colours back")
     await board.button("colours")
     return "a colour switched off leaves no pixel of it on Map Coloring, the others stay, All restores"
+
+
+async def grey_tints(board):
+    """Battleships' water is mixed from colour 2: with that in grey, no bluish pixel is left."""
+    await board.open("battleships", "w=8,h=8", "greys")
+    bluish = f"""(() => {{
+        const c = {CANVAS}, d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+        let n = 0;
+        for (let i = 0; i < d.length; i += 4) n += d[i + 2] - d[i] > 20;
+        return n;
+    }})()"""
+    # A right click marks water, which is tinted.
+    await board.fitted(9, 10.6)
+    await board.mouse("mousePressed", await board.at(3.5, 3.5), button="right", buttons=2, clickCount=1)
+    await board.mouse("mouseReleased", await board.at(3.5, 3.5), button="right", buttons=0, clickCount=1)
+    await board.picture()
+    before = await board.page.js(bluish)
+    check(before > 500, f"no water to be seen: {before} bluish pixels")
+    await board.button("colours")
+    await board.page.click("#colour-all [data-set=none]")
+    await board.picture()
+    after = await board.page.js(bluish)
+    await board.shot("greys-battleships")
+    await board.page.click("#colour-all [data-set=all]")
+    await board.button("colours")
+    check(after == 0, f"{after} of {before} bluish pixels left with the colours in grey")
+    return "Battleships' water, mixed from colour 2, goes grey with it"
+
+
+async def grey_list(board):
+    """A colour on a large board that the fitted view's sample misses is listed all the same."""
+    await board.open("akari", "w=400,h=400", "greys")
+    yellow = "#swatches button[data-rgb='15779134']"
+    listed = f"!!document.querySelector(\"{yellow}\")"
+    # The keys' frame to a cell of odd row and column, which sampling every other cell passes by.
+    status = await board.status()
+    right, down, enter = ("ArrowRight", 39), ("ArrowDown", 40), ("Enter", 13)
+    await board.page.js(f"{CANVAS}.focus()")
+    for key in (right, right, down):  # The first key only shows the frame.
+        await board.key(*key)
+    for _ in range(40):
+        await board.key(*enter)
+        if await board.status() != status:
+            break
+        await board.key(*right)
+        await board.key(*right)
+    check(await board.status() != status, "no lamp could be placed")
+    await board.button("colours")
+    await board.page.until(f"!document.querySelector('#swatches[data-scanning]')", "the colours of the board", 30)
+    check(await board.page.js(listed), "the lamp's colour is not listed on a 400x400 board")
+    await board.button("colours")
+    return "a colour on a few cells of a 400x400 board is listed among the Colours"
 
 
 async def open_space(board):
@@ -336,6 +393,7 @@ async def leaving(board):
     return "a move made just before leaving the page or reloading it is there again (10 times each)"
 
 
-PARTS = [("Masyu drag", masyu_drag), ("Map drag", map_drag), ("greys", greys),
+PARTS = [("Masyu drag", masyu_drag), ("Map drag", map_drag), ("greys", greys), ("grey tints", grey_tints),
+         ("grey list", grey_list),
          ("open space", open_space), ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
          ("leaving", leaving)]

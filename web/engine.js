@@ -1,6 +1,8 @@
 // The puzzle engine: a thin wrapper over the WebAssembly module's C ABI
 // (crates/wasm). Used by the page to play and by the worker to generate.
 
+import { follow } from './paint.js';
+
 const WASM_URL = new URL('./pkg/efpc.wasm', import.meta.url);
 
 /** The compiled module, kept for further instances. */
@@ -24,6 +26,9 @@ export class Engine {
   #x;
   #encoder = new TextEncoder();
   #decoder = new TextDecoder();
+
+  /** How many of the engine's mixed colours `paint.js` has been told of. */
+  #tints = 0;
 
   constructor(exports) {
     this.#x = exports;
@@ -174,6 +179,9 @@ export class Engine {
   }
 
   #commands(count) {
+    for (const n = this.#x.efpc_tint_count(); this.#tints < n; this.#tints++) {
+      follow(this.#x.efpc_tint(this.#tints, 0), this.#x.efpc_tint(this.#tints, 1));
+    }
     return {
       cmds: new Float32Array(this.#x.memory.buffer, this.#x.efpc_draw_ptr(), count),
       text: this.#view(this.#x.efpc_text_ptr(), this.#x.efpc_text_len()),

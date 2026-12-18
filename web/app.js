@@ -1482,19 +1482,80 @@ function showGreys(colours) {
   requestRender();
 }
 
+// A board too large to draw whole in one frame is gone through in squares of `side` cells, for
+// `ms` milliseconds at a time; the popup lists colours as they turn up.
+const SCAN = { side: 64, ms: 6 };
+/** Counts the scans; one that is not the latest stops. */
+let scan = 0;
+
+/** List the shared colours in `used` that the popup does not have yet, in the palette's order. */
+function listColours(used, scanning) {
+  const list = $('swatches');
+  for (const [k, rgb] of engine.palette().entries()) {
+    if (!used.has(rgb) || list.querySelector(`[data-rgb="${rgb}"]`)) continue;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = k + 1;
+    button.title = `Colour ${k + 1}: shown, or grey`;
+    button.dataset.rgb = rgb;
+    button.setAttribute('aria-pressed', String(!off.has(rgb)));
+    button.style.background = boardCss(rgb);
+    button.addEventListener('click', () => {
+      const next = new Set(off);
+      if (!next.delete(rgb)) next.add(rgb);
+      showGreys(next);
+    });
+    list.insertBefore(button, Array.from(list.children).find((other) => Number(other.textContent) > k + 1) ?? null);
+  }
+  const none = list.children.length === 0;
+  $('colour-note').textContent = !none
+    ? 'A colour switched off is shown in grey.'
+    : scanning ? 'Looking through the board…' : 'This puzzle shows none of the colours that can be switched.';
+  $('colour-all').hidden = none;
+  list.toggleAttribute('data-scanning', scanning);
+  placeColours();
+}
+
 /**
- * The palette's colours this puzzle uses, as [index, rgb]: those of its tools, those on the whole
- * board as it is now, and those already grey.
+ * List the palette's colours this puzzle uses: those of its tools, those on the whole board as it
+ * is now, and those already grey. A small board is drawn once, every cell of it; a large one is
+ * first sampled as the fitted view shows it, then gone through in slices.
  */
-function coloursUsed() {
+function findColours() {
+  const id = ++scan;
   const used = new Set(off);
   for (const { color } of engine.tools()) if (color !== null) used.add(color);
   const [x0, y0, x1, y1] = shownRect();
-  // Every cell of a board small enough; else as far apart as the fitted view's pixels.
   const all = (x1 - x0) * (y1 - y0) <= DETAIL.budget;
-  const scale = all ? DETAIL.scale : view.fitScale * (window.devicePixelRatio || 1);
-  coloursIn(engine.draw(x0, y0, x1, y1, scale, isDark(), 1, scale).cmds, used);
-  return engine.palette().flatMap((rgb, k) => (used.has(rgb) ? [[k, rgb]] : []));
+  const draw = (left, top, right, bottom, scale) => {
+    coloursIn(engine.draw(left, top, right, bottom, scale, isDark(), 1, scale).cmds, used);
+  };
+  draw(x0, y0, x1, y1, all ? DETAIL.scale : view.fitScale * (window.devicePixelRatio || 1));
+  listColours(used, !all);
+  if (all) {
+    requestRender();
+    return;
+  }
+  let x = x0;
+  let y = y0;
+  const slice = () => {
+    if (id !== scan) return;
+    const until = performance.now() + SCAN.ms;
+    do {
+      draw(x, y, Math.min(x + SCAN.side, x1), Math.min(y + SCAN.side, y1), DETAIL.scale);
+      x += SCAN.side;
+      if (x >= x1) {
+        x = x0;
+        y += SCAN.side;
+      }
+    } while (y < y1 && performance.now() < until);
+    // The engine picks points by the scale it last drew at: give it the screen's again.
+    const s = view.scale * (window.devicePixelRatio || 1);
+    engine.draw(0, 0, 0, 0, engineScale(s, view.ox + canvas.width / s, view.oy + canvas.height / s), isDark());
+    listColours(used, y < y1);
+    if (y < y1) setTimeout(slice);
+  };
+  setTimeout(slice);
 }
 
 function placeColours() {
@@ -1511,33 +1572,17 @@ function openColours() {
   closeMenu();
   closeChooser();
   $('how').open = false;
-  const swatches = coloursUsed().map(([k, rgb]) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = k + 1;
-    button.title = `Colour ${k + 1}: shown, or grey`;
-    button.dataset.rgb = rgb;
-    button.addEventListener('click', () => {
-      const next = new Set(off);
-      if (!next.delete(rgb)) next.add(rgb);
-      showGreys(next);
-    });
-    return button;
-  });
-  $('swatches').replaceChildren(...swatches);
-  $('colour-note').textContent = swatches.length
-    ? 'A colour switched off is shown in grey.'
-    : 'This puzzle shows none of the colours that can be switched.';
-  $('colour-all').hidden = swatches.length === 0;
+  $('swatches').replaceChildren();
   $('colour-menu').hidden = false;
   $('colours').setAttribute('aria-expanded', 'true');
+  findColours();
   showGreys(off);
-  placeColours();
-  (swatches[0] ?? $('colour-menu')).focus();
+  ($('swatches').firstElementChild ?? $('colour-menu')).focus();
   return true;
 }
 
 function closeColours() {
+  scan++;
   $('colour-menu').hidden = true;
   $('colours').setAttribute('aria-expanded', 'false');
 }

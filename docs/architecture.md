@@ -62,9 +62,12 @@ The player can have any of the shared colours (`PALETTE`, `colour(k)`) shown
 in grey of the same luminance. That is the page's alone: it asks the engine for
 their values (`efpc_palette`) and `web/paint.js` replaces them as it paints the
 board, the tools and the screenshot. They are known by value, so no theme colour
-may equal one; a colour a puzzle mixes from them stays as it is. The popup lists
-those of the tools and of one drawing of the whole board. The choice lasts while
-the same kind of puzzle is on screen.
+may equal one. A colour a puzzle mixes from one of them is made with
+`draw::tint` (or told with `draw::follows`); the page learns of it through
+`efpc_tint` and shows it in the grey of its own luminance along with its colour.
+The popup lists the colours of the tools and of the whole board: a board too
+large to draw at once is gone through in slices while the popup is open. The
+choice lasts while the same kind of puzzle is on screen.
 
 A puzzle may also draw its last move part of the way done
 (`Rules::draw_anim`), from the few numbers `apply` kept about it. The page

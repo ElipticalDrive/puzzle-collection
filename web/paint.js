@@ -13,14 +13,16 @@ function css(color) {
 
 // Colours the player switched to grey: 0xRRGGBB to the grey of the same luminance. Only what is
 // painted as the board goes through this (`boardCss`); the icons do not.
-let greys = new Map();
+let greys = new Set();
+/** Colours the engine mixed from a shared colour, to that colour: they go grey with it. */
+const mixed = new Map();
 const boardCache = new Map();
 
 /** A colour as the board shows it. */
 export function boardCss(color) {
   let s = boardCache.get(color);
   if (s === undefined) {
-    s = css(greys.get(color) ?? color);
+    s = css(greys.has(sharedOf(color)) ? greyOf(color) : color);
     boardCache.set(color, s);
   }
   return s;
@@ -35,9 +37,20 @@ export function greyOf(color) {
   return v * 0x010101;
 }
 
-/** Show these colours, and no others, in grey. Sprites made before must be made again. */
+/** The engine mixed `color` from the shared colour `of`. */
+export function follow(color, of) {
+  mixed.set(color, of);
+  boardCache.delete(color);
+}
+
+/** The shared colour a colour was mixed from; else itself. */
+export function sharedOf(color) {
+  return mixed.get(color) ?? color;
+}
+
+/** Show these colours, their mixtures, and no others, in grey. Sprites made before must be made again. */
 export function setGreys(colours) {
-  greys = new Map([...colours].map((color) => [color, greyOf(color)]));
+  greys = new Set(colours);
   boardCache.clear();
 }
 
@@ -45,9 +58,9 @@ export function setGreys(colours) {
 const LENGTH = [0, 6, 7, 5, 7, 6];
 const COLOUR = [0, 5, 6, 4, 4, 5];
 
-/** Add the colour of every command in `f` to the set `into`. */
+/** Add the colour of every command in `f`, or the shared colour it was mixed from, to `into`. */
 export function coloursIn(f, into) {
-  for (let i = 0; i < f.length && LENGTH[f[i]]; i += LENGTH[f[i]]) into.add(f[i + COLOUR[f[i]]]);
+  for (let i = 0; i < f.length && LENGTH[f[i]]; i += LENGTH[f[i]]) into.add(sharedOf(f[i + COLOUR[f[i]]]));
 }
 
 const decoder = new TextDecoder();

@@ -11,6 +11,7 @@
 //! constant time per press. Pressing exactly the cells still to press
 //! clears the board from any position.
 
+use crate::draw::follows;
 use crate::game::cell_at;
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
@@ -238,7 +239,13 @@ impl LightsGame {
         {
             for i in plus(w, h, cell as usize) {
                 let lit = self.lit[i] != 0;
-                c.rect((i % w) as f32, (i / w) as f32, 1.0, 1.0, mix(shade(lit), shade(!lit), left));
+                c.rect(
+                    (i % w) as f32,
+                    (i / w) as f32,
+                    1.0,
+                    1.0,
+                    follows(mix(shade(lit), shade(!lit), left), PALETTE[3]),
+                );
             }
         }
         if s == 1 {
