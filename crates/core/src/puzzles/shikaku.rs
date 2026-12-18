@@ -12,6 +12,9 @@
 //! The player's state is a set of non-overlapping rectangles. Each is judged
 //! when placed in constant time, from prefix sums of the number count and of
 //! the number values over the grid.
+//!
+//! The game itself, [`Rects`], is shared with Side Lengths: what makes a
+//! rectangle right is its [`Judge`].
 
 use crate::game::cell_at;
 use crate::{
@@ -84,7 +87,7 @@ impl Puzzle for Shikaku {
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
         let (w, h, defs) = parse(desc)?;
-        Ok(Session::boxed(ShikakuGame::new(w, h, &defs)))
+        Ok(Session::boxed(game(w, h, &defs)))
     }
 }
 
@@ -433,17 +436,65 @@ fn build(w: usize, h: usize, rng: &mut Rng) -> (Vec<Def>, bool) {
     (best.map(|b| b.1).unwrap_or(defs), false)
 }
 
+/// A rectangle the player has placed.
 #[derive(Clone, Copy)]
-struct Slot {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-    /// Holds exactly one number, equal to its area.
-    right: bool,
+pub(super) struct Slot {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    /// Keeps the rule, by [`Judge::right`].
+    pub right: bool,
 }
 
-enum Mv {
+/// The rule a rectangle has to keep.
+pub(super) trait Judge: 'static {
+    /// Rectangles against the rule are shown as mistakes, and one being
+    /// dragged shows already whether it keeps it.
+    const STRICT: bool;
+
+    /// Whether a rectangle with these numbers (`num`, by cell of a board `w`
+    /// wide) keeps the rule.
+    fn right(&self, num: &[u32], w: usize, s: &Slot) -> bool;
+
+    /// Whether the number `n` may be in this rectangle.
+    fn fits(&self, _s: &Slot, _n: u32) -> bool {
+        true
+    }
+}
+
+/// Exactly one number, equal to the area.
+struct OneArea {
+    /// Prefix sums of how many numbers, and of their values.
+    cnt: Vec<u32>,
+    sum: Vec<u32>,
+}
+
+impl Judge for OneArea {
+    const STRICT: bool = false;
+
+    fn right(&self, _: &[u32], w: usize, s: &Slot) -> bool {
+        let (x, y, rw, rh) = (s.x as usize, s.y as usize, s.w as usize, s.h as usize);
+        rect_sum(&self.cnt, w, x, y, rw, rh) == 1 && rect_sum(&self.sum, w, x, y, rw, rh) as usize == rw * rh
+    }
+}
+
+fn game(w: usize, h: usize, defs: &[Def]) -> Rects<OneArea> {
+    let mut num = vec![0u32; w * h];
+    let mut cnt = vec![0u32; (w + 1) * (h + 1)];
+    let mut sum = vec![0u32; (w + 1) * (h + 1)];
+    for d in defs {
+        num[d.ny as usize * w + d.nx as usize] = d.area() as u32;
+        cnt[(d.ny as usize + 1) * (w + 1) + d.nx as usize + 1] = 1;
+        sum[(d.ny as usize + 1) * (w + 1) + d.nx as usize + 1] = d.area() as u32;
+    }
+    accumulate(&mut cnt, w, h);
+    accumulate(&mut sum, w, h);
+    let solution = defs.iter().map(|d| Slot { x: d.x, y: d.y, w: d.w, h: d.h, right: true });
+    Rects::new(w, h, num, solution, OneArea { cnt, sum })
+}
+
+pub(super) enum Mv {
     /// Remove rectangles by id, then add rectangles under given ids.
     Edit { remove: Vec<u32>, add: Vec<(u32, Slot)> },
     /// Replace the whole set of rectangles.
@@ -457,14 +508,13 @@ struct Drag {
     ey: usize,
 }
 
-struct ShikakuGame {
+/// A board to divide into rectangles by dragging, and what is placed on it.
+pub(super) struct Rects<J> {
     w: usize,
     h: usize,
     /// The number in each cell, 0 for none.
     num: Vec<u32>,
-    /// Prefix sums of how many numbers, and of their values.
-    cnt: Vec<u32>,
-    sum: Vec<u32>,
+    judge: J,
     /// Which placed rectangle covers each cell, or NONE.
     owner: Vec<u32>,
     slots: Vec<Option<Slot>>,
@@ -476,28 +526,17 @@ struct ShikakuGame {
     anchor: Option<usize>,
 }
 
-impl ShikakuGame {
-    fn new(w: usize, h: usize, defs: &[Def]) -> Self {
-        let mut num = vec![0u32; w * h];
-        let mut cnt = vec![0u32; (w + 1) * (h + 1)];
-        let mut sum = vec![0u32; (w + 1) * (h + 1)];
-        for d in defs {
-            num[d.ny as usize * w + d.nx as usize] = d.area() as u32;
-            cnt[(d.ny as usize + 1) * (w + 1) + d.nx as usize + 1] = 1;
-            sum[(d.ny as usize + 1) * (w + 1) + d.nx as usize + 1] = d.area() as u32;
-        }
-        accumulate(&mut cnt, w, h);
-        accumulate(&mut sum, w, h);
-        let solution = defs.iter().map(|d| Some(Slot { x: d.x, y: d.y, w: d.w, h: d.h, right: true })).collect();
-        ShikakuGame {
+impl<J: Judge> Rects<J> {
+    /// `num` is the number in each cell, 0 for none; `solution` covers the board.
+    pub(super) fn new(w: usize, h: usize, num: Vec<u32>, solution: impl Iterator<Item = Slot>, judge: J) -> Self {
+        Rects {
             w,
             h,
             num,
-            cnt,
-            sum,
+            judge,
             owner: vec![NONE; w * h],
             slots: Vec::new(),
-            solution,
+            solution: solution.map(Some).collect(),
             right_cells: 0,
             drag: None,
             cursor: Cursor::new(w, h),
@@ -506,8 +545,7 @@ impl ShikakuGame {
     }
 
     fn is_right(&self, s: &Slot) -> bool {
-        let (x, y, rw, rh) = (s.x as usize, s.y as usize, s.w as usize, s.h as usize);
-        rect_sum(&self.cnt, self.w, x, y, rw, rh) == 1 && rect_sum(&self.sum, self.w, x, y, rw, rh) as usize == rw * rh
+        self.judge.right(&self.num, self.w, s)
     }
 
     fn take(&mut self, id: u32) -> Option<Slot> {
@@ -599,17 +637,23 @@ impl ShikakuGame {
             t.cell
         } else if self.slots[id as usize].as_ref().is_some_and(|s| s.right) {
             t.good_bg
+        } else if J::STRICT {
+            t.err_bg
         } else {
             t.accent_bg
         }
     }
 
     fn outline(&self, id: u32, t: &Theme) -> u32 {
-        if self.slots[id as usize].as_ref().is_some_and(|s| s.right) { t.good } else { t.accent }
+        match &self.slots[id as usize] {
+            Some(s) if s.right => t.good,
+            _ if J::STRICT => t.err,
+            _ => t.accent,
+        }
     }
 }
 
-impl Rules for ShikakuGame {
+impl<J: Judge> Rules for Rects<J> {
     type Move = Mv;
 
     fn size(&self) -> (f32, f32) {
@@ -741,7 +785,13 @@ impl Rules for ShikakuGame {
     }
 
     fn status(&self) -> String {
-        format!("{} of {} cells in finished rectangles.", self.right_cells, self.w * self.h)
+        let size = match self.corners() {
+            Some([(ax, ay), (bx, by)]) if J::STRICT => {
+                format!("{} wide, {} high. ", ax.abs_diff(bx) + 1, ay.abs_diff(by) + 1)
+            }
+            _ => String::new(),
+        };
+        format!("{size}{} of {} cells in finished rectangles.", self.right_cells, self.w * self.h)
     }
 
     fn draw(&self, v: &View, t: &Theme, c: &mut Canvas) {
@@ -768,8 +818,14 @@ impl Rules for ShikakuGame {
         }
         let preview =
             self.corners().map(|[(ax, ay), (bx, by)]| (ax.min(bx), ay.min(by), ax.max(bx) + 1, ay.max(by) + 1));
+        let made = preview.map(|(x0, y0, x1, y1)| {
+            let mut s = Slot { x: x0 as u32, y: y0 as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32, right: false };
+            s.right = J::STRICT && self.is_right(&s);
+            s
+        });
+        let (line, back) = if made.is_some_and(|s| s.right) { (t.good, t.good_bg) } else { (t.accent, t.accent_bg) };
         if let Some((px0, py0, px1, py1)) = preview {
-            c.rect(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32, t.accent_bg);
+            c.rect(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32, back);
         }
         c.grid(v, t, w, h, 0, 0);
         if v.scale >= 4.0 {
@@ -831,7 +887,12 @@ impl Rules for ShikakuGame {
                         } else {
                             0.6
                         };
-                        c.num(x as f32 + 0.5, y as f32 + 0.5, size, t.ink, n as u64);
+                        let under =
+                            |s: &Slot| (s.x..s.x + s.w).contains(&(x as u32)) && (s.y..s.y + s.h).contains(&(y as u32));
+                        let placed = || self.slots.get(self.owner[y * w + x] as usize)?.as_ref();
+                        let on = made.as_ref().filter(|s| under(s)).or_else(placed);
+                        let colour = if on.is_none_or(|s| self.judge.fits(s, n)) { t.ink } else { t.err };
+                        c.num(x as f32 + 0.5, y as f32 + 0.5, size, colour, n as u64);
                     }
                 }
             }
@@ -839,7 +900,7 @@ impl Rules for ShikakuGame {
         if let Some((px0, py0, px1, py1)) = preview {
             let (a, b, cx, d) = (px0 as f32 + 0.06, py0 as f32 + 0.06, px1 as f32 - 0.06, py1 as f32 - 0.06);
             for (x1, y1, x2, y2) in [(a, b, cx, b), (cx, b, cx, d), (cx, d, a, d), (a, d, a, b)] {
-                c.line(x1, y1, x2, y2, 0.12, t.accent);
+                c.line(x1, y1, x2, y2, 0.12, line);
             }
         }
         self.cursor.draw(v, t, c);

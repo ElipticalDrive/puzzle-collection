@@ -54,6 +54,7 @@ ripple: A = 9 | A cleared
 rowshift: row 2000 {left,right} 1999 | column 2000 {up,down} 1999
 samegame: 1000000 from column 1000 | 1000000 from columns 999-1000
 shikaku: 2000x2000 at A | 2000x2000 at A removed
+sidelengths: 300x300 at A | 300x300 at A removed
 skyscrapers: r30c30 = 30 | r30c30 cleared
 slants: A {\\,/,cleared}
 slidepipes: row 1000 {left,right} 999 | column 1000 {up,down} 999

@@ -133,7 +133,7 @@ fn largest(id: &str, max: &dyn Fn(&str) -> i64) -> Vec<String> {
             format!("{} from column {}", area(), max("w")),
             format!("{} from columns {}-{}", area(), max("w") - 1, max("w")),
         ],
-        "shikaku" => {
+        "shikaku" | "sidelengths" => {
             let (w, h) = (max("w"), max("h"));
             vec![format!("{w}x{h} at r{h}c{w}"), format!("{w}x{h} at r{h}c{w} removed")]
         }

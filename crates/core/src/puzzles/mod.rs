@@ -51,6 +51,7 @@ pub mod ripple;
 pub mod rowshift;
 pub mod samegame;
 pub mod shikaku;
+pub mod sidelengths;
 pub mod skyscrapers;
 pub mod slants;
 pub mod slidepipes;
@@ -123,6 +124,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &rowshift::RowShift,
         &samegame::SameGame,
         &shikaku::Shikaku,
+        &sidelengths::SideLengths,
         &skyscrapers::Skyscrapers,
         &slants::Slants,
         &slidepipes::SlidePipes,

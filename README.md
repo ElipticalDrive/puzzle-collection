@@ -75,6 +75,7 @@ rather than stored. It shares no code with it. What is different here:
 | Row Shift | Shift whole rows and columns, tiles wrapping around, until the numbers are in reading order. |
 | Same Game | Remove groups of touching same-coloured tiles until the board is empty. |
 | Shikaku | Divide the grid into rectangles so that each holds exactly one number, equal to its area. |
+| Side Lengths | Divide the board into rectangles, each with at least one number in it, so that every number is the length of a side of its rectangle. |
 | Skyscrapers | Place buildings of height 1 to n once in every row and column so that each number outside the grid counts the buildings seen from there. |
 | Slants | Draw a diagonal in every cell so each number touches that many diagonals and no loop closes. |
 | Sliding Blocks | Slide the blocks out of the way and bring the marked block to the exit. |
