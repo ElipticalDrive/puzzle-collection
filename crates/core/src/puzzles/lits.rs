@@ -31,8 +31,8 @@ use std::sync::OnceLock;
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
-    Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Theme, View, Writer,
 };
 
 pub struct Lits;
@@ -81,7 +81,8 @@ impl Puzzle for Lits {
          shape (mirror images count as the same shape, the square is not allowed). All shaded cells must \
          connect, no 2×2 block may be fully shaded, and two equal shapes in different regions may not \
          share a side. A finished region takes its shape's colour. Boards up to 250 cells (such as 15×12) have exactly \
-         one solution; on larger ones any answer keeping the rules wins."
+         one solution; on larger ones any answer keeping the rules wins. Keys: the arrows move a frame, \
+         Enter clicks its cell, X right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -186,6 +187,7 @@ fn build(desc: &[u8]) -> Result<LitsGame, String> {
             touch: 0,
             won: false,
             stroke: 0,
+            cursor: Cursor::new(w, h),
         };
         game.recount();
         Ok(game)
@@ -866,6 +868,7 @@ struct LitsGame {
     won: bool,
     /// What the current drag sets cells to.
     stroke: u8,
+    cursor: Cursor,
 }
 
 enum LitsMove {
@@ -977,6 +980,17 @@ impl LitsGame {
         self.check();
     }
 
+    /// A press on cell `i`: the left button shades or clears it, the right one
+    /// sets or removes a dot.
+    fn click(&self, i: usize, button: Button) -> Act<LitsMove> {
+        let new = match button {
+            Button::Left => (self.state[i] != 1) as u8,
+            Button::Right => 2 * (self.state[i] != 2) as u8,
+            Button::Middle => return Act::None,
+        };
+        Act::Move(LitsMove::Set(i as u32, new))
+    }
+
     fn paint(&self, x: f32, y: f32) -> Act<LitsMove> {
         match cell_at(x, y, self.w, self.h) {
             Some(i) if self.state[i] != self.stroke => Act::Move(LitsMove::Set(i as u32, self.stroke)),
@@ -1008,15 +1022,20 @@ impl Rules for LitsGame {
     fn input(&mut self, input: &Input) -> Act<LitsMove> {
         match *input {
             Input::Down { x, y, button } => {
-                let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                let here = self.state[i];
-                self.stroke = match button {
-                    Button::Left => (here != 1) as u8,
-                    Button::Right => 2 * (here != 2) as u8,
-                    Button::Middle => return Act::None,
-                };
-                self.paint(x, y)
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                let act = cell.map_or(Act::None, |i| self.click(i, button));
+                // A drag from here repeats what the press did.
+                if let Act::Move(LitsMove::Set(_, new)) = act {
+                    self.stroke = new;
+                }
+                act.or_redraw(hidden)
             }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             Input::Drag { x, y, button } if button != Button::Middle => self.paint(x, y),
             _ => Act::None,
         }
@@ -1090,6 +1109,7 @@ impl Rules for LitsGame {
                 }
             }
             c.frame(t, w, h);
+            self.cursor.draw(v, t, c);
             return;
         }
         for y in y0..y1 {
@@ -1159,6 +1179,7 @@ impl Rules for LitsGame {
             }
         }
         c.frame(t, w, h);
+        self.cursor.draw(v, t, c);
     }
 }
 
@@ -1166,6 +1187,8 @@ impl Rules for LitsGame {
 mod tests {
     use super::*;
     use crate::Input;
+    use crate::cursor::press_at;
+    use crate::key;
 
     /// Check every rule on a region map and a shading.
     fn valid(w: usize, h: usize, region: &[u32], on: &[bool]) -> bool {
@@ -1371,6 +1394,19 @@ mod tests {
                 assert_eq!(solver.count(st, &mut usize::MAX.clone(), &mut Vec::new()), Some(1), "{w}x{h} seed {seed}");
             }
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("lits", "", "keys").unwrap();
+        let d = build(&desc).unwrap();
+        let mut game = crate::load("lits", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for (i, &on) in d.sol.iter().enumerate() {
+            press_at(&mut *game, d.w, &mut at, i, if on == 1 { key::ENTER } else { 'x' as u32 });
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]

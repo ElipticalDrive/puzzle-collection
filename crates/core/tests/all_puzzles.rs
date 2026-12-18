@@ -323,6 +323,7 @@ fn saved_games_resume_as_they_were_left() {
 const WITH_CURSOR: &[&str] = &[
     "akari",
     "binairo",
+    "heyawake",
     "hitori",
     "kurodoko",
     "lights",
@@ -330,6 +331,7 @@ const WITH_CURSOR: &[&str] = &[
     "tents",
     "kakurasu",
     "lights",
+    "lits",
     "mosaic",
     "norinori",
     "nurikabe",

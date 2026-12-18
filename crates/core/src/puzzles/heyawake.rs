@@ -25,7 +25,8 @@
 
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View, Writer,
+    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
+    View, Writer,
 };
 
 pub struct Heyawake;
@@ -65,7 +66,8 @@ impl Puzzle for Heyawake {
         "Left click shades a cell or clears it; right click marks it with a dot (surely unshaded). Drag to \
          repeat. A number counts the shaded cells in its room. Shaded cells that touch and rooms with too \
          many shaded cells turn red. Up to 1600 cells (40×40) there is exactly one solution, which follows by \
-         deduction; larger boards show every number and any shading that keeps the rules wins."
+         deduction; larger boards show every number and any shading that keeps the rules wins. Keys: the arrows move a \
+         frame, Enter clicks its cell, X right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -122,6 +124,7 @@ impl Puzzle for Heyawake {
             off: 0,
             verdict: Verdict::Open,
             stroke: 0,
+            cursor: Cursor::new(d.w, d.h),
         };
         game.recount();
         Ok(Session::boxed(game))
@@ -1064,6 +1067,7 @@ struct HeyGame {
     off: usize,
     verdict: Verdict,
     stroke: u8,
+    cursor: Cursor,
 }
 
 enum HeyMove {
@@ -1147,6 +1151,23 @@ impl HeyGame {
         count == total
     }
 
+    /// A press on cell `i`: the left button shades or clears it, the right one
+    /// sets or removes a dot.
+    fn click(&self, i: usize, button: Button) -> Act<HeyMove> {
+        let new = match button {
+            Button::Left => (self.st[i] != 1) as u8,
+            Button::Right => {
+                if self.st[i] == 2 {
+                    0
+                } else {
+                    2
+                }
+            }
+            Button::Middle => return Act::None,
+        };
+        Act::Move(HeyMove::Set(i as u32, new))
+    }
+
     fn paint(&self, x: f32, y: f32) -> Act<HeyMove> {
         match cell_at(x, y, self.w, self.h) {
             Some(i) if self.st[i] != self.stroke => Act::Move(HeyMove::Set(i as u32, self.stroke)),
@@ -1177,21 +1198,20 @@ impl Rules for HeyGame {
     fn input(&mut self, input: &Input) -> Act<HeyMove> {
         match *input {
             Input::Down { x, y, button } => {
-                let Some(i) = cell_at(x, y, self.w, self.h) else { return Act::None };
-                let here = self.st[i];
-                self.stroke = match button {
-                    Button::Left => (here != 1) as u8,
-                    Button::Right => {
-                        if here == 2 {
-                            0
-                        } else {
-                            2
-                        }
-                    }
-                    Button::Middle => return Act::None,
-                };
-                self.paint(x, y)
+                let cell = cell_at(x, y, self.w, self.h);
+                let hidden = self.cursor.pointer(cell);
+                let act = cell.map_or(Act::None, |i| self.click(i, button));
+                // A drag from here repeats what the press did.
+                if let Act::Move(HeyMove::Set(_, new)) = act {
+                    self.stroke = new;
+                }
+                act.or_redraw(hidden)
             }
+            Input::Key(code) => match self.cursor.key(code) {
+                Keyed::Press(i, button) => self.click(i, button),
+                Keyed::Moved => Act::Redraw,
+                Keyed::Nothing => Act::None,
+            },
             Input::Drag { x, y, button } if button != Button::Middle => self.paint(x, y),
             _ => Act::None,
         }
@@ -1333,6 +1353,7 @@ impl Rules for HeyGame {
             }
         }
         c.frame(t, w, h);
+        self.cursor.draw(v, t, c);
     }
 }
 
@@ -1340,6 +1361,8 @@ impl Rules for HeyGame {
 mod tests {
     use super::*;
     use crate::Input;
+    use crate::cursor::press_at;
+    use crate::key;
 
     fn sample(w: usize, h: usize, seed: &str) -> Decoded {
         let desc = crate::generate("heyawake", &format!("w={w},h={h}"), seed).unwrap();
@@ -1460,6 +1483,19 @@ mod tests {
                 assert_eq!(count_answers(&d, 2), 1, "{w}x{h} u{seed}");
             }
         }
+    }
+
+    #[test]
+    fn keys_alone_win() {
+        let desc = crate::generate("heyawake", "", "keys").unwrap();
+        let d = decode(&desc).unwrap();
+        let mut game = crate::load("heyawake", &desc).unwrap();
+        game.input(&Input::Key(key::RIGHT));
+        let mut at = 0;
+        for (i, &on) in d.sol.iter().enumerate() {
+            press_at(&mut *game, d.w, &mut at, i, if on { key::ENTER } else { 'x' as u32 });
+        }
+        assert!(game.solved(), "{}", game.status());
     }
 
     #[test]
