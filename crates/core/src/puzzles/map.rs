@@ -1,7 +1,7 @@
 //! Map Coloring: colour every region so that no two neighbours match.
 //!
 //! Unlike the classic four-colour version, the number of colours is a
-//! parameter (3 to 12), and everything here is linear in the size of the
+//! parameter (3 to 64), and everything here is linear in the size of the
 //! map so that maps of millions of cells generate and play smoothly.
 //!
 //! Generation:
@@ -20,19 +20,27 @@
 //! about six neighbours, so with more colours nearly everything would have
 //! to be given. From 5 colours up at most [`GIVEN_PERCENT`] of the regions
 //! are given and any proper colouring wins.
+//!
+//! The parameter is the number of colours on offer: the map can always be
+//! coloured with them, but need not use or require them all.
 
+use crate::draw::colour as colour_of;
 use crate::game::cell_at;
 use crate::{
-    Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, Tool,
-    View, Writer,
+    Act, Button, Canvas, Game, Input, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, Tool, View, Writer,
 };
 
 pub struct Map;
 
 const MAX_SIDE: usize = 3000;
+const MAX_COLOURS: usize = 64;
+/// Above this many colours some look alike, so coloured regions show numbers.
+const NUMBERED_ABOVE: usize = 12;
+/// The screen pixels a cell needs for a region's number to be read.
+const NUMBER_PIXELS: f32 = 14.0;
 /// Above this many regions the quadratic clue-pruning pass is skipped.
 const PRUNE_LIMIT: usize = 4000;
-/// The dot marking a given region; dark in both themes, as it sits on a palette colour.
+/// The dot marking a given region, and its number; dark in both themes, as they sit on a palette colour.
 const GIVEN_DOT: u32 = 0x1B1C1F;
 /// With 5 or more colours, the largest share of regions that may be given.
 const GIVEN_PERCENT: usize = 30;
@@ -41,7 +49,7 @@ static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 30),
     ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 20),
     ParamSpec::int("n", "Regions", 2, (MAX_SIDE * MAX_SIDE / 2) as i64, 40),
-    ParamSpec::int("c", "Colours", 3, 12, 4),
+    ParamSpec::int("c", "Colours", 3, MAX_COLOURS as i64, 4),
 ];
 
 impl Puzzle for Map {
@@ -55,10 +63,13 @@ impl Puzzle for Map {
         "Colour every region so that no two regions sharing a border have the same colour."
     }
     fn help(&self) -> &'static str {
-        "Pick a colour from the toolbar (or press 1-9), then click a region to paint it. \
+        "Pick a colour from the toolbar (press 1-9 for the first nine, [ and ] to step through all of them), \
+         then click a region to paint it. \
          Click it again, or right-click it, to clear it. Drag from a coloured region to copy its colour onto \
          the regions you pass; drag from an empty one to clear them. Dotted regions are given and cannot change. \
-         With 3 or 4 colours there is exactly one solution; with more, any proper colouring wins."
+         With 3 or 4 colours there is exactly one solution; with more, any proper colouring wins. \
+         The map can always be coloured with the colours offered, but need not use them all. \
+         With more than 12 colours a coloured region also shows its colour's number, if you zoom in enough."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
@@ -108,7 +119,7 @@ impl Puzzle for Map {
         let mut r = Reader::new(desc);
         let w = r.range(2, MAX_SIDE)?;
         let h = r.range(2, MAX_SIDE)?;
-        let c = r.range(3, 12)?;
+        let c = r.range(3, MAX_COLOURS)?;
         let n = r.range(1, w * h)?;
         let mut cells = Vec::with_capacity(w * h);
         while cells.len() < w * h {
@@ -254,11 +265,16 @@ fn find(parent: &mut [u32], mut r: u32) -> u32 {
     r
 }
 
+/// The set of all `c` colours, colour `k` being bit `k - 1`.
+fn all(c: usize) -> u64 {
+    u64::MAX >> (64 - c)
+}
+
 /// Colour the regions with `c` colours, merging regions where that is the
 /// only way. Returns the relabelled cells and each region's colour (1..=c).
 fn colour(w: usize, h: usize, mut cells: Vec<u32>, n: usize, c: usize, rng: &mut Rng) -> (Vec<u32>, Vec<u8>) {
     let adj = Adj::build(w, h, &cells, n);
-    let full: u64 = (1 << c) - 1;
+    let full = all(c);
     let mut parent: Vec<u32> = (0..n as u32).collect();
     let mut col = vec![0u8; n];
     // Neighbour lists of merged regions (raw ids; resolve through `find`).
@@ -295,7 +311,7 @@ fn colour(w: usize, h: usize, mut cells: Vec<u32>, n: usize, c: usize, rng: &mut
         scratch.sort_unstable();
         scratch.dedup();
         let mut used = 0u64;
-        let mut count = [0u32; 13];
+        let mut count = [0u32; MAX_COLOURS + 1];
         for &nb in &scratch {
             let k = col[nb as usize];
             if k != 0 {
@@ -368,7 +384,7 @@ fn colour(w: usize, h: usize, mut cells: Vec<u32>, n: usize, c: usize, rng: &mut
 
 /// Deduce colours from the clues by "only one colour left". Regions listed
 /// in `stack` are known; returns how many regions end up known.
-fn propagate(adj: &Adj, sol: &[u8], cand: &mut [u16], done: &mut [bool], stack: &mut Vec<u32>) -> usize {
+fn propagate(adj: &Adj, sol: &[u8], cand: &mut [u64], done: &mut [bool], stack: &mut Vec<u32>) -> usize {
     let mut known = 0;
     while let Some(r) = stack.pop() {
         let r = r as usize;
@@ -377,7 +393,7 @@ fn propagate(adj: &Adj, sol: &[u8], cand: &mut [u16], done: &mut [bool], stack: 
         }
         done[r] = true;
         known += 1;
-        let bit = 1u16 << (sol[r] - 1);
+        let bit = 1u64 << (sol[r] - 1);
         for &nb in adj.of(r) {
             let nb = nb as usize;
             if !done[nb] && cand[nb] & bit != 0 {
@@ -394,9 +410,8 @@ fn propagate(adj: &Adj, sol: &[u8], cand: &mut [u16], done: &mut [bool], stack: 
 /// Choose which regions are given, so that the rest follows by deduction.
 fn clues(adj: &Adj, sol: &[u8], c: usize, rng: &mut Rng) -> Vec<bool> {
     let n = sol.len();
-    let full: u16 = (1 << c) - 1;
     let mut clue = vec![false; n];
-    let mut cand = vec![full; n];
+    let mut cand = vec![all(c); n];
     let mut done = vec![false; n];
     let mut order: Vec<u32> = (0..n as u32).collect();
     rng.shuffle(&mut order);
@@ -432,7 +447,7 @@ fn clues(adj: &Adj, sol: &[u8], c: usize, rng: &mut Rng) -> Vec<bool> {
 /// (which also proves the solution unique).
 fn deducible(adj: &Adj, sol: &[u8], clue: &[bool], c: usize) -> bool {
     let n = sol.len();
-    let mut cand = vec![(1u16 << c) - 1; n];
+    let mut cand = vec![all(c); n];
     let mut done = vec![false; n];
     let mut stack: Vec<u32> = (0..n as u32).filter(|&r| clue[r as usize]).collect();
     propagate(adj, sol, &mut cand, &mut done, &mut stack) == n
@@ -566,7 +581,7 @@ impl MapGame {
     fn fill(&self, region: u32, t: &Theme) -> u32 {
         match self.col[region as usize] {
             0 => t.cell,
-            k => PALETTE[k as usize - 1],
+            k => colour_of(k as usize - 1),
         }
     }
 }
@@ -648,7 +663,7 @@ impl Rules for MapGame {
 
     fn tools(&self) -> Vec<Tool> {
         let mut tools: Vec<Tool> =
-            (0..self.c).map(|k| Tool { label: (k + 1).to_string(), color: Some(PALETTE[k]) }).collect();
+            (0..self.c).map(|k| Tool { label: (k + 1).to_string(), color: Some(colour_of(k)) }).collect();
         tools.push(Tool { label: "Erase".into(), color: None });
         tools
     }
@@ -722,12 +737,24 @@ impl Rules for MapGame {
             }
         }
         if s == 1 && v.scale >= 10.0 {
+            // Numbers, in the cell that also holds a given region's dot.
+            let numbered = self.c > NUMBERED_ABOVE && (c.shown.max(v.scale)) >= NUMBER_PIXELS;
             for y in y0..y1 {
                 for x in x0..x1 {
                     let i = y * w + x;
                     let r = self.cells[i] as usize;
-                    if self.clue[r] && self.rep[r] == i as u32 {
-                        c.disc(x as f32 + 0.5, y as f32 + 0.5, 0.15, GIVEN_DOT);
+                    if self.rep[r] != i as u32 {
+                        continue;
+                    }
+                    let (fx, fy) = (x as f32, y as f32);
+                    let number = if numbered { self.col[r] } else { 0 };
+                    if number != 0 {
+                        c.num(fx + 0.5, fy + 0.55, 0.62, GIVEN_DOT, number as u64);
+                    }
+                    if self.clue[r] {
+                        // Out of the number's way, in the corner.
+                        let (at, radius) = if number != 0 { (0.16, 0.1) } else { (0.5, 0.15) };
+                        c.disc(fx + at, fy + at, radius, GIVEN_DOT);
                     }
                 }
             }
@@ -739,7 +766,7 @@ impl Rules for MapGame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Play, Saved};
+    use crate::{PALETTE, Play, Saved};
 
     fn make(w: usize, h: usize, n: usize, c: usize, seed: u64) -> (Adj, Vec<u8>, Vec<bool>, usize) {
         let mut rng = Rng::new(seed);
@@ -752,7 +779,7 @@ mod tests {
 
     #[test]
     fn colourings_are_proper_and_clues_decide_them() {
-        for c in 3..=12 {
+        for c in (3..=12).chain([13, 33, 64]) {
             for seed in 0..6 {
                 let (adj, sol, clue, asked) = make(40, 30, 150, c, seed * 31 + c as u64);
                 assert!(sol.len() <= asked && sol.len() > asked / 2, "{} regions of {asked} left", sol.len());
@@ -774,6 +801,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_map_of_64_colours_is_won_by_replaying_it() {
+        let desc = crate::generate("map", "w=60,h=40,n=300,c=64", "seed").unwrap();
+        let mut play = Play::new("map", "w=60,h=40,n=300,c=64", "seed", &desc).unwrap();
+        let mut reader = Reader::new(&desc);
+        for _ in 0..3 {
+            reader.range(0, 100).unwrap();
+        }
+        let n = reader.range(1, 2400).unwrap();
+        // The solution and the given marks are the last byte of each region.
+        let sol = &desc[desc.len() - n..];
+        let mut cells = Vec::new();
+        while cells.len() < 2400 {
+            let id = reader.range(0, n - 1).unwrap();
+            let run = reader.range(1, 2400).unwrap();
+            cells.resize(cells.len() + run, id);
+        }
+        assert!(sol.iter().any(|s| s & 0x7F > 32), "no high colour in use");
+        let tools = play.game().tools();
+        assert_eq!(tools.len(), 65);
+        // Each region: choose its colour with the tool, then click one of its cells.
+        for (r, &s) in sol.iter().enumerate() {
+            if s & 0x80 != 0 {
+                continue;
+            }
+            let i = cells.iter().position(|&id| id == r).unwrap();
+            let (x, y) = ((i % 60) as f32 + 0.5, (i / 60) as f32 + 0.5);
+            play.set_tool(s as usize - 1);
+            play.input(&Input::Down { x, y, button: Button::Left });
+            play.input(&Input::Up { x, y, button: Button::Left });
+        }
+        assert!(play.game().solved());
+        let saved = play.save();
+        assert!(Saved::parse(&saved).unwrap().resume(&desc).unwrap().game().solved());
+        // With numbers when zoomed in, without them when not.
+        let texts = |scale: f32| {
+            let mut c = Canvas::default();
+            play.game().draw(&View { x0: 0.0, y0: 0.0, x1: 60.0, y1: 40.0, scale }, &Theme::LIGHT, &mut c);
+            c.text.len()
+        };
+        assert!(texts(20.0) >= n);
+        assert_eq!(texts(8.0), 0);
     }
 
     #[test]

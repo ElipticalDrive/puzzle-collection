@@ -23,6 +23,48 @@ pub const PALETTE: [u32; 12] = [
     0x9AA3AD,
 ];
 
+/// Colour `k` (from 0) of as many as a puzzle asks for: [`PALETTE`], then
+/// generated ones. Their hues step by the golden angle while saturation and
+/// lightness go round [`SHADES`], so colours next to each other in number
+/// differ; all are light enough for dark text on them. The first 64 are
+/// pairwise at least 11 apart (CIELAB, ΔE76).
+pub fn colour(k: usize) -> u32 {
+    if let Some(&own) = PALETTE.get(k) {
+        return own;
+    }
+    let hue = (197_000 + (k - PALETTE.len()) as u64 * 137_508) % 360_000;
+    let (saturation, mut lightness) = SHADES[(k - PALETTE.len()) % SHADES.len()];
+    loop {
+        let [r, g, b] = hsl(hue as u32, saturation, lightness);
+        // Perceived brightness, 0..=255000: blues need lifting.
+        if 299 * r + 587 * g + 114 * b >= 125_000 || lightness >= 1000 {
+            return r << 16 | g << 8 | b;
+        }
+        lightness += 10;
+    }
+}
+
+/// Saturation and lightness, in thousandths, of the generated colours.
+const SHADES: [(u32, u32); 5] = [(360, 350), (1000, 420), (590, 760), (530, 640), (660, 390)];
+
+/// Red, green and blue (0..=255) of a hue in thousandths of a degree with
+/// saturation and lightness in thousandths. In integers, so that every
+/// platform gets the same colour.
+fn hsl(hue: u32, saturation: u32, lightness: u32) -> [u32; 3] {
+    let chroma = (1000 - (2 * lightness).abs_diff(1000)) * saturation / 1000;
+    let x = chroma * (60_000 - (hue % 120_000).abs_diff(60_000)) / 60_000;
+    let rgb = match hue / 60_000 {
+        0 => [chroma, x, 0],
+        1 => [x, chroma, 0],
+        2 => [0, chroma, x],
+        3 => [0, x, chroma],
+        4 => [x, 0, chroma],
+        _ => [chroma, 0, x],
+    };
+    let low = lightness - chroma / 2;
+    rgb.map(|v| ((v + low) * 255 + 500) / 1000)
+}
+
 pub struct Theme {
     /// Page background, outside the board.
     pub bg: u32,
@@ -203,6 +245,59 @@ impl Canvas {
                     self.line(fx0 - e, y as f32, fx1 + e, y as f32, width, color);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linear(colour: u32) -> [f64; 3] {
+        [16, 8, 0].map(|shift| {
+            let v = (colour >> shift & 255) as f64 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        })
+    }
+
+    fn luminance(colour: u32) -> f64 {
+        let [r, g, b] = linear(colour);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn lab(colour: u32) -> [f64; 3] {
+        let [r, g, b] = linear(colour);
+        let f = |t: f64| if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 };
+        let x = f((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047);
+        let y = f(luminance(colour));
+        let z = f((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883);
+        [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+    }
+
+    #[test]
+    fn the_first_twelve_colours_are_the_palette() {
+        let old = [
+            0xE5564B, 0x4A8FE0, 0x5DB761, 0xF0C53E, 0x9D62C4, 0xF08B3A, 0x3EC1C1, 0xE884B8, 0x8E6F52, 0xA9D650,
+            0x5C6FDD, 0x9AA3AD,
+        ];
+        assert_eq!(std::array::from_fn(colour), old);
+    }
+
+    #[test]
+    fn sixty_four_colours_are_apart_and_take_dark_text() {
+        let labs: Vec<[f64; 3]> = (0..64).map(|k| lab(colour(k))).collect();
+        let mut closest = f64::MAX;
+        for i in 0..64 {
+            for j in 0..i {
+                let d: f64 = (0..3).map(|a| (labs[i][a] - labs[j][a]).powi(2)).sum();
+                closest = closest.min(d.sqrt());
+            }
+        }
+        println!("closest two of 64 colours: {closest:.2}");
+        assert!(closest >= 11.0, "{closest}");
+        for k in 12..64 {
+            let contrast = (luminance(colour(k)) + 0.05) / (luminance(0x1B1C1F) + 0.05);
+            assert!(contrast >= 4.0, "colour {k}: {contrast}");
         }
     }
 }

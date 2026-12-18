@@ -10,7 +10,7 @@ rather than stored. It shares no code with it. What is different here:
 - **Size is a parameter, not a limit.** Every puzzle's moves cost time in
   proportion to what they change, and drawing costs in proportion to the
   screen, never to the board.
-- **More knobs.** Map Coloring takes 3 to 12 colours, Sudoku any box shape,
+- **More knobs.** Map Coloring takes 3 to 64 colours, Sudoku any box shape,
   and so on.
 - **The browser does the work.** The engine is Rust compiled to WebAssembly;
   generation runs in a worker thread on the player's machine. The server is
