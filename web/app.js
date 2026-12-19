@@ -586,15 +586,17 @@ function randomSeed() {
 // ------------------------------------------------------------------ games
 
 function hashFor(game) {
-  return `#${game.puzzle.id}/${game.params}/${encodeURIComponent(game.seed)}`;
+  // `made`: parameters over a cap that the board was generated from, where `params` shows the capped ones.
+  const made = game.made ? `/${game.made}` : '';
+  return `#${game.puzzle.id}/${game.params}/${encodeURIComponent(game.seed)}${made}`;
 }
 
 function parseHash(hash = location.hash) {
-  const [id, params, seed] = hash.replace(/^#/, '').split('/');
+  const [id, params, seed, made] = hash.replace(/^#/, '').split('/');
   const plain = (part) => {
     try { return part ? decodeURIComponent(part) : null; } catch { return part; }
   };
-  return { id: id || null, params: plain(params), seed: plain(seed) };
+  return { id: id || null, params: plain(params), seed: plain(seed), made: plain(made) };
 }
 
 /** The address names the game on screen, also after a failed or cancelled attempt at another. */
@@ -617,9 +619,10 @@ let starts = 0;
  * Show a game: the saved one of its kind if that is what is asked for (no seed, or the same puzzle),
  * unless `fresh`; else a new one. Missing params fall back to the last used, or on a first visit to the
  * first preset; missing seed to a random one.
+ * `made` is an address's fourth part (see `hashFor`); it counts only if it is shown as `params` are.
  * Returns null when the game is on screen, otherwise the error.
  */
-async function start(id, params, seed, fresh = false) {
+async function start(id, params, seed, fresh = false, made = null) {
   const turn = ++starts;
   cancelGeneration();
   const puzzle = catalog.find((p) => p.id === id) || catalog[0];
@@ -631,14 +634,17 @@ async function start(id, params, seed, fresh = false) {
     canonical = firstParams(puzzle);
   }
   const game = { puzzle, params: canonical, seed: seed || randomSeed() };
+  try {
+    if (made && seed && made !== canonical && engine.normalize(puzzle.id, made) === canonical) game.made = made;
+  } catch { /* not parameters: the address's other parts stand */ }
 
   if (!fresh) {
     saveNow();
     const record = await latest(puzzle.id);
     if (turn !== starts) return new Cancelled();
     const info = record && infoOf(record);
-    if (info && (params === null ? !seed : info.params === canonical && info.seed === seed)) {
-      const saved = { puzzle, params: info.params, seed: info.seed };
+    if (info && (params === null ? !seed : info.params === canonical && info.seed === seed && madeAs(info, game.made))) {
+      const saved = gameOf(puzzle, info);
       const failure = await show(saved, record);
       if (!failure || failure instanceof Cancelled) return failure;
       // The save is of no use: the same puzzle from its beginning if it was named, else a new one.
@@ -651,6 +657,17 @@ async function start(id, params, seed, fresh = false) {
     showStatus(`Could not create this puzzle: ${failure.message}`, 'error');
   }
   return failure;
+}
+
+/** The game a save is of. */
+function gameOf(puzzle, { params, seed, made }) {
+  return { puzzle, params, seed, made: made === params ? undefined : made };
+}
+
+/** Whether a save's board is from `made`, if an address names it. A save may have added defaults to it. */
+function madeAs(info, made) {
+  const saved = valuesOf(info.made);
+  return !made || Object.entries(valuesOf(made)).every(([key, value]) => saved[key] === value);
 }
 
 /** What a record's save is of, or null if the save is bad. */
@@ -673,11 +690,11 @@ async function show(game, record) {
   let desc;
   try {
     // A save's board is made from its own parameters, which may be over a cap shown lower.
-    desc = record?.desc ?? await generate(puzzle.id, record ? engine.saveInfo(record.save).made : game.params, game.seed);
+    desc = record?.desc ?? await generate(puzzle.id, record ? engine.saveInfo(record.save).made : game.made ?? game.params, game.seed);
     // The game on screen could be played until now.
     saveNow();
     if (record) engine.resume(record.save, desc);
-    else engine.load(puzzle.id, game.params, game.seed, desc);
+    else engine.load(puzzle.id, game.made ?? game.params, game.seed, desc);
     tileView.reset();
   } catch (err) {
     if (record && err instanceof WebAssembly.RuntimeError) {
@@ -782,7 +799,8 @@ function saveLeaving() {
   keepPending();
 }
 
-const isGame = (info, game) => info?.params === game.params && info.seed === game.seed;
+const isGame = (info, game) =>
+  info?.params === game.params && info.seed === game.seed && madeAs(info, game.made ?? game.params);
 
 /** A word in the status line, until the board is touched. */
 let tabNote = null;
@@ -818,7 +836,7 @@ async function takeNewer() {
       if (game.desc) ours.desc = game.desc;
       if (!await putSave(aside(ours, 'tab'))) return;
     }
-    const next = { puzzle, params: info.params, seed: info.seed };
+    const next = gameOf(puzzle, info);
     if (await show(next, same ? { ...record, view: cameraNow() } : record)) return;
     markUnfinished(puzzle.id, !info.solved);
     tabNote = { game: next, journal: engine.journalLen(), text: 'Updated: this puzzle was played in another tab' };
@@ -2277,10 +2295,10 @@ function themeChanged() {
 }
 
 window.addEventListener('hashchange', () => {
-  const { id, params, seed } = parseHash();
+  const { id, params, seed, made } = parseHash();
   if (current && location.hash === hashFor(current)) return;
   closeMenu();
-  start(id, params, seed);
+  start(id, params, seed, false, made);
 });
 
 $('records-button').addEventListener('click', () => records.toggle());
@@ -2404,8 +2422,8 @@ async function boot() {
   initUpdate(() => !pending);
   const marks = unfinished().then((ids) => ids.forEach((id) => markUnfinished(id, true)));
   // Without an address: the game last on screen.
-  const { id, params, seed } = location.hash.length > 1 ? parseHash() : parseHash(store.get('efpc.last') ?? '');
-  await start(id, params, seed);
+  const { id, params, seed, made } = location.hash.length > 1 ? parseHash() : parseHash(store.get('efpc.last') ?? '');
+  await start(id, params, seed, false, made);
   const pictures = beginIcons(false);
 
   // For looking at the page without a hand on it (scripts/shot.py --query).

@@ -1404,7 +1404,32 @@ async def raw_save(board):
     await board.page.until("!document.getElementById('undo').disabled && location.hash.includes('n=50,')",
                            "the save resumed, its count shown as capped")
     await board.shot("f-caps-raw-save")
-    return "a save without a description from parameters over a cap: resumed with its move, the cap shown"
+    page = board.page
+    await board.button("undo")
+    start = await board.picture()
+    await page.js("navigator.clipboard.writeText = (text) => { window.copied = text; return Promise.resolve(); }")
+    await board.button("share")
+    link = await page.js("window.copied")
+    check(link and link.endswith("n=500,c=4,m=1"), f"the link names what the board was made from: {link}")
+    # A page that has no save of the puzzle: another kind is shown while its record is removed.
+    await board.open("lights", "w=5,h=5", "elsewhere")
+    await page.js("""new Promise((done) => { indexedDB.open('efpc').onsuccess = (e) => {
+        const change = e.target.result.transaction('games', 'readwrite');
+        change.objectStore('games').delete('map');
+        change.oncomplete = () => done(true);
+    }; })""")
+    await page.js(f"location.hash = {json.dumps(link[link.index('#'):])}")
+    await page.until("document.getElementById('name').textContent === 'Map Coloring'"
+                     " && document.getElementById('busy').hidden && location.hash.includes('n=50,')", "the link opened")
+    await page.until("document.getElementById('share').textContent === 'Copy link'", "the button's label back")
+    await board.shot("h-caps-link")
+    check(await board.picture() == start, "the link opens another board than the save it was copied from")
+    # A move saves it, with what it was made from; the reload resumes it.
+    await board.button("solve")
+    solved = await board.picture()
+    await board.reload()
+    check(await board.picture() == solved, "the link's board, solved, after a reload")
+    return "a save without a description from parameters over a cap: resumed with its move, the cap shown, its link opens it"
 
 
 # The record of Lights Off as the database holds it, or null.
