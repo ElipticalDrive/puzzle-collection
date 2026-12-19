@@ -14,8 +14,9 @@
 //!
 //! The generator cuts the board up, writes a side length into every cell
 //! (fewer into squares), mends the places where even that leaves a choice (two dominoes side by side
-//! could lie either way), and then takes numbers away in batches. Where the
-//! solver gets stuck, numbers of the batch are put back. So the board is always
+//! could lie either way), and then takes numbers away in batches, solving the
+//! board once after each. Where the solver gets stuck, numbers are put back
+//! ([`thin`]). So the board is always
 //! one the solver finishes, which proves the answer unique.
 //!
 //! The play is Shikaku's ([`Rects`]).
@@ -35,8 +36,15 @@ const LARGE: usize = 20;
 const LOOK: u32 = 6;
 /// How many rectangles are placed to see where a supposed one leads.
 const FOLLOW: usize = 30;
-/// In how many batches the numbers are taken away.
+/// The side of the blocks of cells whose last change is remembered.
+const BLOCK: usize = 4;
+/// In how many batches the numbers are taken away on the largest board; on a
+/// smaller one in more, as there is time for it and it takes more away.
 const BATCHES: usize = 60;
+/// After how many batches without success everything taken since is put back
+/// where the solver is stuck, and after how many at the end everything.
+const WAIT: usize = 2;
+const LAST: usize = 6;
 /// How often a fully numbered board is mended before another is cut.
 const MENDS: usize = 300;
 
@@ -90,8 +98,8 @@ impl Puzzle for SideLengths {
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, diff) = (p.usize("w"), p.usize("h"), p.get("diff"));
         // A board should need what its level is named for; a small one may
-        // take some tries, and the smallest may have none that does.
-        let mut tries = if diff > EASY { (20_000 / (w * h)).min(400) } else { 0 };
+        // take some tries (of 4x4, one in 250 needs the hard level).
+        let mut tries = if diff > EASY { 200_000 / (w * h) } else { 0 };
         let made = loop {
             let made = make(w, h, diff, rng);
             if tries == 0 || !unsettled(w, h, diff - 1, &made.pieces, &made.num).is_empty() {
@@ -384,12 +392,22 @@ fn as_high(w: usize, h: usize, num: &[u8], i: usize, out: &mut Vec<Piece>) {
     }
 }
 
+/// What a supposition came to that showed nothing wrong.
+#[derive(Clone, Copy, Default)]
+struct Tried {
+    /// When it was made, 0 for never.
+    at: u32,
+    /// The blocks it looked at: the first column and row, and the last ones.
+    blocks: [u8; 4],
+}
+
 /// What a player can conclude, on lists of the rectangles still possible.
 struct Solver {
     w: usize,
     rects: Vec<Piece>,
-    /// The rectangles over cell `i` are `over[from[i]..from[i + 1]]`.
+    /// The rectangles over cell `i` are `over[from[i]..to[i]]`.
     from: Vec<u32>,
+    to: Vec<u32>,
     over: Vec<u32>,
     alive: Vec<bool>,
     placed: Vec<bool>,
@@ -403,6 +421,13 @@ struct Solver {
     supposing: bool,
     gone: Vec<u32>,
     put: Vec<u32>,
+    /// The first column and row looked at since, and the last ones.
+    seen: [u32; 4],
+    /// What came of supposing each rectangle (only at the hard level), how many
+    /// rectangles are ruled out for good, and at which count each block changed.
+    tried: Vec<Tried>,
+    clock: u32,
+    blocks: Vec<u32>,
     /// A cell has no rectangle left.
     stuck: bool,
 }
@@ -428,9 +453,12 @@ impl Solver {
                 next[i] += 1;
             }
         }
+        let to = from[1..].to_vec();
+        from.pop();
         Solver {
             w,
             from,
+            to,
             over,
             alive: vec![true; rects.len()],
             placed: vec![false; rects.len()],
@@ -440,6 +468,10 @@ impl Solver {
             supposing: false,
             gone: Vec::new(),
             put: Vec::new(),
+            seen: [0; 4],
+            tried: Vec::new(),
+            clock: 1,
+            blocks: vec![1; w.div_ceil(BLOCK) * h.div_ceil(BLOCK)],
             stuck: left.contains(&0),
             left,
             rects,
@@ -451,7 +483,7 @@ impl Solver {
     }
 
     fn live(&self, cell: usize) -> impl Iterator<Item = u32> + '_ {
-        let all = self.from[cell] as usize..self.from[cell + 1] as usize;
+        let all = self.from[cell] as usize..self.to[cell] as usize;
         self.over[all].iter().copied().filter(|&c| self.alive[c as usize])
     }
 
@@ -459,8 +491,19 @@ impl Solver {
         if !std::mem::replace(&mut self.alive[c as usize], false) {
             return;
         }
+        let r = self.rects[c as usize];
         if self.supposing {
             self.gone.push(c);
+            let [x0, y0, x1, y1] = self.seen;
+            self.seen = [x0.min(r.x), y0.min(r.y), x1.max(r.x + r.w - 1), y1.max(r.y + r.h - 1)];
+        } else {
+            self.clock += 1;
+            let wide = self.w.div_ceil(BLOCK);
+            for y in r.y as usize / BLOCK..=(r.y + r.h - 1) as usize / BLOCK {
+                for x in r.x as usize / BLOCK..=(r.x + r.w - 1) as usize / BLOCK {
+                    self.blocks[y * wide + x] = self.clock;
+                }
+            }
         }
         for i in self.cells(c) {
             tick(1);
@@ -484,7 +527,11 @@ impl Solver {
             self.put.push(c);
         }
         for i in self.cells(c) {
-            for k in self.from[i]..self.from[i + 1] {
+            for k in self.from[i]..self.to[i] {
+                // What is supposed is refuted: the rest need not be known.
+                if self.supposing && self.stuck {
+                    return;
+                }
                 tick(1);
                 let d = self.over[k as usize];
                 if d != c {
@@ -509,18 +556,43 @@ impl Solver {
         }
     }
 
+    /// Forget the rectangles ruled out for good over a cell, if they are many.
+    fn tidy(&mut self, cell: usize) {
+        let (from, to) = (self.from[cell], self.to[cell]);
+        if to - from <= 2 * self.left[cell] {
+            return;
+        }
+        let mut end = from;
+        for k in from..to {
+            let c = self.over[k as usize];
+            if self.alive[c as usize] {
+                self.over[end as usize] = c;
+                end += 1;
+            }
+        }
+        self.to[cell] = end;
+    }
+
     /// Rule out the rectangles that are in the way of every one left for this cell.
     fn look(&mut self, cell: usize) {
         if !(2..=LOOK).contains(&self.left[cell]) {
             return;
         }
-        let here: Vec<u32> = self.live(cell).collect();
+        let mut here: Vec<u32> = self.live(cell).collect();
+        // Those in the way of all are in the way of the smallest.
+        let least = (0..here.len()).min_by_key(|&k| self.rects[here[k] as usize].area()).unwrap();
+        here.swap(0, least);
+        let first = self.rects[here[0] as usize];
         let mut out = Vec::new();
-        for i in self.cells(here[0]) {
+        for i in first.cells(self.w) {
+            self.tidy(i);
+            let (x, y) = ((i % self.w) as u32, (i / self.w) as u32);
             for d in self.live(i) {
                 tick(1);
                 let r = self.rects[d as usize];
-                if !here.contains(&d) && here[1..].iter().all(|&c| r.meets(&self.rects[c as usize])) {
+                // Each is looked at once, in the first cell it shares.
+                let once = r.x.max(first.x) == x && r.y.max(first.y) == y;
+                if once && here[1..].iter().all(|&c| r.meets(&self.rects[c as usize])) && !here.contains(&d) {
                     out.push(d);
                 }
             }
@@ -533,6 +605,8 @@ impl Solver {
     /// Suppose a rectangle and place what follows; rule it out if a cell then
     /// has none left.
     fn suppose(&mut self, c: u32) -> bool {
+        let r = self.rects[c as usize];
+        self.seen = [r.x, r.y, r.x + r.w - 1, r.y + r.h - 1];
         self.supposing = true;
         self.place(c);
         self.singles(FOLLOW);
@@ -551,30 +625,52 @@ impl Solver {
         self.supposing = false;
         if wrong {
             self.rule_out(c);
+        } else {
+            let blocks = self.seen.map(|at| (at as usize / BLOCK) as u8);
+            self.tried[c as usize] = Tried { at: self.clock, blocks };
         }
         wrong
     }
 
-    /// Conclude all that `level` allows.
-    fn solve(&mut self, level: i64) {
+    /// Whether supposing this rectangle again would go as it did: nothing it
+    /// looked at has changed.
+    fn same(&self, c: u32) -> bool {
+        let Tried { at, blocks } = self.tried[c as usize];
+        let [x0, y0, x1, y1] = blocks.map(usize::from);
+        let wide = self.w.div_ceil(BLOCK);
+        at > 0 && (y0..=y1).all(|y| self.blocks[y * wide + x0..=y * wide + x1].iter().all(|&b| b <= at))
+    }
+
+    /// Conclude all there is without supposing.
+    fn plain(&mut self, level: i64) {
         loop {
             self.singles(usize::MAX);
             if level == EASY || self.stuck {
                 return;
             }
-            if let Some(i) = self.changed.pop() {
-                self.waits[i as usize] = false;
-                self.look(i as usize);
-                continue;
-            }
-            if level < HARD {
-                return;
-            }
+            let Some(i) = self.changed.pop() else { return };
+            self.waits[i as usize] = false;
+            self.look(i as usize);
+        }
+    }
+
+    /// Conclude all that `level` allows.
+    fn solve(&mut self, level: i64) {
+        self.plain(level);
+        if level < HARD {
+            return;
+        }
+        self.tried = vec![Tried::default(); self.rects.len()];
+        loop {
             let mut any = false;
-            for c in 0..self.rects.len() {
-                if self.alive[c] && !self.placed[c] && self.suppose(c as u32) {
+            for c in 0..self.rects.len() as u32 {
+                if self.stuck {
+                    return;
+                }
+                let open = self.alive[c as usize] && !self.placed[c as usize];
+                if open && !self.same(c) && self.suppose(c) {
                     any = true;
-                    self.singles(usize::MAX);
+                    self.plain(level);
                 }
             }
             if !any {
@@ -720,7 +816,12 @@ fn recut(w: usize, h: usize, pieces: &mut Vec<Piece>, open: &[u32], rng: &mut Rn
     again
 }
 
-/// Take numbers away as long as the solver still finishes and every piece keeps one.
+/// Take numbers away as long as the solver still finishes and every piece keeps
+/// one.
+///
+/// The whole board is solved once a batch, and each part of it goes at its own
+/// pace: where the solver got stuck, numbers are put back, and none is taken
+/// until it is through there again.
 fn thin(w: usize, h: usize, level: i64, made: &mut Made, rng: &mut Rng) {
     let Made { pieces, num } = made;
     let mut owner = vec![0u32; w * h];
@@ -728,43 +829,111 @@ fn thin(w: usize, h: usize, level: i64, made: &mut Made, rng: &mut Rng) {
     for (k, p) in pieces.iter().enumerate() {
         p.cells(w).for_each(|i| owner[i] = k as u32);
     }
-    let mut order: Vec<u32> = (0..(w * h) as u32).collect();
+    // The numbers taken from each piece, in order, with the batch.
+    let mut taken: Vec<Vec<(usize, u32, u8)>> = vec![Vec::new(); pieces.len()];
+    let mut order: Vec<u32> = (0..(w * h) as u32).filter(|&i| num[i as usize] > 0).collect();
     rng.shuffle(&mut order);
-    let size = (w * h).div_ceil(BATCHES);
-    for batch in order.chunks(size) {
-        let mut out: Vec<(usize, u8)> = Vec::new();
-        for &i in batch {
-            let i = i as usize;
-            if num[i] > 0 && kept[owner[i] as usize] > 1 {
-                kept[owner[i] as usize] -= 1;
-                out.push((i, std::mem::take(&mut num[i])));
+    let scale = (MAX_SIDE as f32 / ((w * h) as f32).sqrt()).max(1.0);
+    let size = order.len().div_ceil((BATCHES as f32 * scale) as usize);
+    // The batch since which the solver is stuck in a piece.
+    let mut since = vec![usize::MAX; pieces.len()];
+    // The batches since the last whole one.
+    let mut rest = 0;
+    for batch in 0.. {
+        let mut tried = 0;
+        let mut later = Vec::new();
+        while tried < size {
+            let Some(i) = order.pop() else { break };
+            let k = owner[i as usize] as usize;
+            if since[k] < batch {
+                later.push(i);
+            } else if kept[k] > 1 {
+                kept[k] -= 1;
+                taken[k].push((batch, i, std::mem::take(&mut num[i as usize])));
+                tried += 1;
             }
         }
-        while !out.is_empty() {
-            let open = unsettled(w, h, level, pieces, num);
-            if open.is_empty() {
-                break;
+        rest = if tried < size { rest + 1 } else { 0 };
+        // They wait for their turn after the others.
+        order.splice(0..0, later);
+        let open = unsettled(w, h, level, pieces, num);
+        if open.is_empty() && order.is_empty() {
+            return;
+        }
+        let before = std::mem::replace(&mut since, vec![usize::MAX; pieces.len()]);
+        open.iter().for_each(|&k| since[k as usize] = before[k as usize].min(batch));
+        let mut lost = false;
+        // Put back the last number of a piece if it was taken in `from` or later.
+        let mut back = |k: u32, from: usize| {
+            let last = taken[k as usize].pop_if(|t| t.0 >= from);
+            if let Some((_, i, n)) = last {
+                num[i as usize] = n;
+                kept[k as usize] += 1;
             }
-            // Put back one of each piece it is stuck in, or all if none is there.
-            let before = out.len();
-            let mut last = u32::MAX;
-            out.sort_unstable_by_key(|&(i, _)| owner[i]);
-            let mut back = |i: usize, n: u8, any: bool| {
-                let k = owner[i];
-                let here = any || (k != last && open.binary_search(&k).is_ok());
-                if here {
-                    last = k;
-                    num[i] = n;
-                    kept[k as usize] += 1;
-                }
-                here
+            last.is_some()
+        };
+        // The fault is in what was taken since the solver was last through
+        // here: from the pieces themselves that lie together, or else from one
+        // beside them, or else it was taken before.
+        for group in groups(w, h, pieces, &owner, &since) {
+            let beside = |k: u32| {
+                let p = pieces[k as usize];
+                let xs = p.x.saturating_sub(1)..(p.x + p.w + 1).min(w as u32);
+                let ys = p.y.saturating_sub(1)..(p.y + p.h + 1).min(h as u32);
+                ys.flat_map(move |y| xs.clone().map(move |x| y as usize * w + x as usize))
             };
-            out.retain(|&(i, n)| !back(i, n, false));
-            if out.len() == before {
-                out.retain(|&(i, n)| !back(i, n, true));
+            let from = |k: u32| since[k as usize];
+            let mut any = false;
+            for &k in &group {
+                any |= back(k, from(k));
+                // Where that was not enough, all that was taken here and around
+                // since it was settled, and at last what was taken before.
+                let waited = batch - since[k as usize];
+                if waited >= WAIT {
+                    let from = if waited >= LAST && rest >= LAST { 0 } else { from(k) };
+                    while back(k, from) {
+                        any = true;
+                    }
+                    beside(k).for_each(|i| any |= back(owner[i], from));
+                }
             }
+            any = any || group.iter().any(|&k| beside(k).any(|i| back(owner[i], from(k))));
+            any = any || group.iter().any(|&k| beside(k).any(|i| back(owner[i], 0)));
+            lost |= !any;
+        }
+        if lost {
+            (0..pieces.len() as u32).for_each(|k| while back(k, 0) {});
         }
     }
+}
+
+/// The pieces the solver is stuck in, those that touch together.
+fn groups(w: usize, h: usize, pieces: &[Piece], owner: &[u32], since: &[usize]) -> Vec<Vec<u32>> {
+    let mut seen: Vec<bool> = since.iter().map(|&s| s == usize::MAX).collect();
+    let mut out = Vec::new();
+    for k in 0..pieces.len() {
+        if std::mem::replace(&mut seen[k], true) {
+            continue;
+        }
+        let mut group = vec![k as u32];
+        let mut at = 0;
+        while let Some(&k) = group.get(at) {
+            at += 1;
+            for i in pieces[k as usize].cells(w) {
+                tick(1);
+                let (x, y) = (i % w, i / w);
+                let near =
+                    [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < h, i + w)];
+                for (_, j) in near.into_iter().filter(|n| n.0) {
+                    if !std::mem::replace(&mut seen[owner[j] as usize], true) {
+                        group.push(owner[j]);
+                    }
+                }
+            }
+        }
+        out.push(group);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -862,7 +1031,8 @@ mod tests {
 
     #[test]
     fn levels_need_what_they_say() {
-        for (side, seed) in [6, 7, 8, 10, 15, 20].into_iter().flat_map(|side| [(side, 0), (side, 1), (side, 2)]) {
+        let sides = [(4, 12), (5, 8), (6, 8), (7, 3), (8, 3), (10, 3), (15, 3), (20, 3)];
+        for (side, seed) in sides.into_iter().flat_map(|(side, seeds)| (0..seeds).map(move |seed| (side, seed))) {
             for (level, diff) in LEVELS.into_iter().enumerate() {
                 let (w, h, made) = parsed(&format!("w={side},h={side},diff={diff}"), &format!("level{seed}"));
                 let solved = |level: usize| unsettled(w, h, level as i64, &made.pieces, &made.num).is_empty();
@@ -876,6 +1046,8 @@ mod tests {
     fn generating_grows_with_the_board() {
         let (_, work) = counted(|| generate("sidelengths", "w=100,h=100,diff=easy", "work").unwrap());
         within(work, 9000, 100 * 100);
+        let (_, work) = counted(|| generate("sidelengths", "w=60,h=60,diff=hard", "work").unwrap());
+        within(work, 100_000, 60 * 60);
     }
 
     fn drag(game: &mut dyn Game, p: &Piece, button: Button) {
@@ -979,7 +1151,7 @@ mod tests {
     #[test]
     #[ignore]
     fn what_boards_are_like() {
-        for (w, h) in [(4, 4), (5, 5), (7, 7), (10, 10), (15, 15), (30, 30), (100, 100)] {
+        for (w, h) in [(4, 4), (5, 5), (6, 6), (7, 7), (10, 10), (15, 15), (30, 30), (100, 100)] {
             for (level, name) in LEVELS.into_iter().enumerate() {
                 let n = (4_000 / (w * h)).clamp(1, 20);
                 let (mut pieces, mut clues, mut rects, mut easier) = (0, 0, 0, 0);

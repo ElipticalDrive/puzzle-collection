@@ -261,21 +261,27 @@ under Linux. Loading the engine is not counted.
 | Longest Run | 948x948, hard (the cap) | 19.3 s | 14.9 s | 1.29 |
 | Suguru | 1000x1000, k=9 | 16.6 s | 11.4 s | 1.45 |
 | Arrow Path | 2000x8 | 13.5 s | 9.5 s | 1.42 |
+| Side Lengths | 300x300, hard | 13.3 s | 10.0 s | 1.33 |
 | Tapa | 600x600, normal | 10.3 s | 7.7 s | 1.34 |
 | Ripple Effect | 1000x500, k=9 | 10.2 s | 7.9 s | 1.30 |
 | Longest Run | 1000x1000, normal | 6.5 s | 5.1 s | 1.27 |
 | Nurikabe | 2000x2000 | 6.3 s | 5.4 s | 1.15 |
+| Side Lengths | 100x100, hard | 3.3 s | 2.5 s | 1.31 |
 | Tapa | 300x300, hard | 3.2 s | 2.4 s | 1.32 |
 | Beam Sums | 1000x1000, hard | 3.1 s | 2.3 s | 1.35 |
+| Side Lengths | 300x300, normal | 2.9 s | 2.5 s | 1.16 |
 | Beam Sums | 1000x1000, normal | 2.8 s | 2.1 s | 1.32 |
+| Side Lengths | 300x300, easy | 2.7 s | 2.2 s | 1.20 |
 | Tapa | 300x300, normal (largest preset) | 2.0 s | 1.6 s | 1.22 |
 | Longest Run | 100x100, hard | 1.9 s | 1.6 s | 1.20 |
 | Longest Run | 100x100, normal | 1.3 s | 1.0 s | 1.26 |
 | Beam Sums | 1000x1000, easy (largest preset) | 0.92 s | 0.66 s | 1.40 |
 | Beam Sums | 100x100, normal | 0.81 s | 0.63 s | 1.28 |
+| Side Lengths | 100x100, normal | 0.73 s | 0.65 s | 1.14 |
 | Tapa | 100x100, hard | 0.71 s | 0.54 s | 1.31 |
 | Longest Run | 1000x1000, easy (largest preset) | 0.66 s | 0.52 s | 1.26 |
 | Beam Sums | 100x100, hard | 0.58 s | 0.44 s | 1.30 |
+| Side Lengths | 100x100, easy (largest preset) | 0.54 s | 0.42 s | 1.27 |
 | Tapa | 100x100, normal | 0.41 s | 0.32 s | 1.28 |
 | Hashiwokakero | 2000x2000, max=4, islands=40 | 0.39 s | 0.22 s | 1.80 |
 | Beam Sums | 100x100, easy | 0.37 s | 0.27 s | 1.35 |
@@ -290,4 +296,5 @@ For limits: WebAssembly costs 15 to 45% more than native on the slow boards. No
 maximum measured passes 30 s. Longest Run hard is capped at 900,000 cells (948x948
 for a square), where it stays under 20 s; 1000x1000 took 21 s before the cap,
 and 41 s before its solver was made faster. Its rows were measured again after
-that.
+that. Side Lengths hard needs no cap: 300x300, its largest size, stays under 20 s
+since its numbers are taken away with one solve of the board a batch.
