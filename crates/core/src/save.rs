@@ -89,6 +89,10 @@ const TOOK_OLD_KEYS: [&str; 26] = [
 const RELEASE_DRAGS: [&str; 3] = ["map", "masyu", "untangle"];
 pub(crate) const NEW_DRAGS: u32 = 0x11_0000;
 pub(crate) const OLD_DRAGS: u32 = 0x11_0001;
+/// The same for Masyu's strokes, which since go round by the next row when the pointer
+/// dips towards it: a key of its own, after [`NEW_DRAGS`], as journals with that one
+/// alone were written before.
+pub(crate) const NEW_BUMPS: u32 = 0x11_0002;
 
 const DOWN: u8 = 8;
 const DRAG: u8 = 12;
@@ -208,6 +212,9 @@ impl Play {
         if matches!(input, Input::Down { .. }) && !self.replaying && RELEASE_DRAGS.contains(&self.id.as_str()) {
             // The game takes it once; only then is it written.
             self.input(&Input::Key(NEW_DRAGS));
+            if self.id == "masyu" {
+                self.input(&Input::Key(NEW_BUMPS));
+            }
         }
         let exact = match *input {
             Input::Key(code) => {
@@ -554,9 +561,9 @@ mod tests {
         }
     }
 
-    /// Saves written when undo was a stack (Masyu's: when a click drew a line): the save in hex, then the status
-    /// line, the moves applied and how many undos and redos there were. They
-    /// hold drags, undos amid a drag, moves after an undo, a restart and a solve.
+    /// Saves written when undo was a stack (Masyu's: when a click drew a line, and when
+    /// a dip was no bump): the save in hex, then the status line, the moves applied and
+    /// how many undos and redos there were. They hold drags, undos amid a drag, moves after an undo, a restart and a solve.
     #[test]
     fn saves_from_before_the_tree_play_as_they_did() {
         for line in include_str!("../tests/old_saves.txt").lines() {
@@ -577,6 +584,32 @@ mod tests {
                 saved.id
             );
         }
+    }
+
+    /// The status line does not tell a bump from a straight line; the picture does.
+    #[test]
+    fn dips_in_a_masyu_save_from_before_bumps_stay_straight() {
+        let line = include_str!("../tests/old_saves.txt").lines().last().unwrap();
+        let hex = line.split('\t').next().unwrap();
+        let save: Vec<u8> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let saved = Saved::parse(&save).unwrap();
+        assert_eq!((saved.id, saved.seed), ("masyu", "dips"));
+        let desc = generate(saved.id, saved.params, saved.seed).unwrap();
+        let picture = |play: &Play| {
+            let mut c = crate::Canvas::default();
+            let view = crate::View { x0: 0.0, y0: 0.0, x1: 8.0, y1: 8.0, scale: 40.0 };
+            play.game().draw(&view, &crate::Theme::LIGHT, &mut c);
+            c.cmds
+        };
+        let mut straight = Play::new(saved.id, saved.params, saved.seed, &desc).unwrap();
+        let button = Button::Left;
+        for [from, to] in [[(0.5, 0.5), (2.5, 0.5)], [(4.5, 6.5), (4.5, 4.5)], [(6.5, 3.5), (5.5, 3.5)]] {
+            straight.input(&Input::Down { x: from.0, y: from.1, button });
+            straight.input(&Input::Drag { x: to.0, y: to.1, button });
+            straight.input(&Input::Up { x: to.0, y: to.1, button });
+        }
+        assert_eq!(picture(&saved.resume(&desc).unwrap()), picture(&straight));
     }
 
     #[test]

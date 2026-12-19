@@ -32,12 +32,19 @@
 //! undo step and one that changed nothing leaves none. Journals from before
 //! these rules replay without them (see `save::NEW_DRAGS`).
 //!
+//! A hand that means to go round by the next row (down, across, up) often turns
+//! back before it is there. So the way the pointer went is looked at again after
+//! each straight segment: if it dipped towards the next row while it crossed the
+//! border, and came back, the segment becomes the three round by that row (see
+//! `MasyuGame::bump`). Only the way back tells a dip from a slanted stroke, an
+//! off-centre one or a rounded corner, which stay as they are.
+//!
 //! Edges are numbered `2 * cell + 0` (to the right) and `2 * cell + 1`
 //! (downwards); directions are 0 right, 1 down, 2 left, 3 up.
 
 use crate::draw::tint;
 use crate::game::cell_at;
-use crate::save::{NEW_DRAGS, OLD_DRAGS};
+use crate::save::{NEW_BUMPS, NEW_DRAGS, OLD_DRAGS};
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
     View, Writer, key,
@@ -76,6 +83,28 @@ const HARD_CELLS: usize = 2000;
 /// get before the end follows: 0.15 of a cell past the border.
 const REACH: f32 = 0.65;
 
+/// How far towards the next row the pointer must dip to go round by it, measured
+/// from where the hand came from: a dip meant to get there covers at least a third
+/// of a cell, a hand drawing straight sways by a fifth.
+const DIP: f32 = 0.3;
+/// How far it must come back from the deepest point: less than it went, so that the
+/// bump shows while the hand is still on its way, but more than a tremble.
+const BACK: f32 = 0.25;
+/// How far past the middle of its own row the dip must get: half way to the border.
+/// A hand swaying by a fifth of a cell about the middle covers more than [`DIP`] from
+/// side to side, but does not get here.
+const ASIDE: f32 = 0.25;
+/// Deeper than this from the middle of its own row the pointer was well inside the next
+/// one, where the line's end followed it: coming back from there takes that back.
+const DEEP: f32 = 0.85;
+/// How far before and after the border a dip may begin and end: well past the middles of
+/// the two cells, for a hand that turns early or late in round corners.
+/// What takes longer is no bump of one cell but a line drawn off-centre.
+const SPAN: f32 = 0.9;
+/// Points of the pointer's way that are kept: at 1/64 cell or more apart, always enough
+/// for a dip, and a bound on the work of each step while the pointer lingers.
+const TRAIL: usize = 512;
+
 /// Width of a line.
 const WIDTH: f32 = 0.15;
 
@@ -99,7 +128,8 @@ impl Puzzle for Masyu {
     fn help(&self) -> &'static str {
         "Drag from cell to cell to draw a line; a click alone draws none. Every segment the drag passes is \
          inverted, so it draws over empty borders and erases drawn lines; until you let go, new lines are pale \
-         and lines about to go are dashed. Going back the way you came, or running into your own stroke, takes it \
+         and lines about to go are dashed. A dip towards the next row and back, between two cells, goes round \
+         by that row even if it stops just short of it. Going back the way you came, or running into your own stroke, takes it \
          back to that cell; coming round to the cell you started from closes the loop. Right-click (or \
          right-drag) to mark a border with a cross. At a black circle the loop turns and goes straight through the cells on both sides; at a white \
          circle it goes straight and turns in the cell before or after it. Up to 1600 cells the loop is unique \
@@ -196,11 +226,14 @@ fn parse(desc: &[u8]) -> Result<MasyuGame, String> {
         last: (0.0, 0.0),
         tip: 0,
         path: Vec::new(),
+        trail: Vec::new(),
         drag: None,
         dragged: false,
         stroke: None,
         old_rules: false,
+        bumps: true,
         marked: false,
+        marked_bumps: false,
         cursor: Cursor::new(w, h),
     })
 }
@@ -830,6 +863,8 @@ struct MasyuGame {
     /// the edge's state before it was inverted. They are on the board but not yet a move.
     tip: usize,
     path: Vec<Segment>,
+    /// The pointer's way since the press or the last bump.
+    trail: Vec<(f32, f32)>,
     /// The right stroke: its last cell and the state it sets.
     drag: Option<usize>,
     dragged: bool,
@@ -837,8 +872,12 @@ struct MasyuGame {
     /// A left click draws the line at the nearest border and a stroke may cross itself,
     /// as in journals written before neither was so (see `save::NEW_DRAGS`).
     old_rules: bool,
-    /// The journal has been told that the new rules hold.
+    /// A dip towards the next row goes round by it; not in journals written before it
+    /// did (see `save::NEW_BUMPS`).
+    bumps: bool,
+    /// The journal has been told that the new rules, and the bumps, hold.
     marked: bool,
+    marked_bumps: bool,
     cursor: Cursor,
 }
 
@@ -973,6 +1012,14 @@ impl MasyuGame {
         }
     }
 
+    /// Take the left stroke one segment on in direction `d`, where the board goes on.
+    fn extend(&mut self, d: usize) {
+        let (from, edge) = (self.tip, self.g.edge(self.tip, d).expect("a side within the board"));
+        let old = self.set_edge(edge, if self.e[edge] == LINE { EMPTY } else { LINE });
+        self.path.push(Segment { from, edge, old });
+        self.tip = self.g.step(from, d).expect("a side within the board");
+    }
+
     /// Where on the left stroke's path cell `i` is, the stroke's last cell not counted.
     fn passed(&self, i: usize) -> Option<usize> {
         if self.old_rules {
@@ -1048,10 +1095,7 @@ impl MasyuGame {
                 self.cut(k);
                 continue;
             }
-            let edge = self.g.edge(self.tip, d).expect("the goal is on the board");
-            let old = self.set_edge(edge, if self.e[edge] == LINE { EMPTY } else { LINE });
-            self.path.push(Segment { from: self.tip, edge, old });
-            self.tip = next;
+            self.extend(d);
             if passed.is_some() {
                 // Round to the first cell: a closed loop, unless other lines end there.
                 if matches!(self.deg[next], 0 | 2) {
@@ -1062,6 +1106,83 @@ impl MasyuGame {
         }
         self.refresh();
         Act::Redraw
+    }
+
+    /// If the pointer dipped towards a neighbouring row while it crossed the border under the
+    /// stroke's last segment, and came back, the segment becomes the three round by that row.
+    /// (Rows here are columns when the segment goes up or down.)
+    fn bump(&mut self) -> bool {
+        let Some(k) = self.path.len().checked_sub(1) else { return false };
+        let (g, a, b) = (self.g, self.path[k].from, self.tip);
+        let d = (0..4).find(|&d| g.step(a, d) == Some(b)).expect("a segment joins neighbours");
+        // After a turn the hand may still be swinging out of it.
+        if k > 0 && g.step(self.path[k - 1].from, d) != Some(a) {
+            return false;
+        }
+        let (column, row) = ((a % g.w) as f32, (a / g.w) as f32);
+        // A point's way past the border, and aside from the middle of the row.
+        let seen = |&(x, y): &(f32, f32)| match d {
+            0 => (x - column - 1.0, y - row - 0.5),
+            1 => (y - row - 1.0, x - column - 0.5),
+            2 => (column - x, y - row - 0.5),
+            _ => (row - y, x - column - 0.5),
+        };
+        let crossed = |p: &[(f32, f32)]| seen(&p[0]).0 < 0.0 && seen(&p[1]).0 >= 0.0;
+        let Some(i) = self.trail.windows(2).rposition(crossed) else { return false };
+        let (before, after) = self.trail.split_at(i + 1);
+        // Gone back over the border, or on to the next.
+        if !after.last().is_some_and(|p| (0.0..=SPAN).contains(&seen(p).0)) {
+            return false;
+        }
+        let ((u0, v0), (u1, v1)) = (seen(&before[i]), seen(&after[0]));
+        let cross = v0 + (v1 - v0) * u0 / (u0 - u1);
+        for (side, sign) in [((d + 1) % 2, 1.0), ((d + 1) % 2 + 2, -1.0)] {
+            // The least and the greatest depth on the way from the border, as far as SPAN.
+            let range = |way: &mut dyn Iterator<Item = &(f32, f32)>| {
+                let (mut u0, mut v0) = (0.0, cross * sign);
+                let (mut low, mut high) = (v0, v0);
+                for (u, v) in way.map(seen) {
+                    let (mut v, out) = (v * sign, u.abs() > SPAN);
+                    if out {
+                        // Where it left, however far apart the points are.
+                        v = v0 + (v - v0) * (SPAN.copysign(u) - u0) / (u - u0);
+                    }
+                    (low, high) = (low.min(v), high.max(v));
+                    if out {
+                        break;
+                    }
+                    (u0, v0) = (u, v);
+                }
+                (low, high)
+            };
+            let (from, high0) = range(&mut before.iter().rev());
+            let (to, high1) = range(&mut after.iter());
+            let peak = high0.max(high1);
+            let dipped = peak - from >= DIP && peak - to >= BACK && (ASIDE..=DEEP).contains(&peak);
+            // The border was crossed in the dip, not beside it.
+            if !dipped || cross * sign - from.max(to) < DIP / 2.0 {
+                continue;
+            }
+            let round = [g.step(a, side), g.step(b, side)];
+            if round.iter().any(|c| c.is_none_or(|c| self.passed(c).is_some())) {
+                continue;
+            }
+            self.cut(k);
+            for d in [side, d, (side + 2) % 4] {
+                self.extend(d);
+            }
+            if self.path[0].from == b && !matches!(self.deg[b], 0 | 2) {
+                // The straight segment closes a loop, this way it would not.
+                self.cut(k);
+                self.extend(d);
+                return false;
+            }
+            let here = self.trail.len() - 1;
+            self.trail.drain(..here);
+            self.refresh();
+            return true;
+        }
+        false
     }
 
     /// The right stroke: marks or clears the borders between the cells it visits.
@@ -1153,8 +1274,12 @@ impl Rules for MasyuGame {
                 self.old_rules = false;
                 Act::None.or_redraw(!std::mem::replace(&mut self.marked, true))
             }
+            Input::Key(NEW_BUMPS) => {
+                self.bumps = true;
+                Act::None.or_redraw(!std::mem::replace(&mut self.marked_bumps, true))
+            }
             Input::Key(OLD_DRAGS) => {
-                self.old_rules = true;
+                (self.old_rules, self.bumps) = (true, false);
                 Act::None
             }
             Input::Down { x, y, button } if button != Button::Middle => {
@@ -1163,6 +1288,7 @@ impl Rules for MasyuGame {
                 let mv = self.lift();
                 self.press = Some((x, y, button));
                 self.last = (x, y);
+                self.trail = vec![(x, y)];
                 self.drag = cell_at(x, y, self.g.w, self.g.h);
                 self.tip = self.drag.unwrap_or(0);
                 self.dragged = false;
@@ -1175,8 +1301,20 @@ impl Rules for MasyuGame {
                     self.drag = cell_at(x, y, self.g.w, self.g.h);
                     self.tip = self.drag.unwrap_or(0);
                     self.last = (x, y);
+                    self.trail = vec![(x, y)];
                 }
-                if self.drag.is_some() { self.pull_to(x, y) } else { Act::None }
+                if self.drag.is_none() {
+                    return Act::None;
+                }
+                let act = self.pull_to(x, y);
+                if !self.bumps {
+                    return act;
+                }
+                if self.trail.len() == TRAIL {
+                    self.trail.drain(..TRAIL / 2);
+                }
+                self.trail.push(self.last);
+                act.or_redraw(self.bump())
             }
             Input::Drag { x, y, button } if self.press.is_some_and(|p| p.2 == button) => self.drag_to(x, y, button),
             Input::Up { .. } => {
@@ -1694,13 +1832,17 @@ mod tests {
 
     /// A game without circles.
     fn blank(w: usize, h: usize) -> Box<dyn Game> {
+        load("masyu", &blank_desc(w, h)).unwrap()
+    }
+
+    fn blank_desc(w: usize, h: usize) -> Vec<u8> {
         let mut out = Writer::new();
         out.var(w as u64);
         out.var(h as u64);
         for bytes in [(w * h).div_ceil(8), (w * h).div_ceil(8), (w * h).div_ceil(4)] {
             out.bytes(&vec![0; bytes]);
         }
-        load("masyu", &out.0).unwrap()
+        out.0
     }
 
     fn down(game: &mut Box<dyn Game>, x: f32, y: f32) {
@@ -1870,7 +2012,7 @@ mod tests {
     fn a_stroke_changes_only_its_path() {
         let mut rng = Rng::new(5);
         let mut game = parsed(7, 7, "stroke");
-        let (mut closed, mut cut) = (0, 0);
+        let (mut closed, mut cut, mut bumps) = (0, 0, 0);
         for round in 0..3000 {
             if round % 20 == 0 {
                 let clear = (0..98).map(|e| (e, EMPTY)).collect();
@@ -1888,6 +2030,8 @@ mod tests {
                 let len = game.path.len();
                 game.input(&Input::Drag { x: at.0, y: at.1, button: Button::Left });
                 cut += (game.path.len() + 1 < len) as usize;
+                // Only a bump leaves no more of the trail than the pointer.
+                bumps += (game.trail.len() == 1) as usize;
                 let (mut want, mut cur) = (before.clone(), first);
                 let mut seen = [false; 49];
                 for seg in &game.path {
@@ -1920,7 +2064,186 @@ mod tests {
                 assert_eq!(held, before);
             }
         }
-        assert!(closed > 100 && cut > 100, "{closed} closed, {cut} cut");
+        assert!(closed > 100 && cut > 100 && bumps > 100, "{closed} closed, {cut} cut, {bumps} bumps");
+    }
+
+    /// The points of a hand's way through `corners`, its turns rounded off, every `step` of a cell.
+    fn hand(corners: &[(f32, f32)], round: usize, step: f32) -> Vec<(f32, f32)> {
+        let mut way = corners.to_vec();
+        for _ in 0..round {
+            let mut next = vec![way[0]];
+            for p in way.windows(2) {
+                let at = |t: f32| (p[0].0 + (p[1].0 - p[0].0) * t, p[0].1 + (p[1].1 - p[0].1) * t);
+                next.extend([at(0.2), at(0.8)]);
+            }
+            next.push(way[way.len() - 1]);
+            way = next;
+        }
+        let (mut out, mut left) = (vec![way[0]], step);
+        for p in way.windows(2) {
+            let (dx, dy) = (p[1].0 - p[0].0, p[1].1 - p[0].1);
+            let len = dx.hypot(dy);
+            while left <= len {
+                out.push((p[0].0 + dx * left / len, p[0].1 + dy * left / len));
+                left += step;
+            }
+            left -= len;
+        }
+        out.push(way[way.len() - 1]);
+        out
+    }
+
+    /// The cells a stroke goes through, as it is held on an empty 9x9 board.
+    fn held(game: &mut MasyuGame, way: &[(f32, f32)]) -> Vec<(usize, usize)> {
+        game.input(&Input::Down { x: way[0].0, y: way[0].1, button: Button::Left });
+        for &(x, y) in &way[1..] {
+            game.input(&Input::Drag { x, y, button: Button::Left });
+        }
+        cells(game)
+    }
+
+    fn cells(game: &MasyuGame) -> Vec<(usize, usize)> {
+        game.path.iter().map(|s| s.from).chain([game.tip]).map(|i| (i % 9, i / 9)).collect()
+    }
+
+    const STEPS: [f32; 4] = [0.05, 0.1, 0.15, 0.2];
+
+    /// The eight ways to turn and mirror the 9x9 board.
+    fn turned(k: usize, (x, y): (f32, f32)) -> (f32, f32) {
+        let (x, y) = if k & 1 == 0 { (x, y) } else { (9.0 - x, y) };
+        let (x, y) = if k & 2 == 0 { (x, y) } else { (x, 9.0 - y) };
+        if k & 4 == 0 { (x, y) } else { (y, x) }
+    }
+
+    fn turned_cells(k: usize, cells: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let turn = |&(x, y): &(usize, usize)| {
+            let (x, y) = turned(k, (x as f32 + 0.5, y as f32 + 0.5));
+            (x as usize, y as usize)
+        };
+        cells.iter().map(turn).collect()
+    }
+
+    #[test]
+    fn a_dip_towards_the_next_row_goes_round_by_it() {
+        for dip in [0.35, 0.4, 0.45] {
+            let low = 4.5 + dip;
+            // Between two cells alone, within a straight stroke, and with feet set too wide or too narrow.
+            let alone = [(3.5, 4.5), (3.5, low), (4.5, low), (4.5, 4.5)];
+            let within = [(1.5, 4.5), (3.5, 4.5), (3.5, low), (4.5, low), (4.5, 4.5), (6.5, 4.5)];
+            let wide = [(1.5, 4.5), (3.3, 4.5), (3.3, low), (4.7, low), (4.7, 4.5), (6.5, 4.5)];
+            let narrow = [(1.5, 4.5), (3.6, 4.5), (3.7, low), (4.3, low), (4.4, 4.5), (6.5, 4.5)];
+            let round = [(3, 4), (3, 5), (4, 5), (4, 4)];
+            let long = [&[(1, 4), (2, 4)][..], &round, &[(5, 4), (6, 4)]].concat();
+            for (way, want) in [(&alone[..], &round[..]), (&within, &long), (&wide, &long), (&narrow, &long)] {
+                for (k, step, corners) in
+                    (0..8).flat_map(|k| STEPS.map(|s| (k, s))).flat_map(|(k, s)| [0, 1, 2].map(|c| (k, s, c)))
+                {
+                    let mut game = parse(&blank_desc(9, 9)).unwrap();
+                    let way: Vec<_> = hand(way, corners, step).into_iter().map(|p| turned(k, p)).collect();
+                    let got = held(&mut game, &way);
+                    assert_eq!(got, turned_cells(k, want), "dip {dip}, turn {k}, step {step}, {corners}: {way:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bump_is_taken_back_like_any_line() {
+        let mut game = parse(&blank_desc(9, 9)).unwrap();
+        let way = hand(&[(2.5, 4.5), (3.5, 4.5), (3.5, 4.9), (4.5, 4.9), (4.5, 4.5)], 1, 0.1);
+        assert_eq!(held(&mut game, &way), [(2, 4), (3, 4), (3, 5), (4, 5), (4, 4)]);
+        for (x, y) in hand(&[(4.5, 4.5), (3.5, 4.5)], 0, 0.1) {
+            game.input(&Input::Drag { x, y, button: Button::Left });
+        }
+        assert_eq!(cells(&game), [(2, 4), (3, 4)]);
+        // And straight this time.
+        for (x, y) in hand(&[(3.5, 4.5), (4.5, 4.5)], 0, 0.1) {
+            game.input(&Input::Drag { x, y, button: Button::Left });
+        }
+        assert_eq!(cells(&game), [(2, 4), (3, 4), (4, 4)]);
+    }
+
+    #[test]
+    fn an_off_centre_or_wavering_stroke_stays_straight() {
+        let want: Vec<_> = (1..8).map(|x| (x, 4)).collect();
+        for k in 0..8 {
+            for step in STEPS {
+                // Off the centre by `aside`, swaying by `sway` once in `wave` cells from any phase.
+                for (aside, sway) in [(0.3, 0.0), (0.0, 0.2), (0.3, 0.2)] {
+                    for (wave, phase) in [1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 12.0]
+                        .into_iter()
+                        .flat_map(|w| (0..8).map(move |p| (w, p as f32 / 8.0)))
+                    {
+                        // Waves this short about a line this far out are dips of 0.4.
+                        if aside > 0.0 && sway > 0.0 && wave < 3.0 {
+                            continue;
+                        }
+                        let way: Vec<_> = (0..=(6.0 / step).round() as usize)
+                            .map(|i| i as f32 * step)
+                            .map(|x| (1.5 + x, 4.5 + aside + sway * ((x / wave + phase) * std::f32::consts::TAU).sin()))
+                            .map(|p| turned(k, p))
+                            .collect();
+                        if turned_cells(k, &want)[0] != (way[0].0 as usize, way[0].1 as usize) {
+                            continue; // Pressed on the border to the next row, or past it.
+                        }
+                        let mut game = parse(&blank_desc(9, 9)).unwrap();
+                        let got = held(&mut game, &way);
+                        assert_eq!(got, turned_cells(k, &want), "{aside} {sway} {wave} {phase} {step} {k}");
+                    }
+                }
+                // A slow drift to the border and back.
+                let way = hand(&[(1.5, 4.5), (4.5, 4.95), (7.5, 4.5)], 1, step);
+                let way: Vec<_> = way.into_iter().map(|p| turned(k, p)).collect();
+                let mut game = parse(&blank_desc(9, 9)).unwrap();
+                assert_eq!(held(&mut game, &way), turned_cells(k, &want));
+            }
+        }
+    }
+
+    #[test]
+    fn a_slanted_stroke_is_a_staircase() {
+        for k in 0..8 {
+            for (to, step) in [2.0, 3.0, 4.0, 5.5, 7.0, 8.5].into_iter().flat_map(|y| STEPS.map(|s| (y, s))) {
+                let way: Vec<_> = hand(&[(0.6, 0.4), (8.5, to)], 0, step).into_iter().map(|p| turned(k, p)).collect();
+                let mut game = parse(&blank_desc(9, 9)).unwrap();
+                let got = held(&mut game, &way);
+                // As short as a way to its end can be: no step back or aside.
+                let (first, last) = (got[0], got[got.len() - 1]);
+                assert_eq!(got.len(), 1 + first.0.abs_diff(last.0) + first.1.abs_diff(last.1), "{to} {step} {k}");
+                for c in got {
+                    let touched = |&(x, y): &(f32, f32)| {
+                        (x - c.0 as f32 - 0.5).abs() < REACH && (y - c.1 as f32 - 0.5).abs() < REACH
+                    };
+                    assert!(way.iter().any(touched), "{c:?} is off the way");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_drawn_low_is_no_bump() {
+        // Down, along the bottom a little low, and up again.
+        for low in [1.5, 1.7, 1.9, 2.1] {
+            for (corners, step) in [0, 1, 2].into_iter().flat_map(|c| STEPS.map(|s| (c, s))) {
+                let way = hand(&[(3.5, 0.5), (3.5, low), (4.5, low), (4.5, 0.5)], corners, step);
+                let mut game = parse(&blank_desc(9, 9)).unwrap();
+                assert_eq!(held(&mut game, &way), [(3, 0), (3, 1), (4, 1), (4, 0)], "{low} {corners} {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dip_in_an_old_journal_stays_straight() {
+        let mut game = parse(&blank_desc(9, 9)).unwrap();
+        let way = hand(&[(3.5, 4.5), (3.5, 4.9), (4.5, 4.9), (4.5, 4.5)], 1, 0.1);
+        game.input(&Input::Key(OLD_DRAGS));
+        game.input(&Input::Key(NEW_DRAGS));
+        assert_eq!(held(&mut game, &way), [(3, 4), (4, 4)]);
+        game.input(&Input::Up { x: 4.5, y: 4.5, button: Button::Left });
+        // Played on, the journal says that dips count from here.
+        assert!(matches!(game.input(&Input::Key(NEW_BUMPS)), Act::Redraw));
+        assert!(matches!(game.input(&Input::Key(NEW_BUMPS)), Act::None));
+        assert_eq!(held(&mut game, &way), [(3, 4), (3, 5), (4, 5), (4, 4)]);
     }
 
     #[test]
