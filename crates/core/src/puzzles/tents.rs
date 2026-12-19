@@ -73,6 +73,10 @@ impl Puzzle for Tents {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, hard) = (p.usize("w"), p.usize("h"), p.get("diff") == 1);
         let l = make(w, h, hard, rng);

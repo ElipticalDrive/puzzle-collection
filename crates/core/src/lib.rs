@@ -244,7 +244,7 @@ pub fn catalog_json() -> String {
             json_str(&mut o, value);
             o.push('}');
         }
-        o.push_str(&format!("],\"animated\":{}}}", p.animated()));
+        o.push_str(&format!("],\"animated\":{},\"rightDrags\":{}}}", p.animated(), p.right_drags()));
     }
     o.push(']');
     o

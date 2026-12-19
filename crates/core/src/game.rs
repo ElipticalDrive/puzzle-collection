@@ -220,6 +220,12 @@ pub trait Puzzle: Sync {
     fn animated(&self) -> bool {
         false
     }
+    /// Whether a drag with the right button, or its release elsewhere, does
+    /// more than a right click. Then a long press by touch holds the right
+    /// button until the finger lifts; otherwise it is a right click at once.
+    fn right_drags(&self) -> bool {
+        false
+    }
     /// Create an instance. The result is self-contained: it carries
     /// everything `load` needs, including the solution.
     fn generate(&self, params: &Params, rng: &mut Rng) -> Result<Vec<u8>, String>;

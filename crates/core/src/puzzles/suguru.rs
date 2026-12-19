@@ -70,6 +70,10 @@ impl Puzzle for Suguru {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, k) = (p.usize("w"), p.usize("h"), p.usize("k"));
         let (layout, sol) = build(w, h, k, rng);

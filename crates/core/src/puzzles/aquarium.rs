@@ -73,6 +73,10 @@ impl Puzzle for Aquarium {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let board = if proves(w, h) { unique_board(w, h, rng)? } else { Board::random(w, h, rng) };

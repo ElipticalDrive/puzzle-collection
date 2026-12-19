@@ -97,6 +97,10 @@ impl Puzzle for Binairo {
         p.set("diff", made_hard(p.usize("w") * p.usize("h"), p.get("diff") == 1) as i64);
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (even(p.usize("w")), even(p.usize("h")));
         let unique = p.get("unique") == 1;

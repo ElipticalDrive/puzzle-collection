@@ -103,6 +103,10 @@ impl Puzzle for FiveCells {
         p.set("h", board_h(p.usize("w"), p.usize("h"), p.usize("k")) as i64);
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, k) = (p.usize("w"), p.usize("k"));
         let h = board_h(w, p.usize("h"), k);

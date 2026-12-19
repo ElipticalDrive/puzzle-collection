@@ -74,6 +74,10 @@ impl Puzzle for Haunted {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, pct, hard) = (p.usize("w"), p.usize("h"), p.usize("mirrors"), p.get("diff") == 1);
         let n = w * h;

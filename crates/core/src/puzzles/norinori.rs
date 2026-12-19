@@ -98,6 +98,10 @@ impl Puzzle for Norinori {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let board = build(w, h, rng);

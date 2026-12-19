@@ -70,6 +70,10 @@ impl Puzzle for Thermometers {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, bent) = (p.usize("w"), p.usize("h"), p.get("bent") == 1);
         let (tubes, levels) = make(w, h, bent, rng);

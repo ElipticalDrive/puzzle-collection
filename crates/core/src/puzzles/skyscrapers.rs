@@ -86,6 +86,10 @@ impl Puzzle for Skyscrapers {
         p.set("diff", made_hard(p.usize("n"), p.get("diff")) as i64);
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let n = p.usize("n");
         let hard = made_hard(n, p.get("diff"));

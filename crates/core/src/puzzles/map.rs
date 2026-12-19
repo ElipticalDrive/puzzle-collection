@@ -119,6 +119,10 @@ impl Puzzle for Map {
         p.set("n", p.get("n").min(most_regions(p.usize("w"), p.usize("h")) as i64));
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, c) = (p.usize("w"), p.usize("h"), p.usize("c"));
         let n = p.usize("n").clamp(2, most_regions(w, h));

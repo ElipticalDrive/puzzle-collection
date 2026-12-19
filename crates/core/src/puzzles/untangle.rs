@@ -179,6 +179,10 @@ impl Puzzle for Untangle {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let n = p.usize("n").clamp(MIN_N, MAX_N);
         loop {

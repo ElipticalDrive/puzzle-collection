@@ -70,6 +70,10 @@ impl Puzzle for GroupTable {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let n = p.usize("n");
         let (hidden, hard) = (p.get("identity") == 1, p.get("diff") == 1);

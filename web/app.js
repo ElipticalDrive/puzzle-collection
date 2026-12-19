@@ -1080,7 +1080,7 @@ let handOn = false;
 /** Two fingers down: the gesture's starting state. */
 let pinch = null;
 /**
- * A press the game has not been told of yet: one finger (a tap, a drag or a long press), or the
+ * A press the game may not have been told of yet: one finger (a tap, a drag or a long press), or the
  * left button outside the board (a click or a pan).
  */
 let held = null;
@@ -1114,9 +1114,11 @@ function edgePan(carried, then, now) {
   requestAnimationFrame((next) => edgePan(carried, now, next));
 }
 
-function endStroke(clientX, clientY) {
+/** Release the button where the pointer is; a finger held within its slop has not moved. */
+function endStroke() {
   if (!stroke) return;
-  send(2, stroke.button, clientX, clientY);
+  const { x, y } = held && !held.moved ? held : pointers.get(stroke.id);
+  send(2, stroke.button, x, y);
   stroke = null;
   refresh();
 }
@@ -1167,9 +1169,9 @@ canvas.addEventListener('pointerdown', (e) => {
 
   if (e.pointerType === 'touch') {
     if (pointers.size === 2) {
+      endStroke();
       dropHeld();
       endPan();
-      endStroke(e.clientX, e.clientY);
       const rect = canvas.getBoundingClientRect();
       const p = pinchState();
       pinch = { ...p, scale: view.scale, wx: view.ox + (p.mx - rect.left) / view.scale, wy: view.oy + (p.my - rect.top) / view.scale };
@@ -1180,12 +1182,13 @@ canvas.addEventListener('pointerdown', (e) => {
       }
       const t = { id: e.pointerId, x: e.clientX, y: e.clientY, slop: 8, moved: false, fired: false, timer: 0 };
       t.timer = setTimeout(() => {
-        // Press and hold: a right-click.
+        // Press and hold: a right-click, or the right button held where it drags.
         if (!onBoard(t.x, t.y)) return;
         t.fired = true;
         if (navigator.vibrate) navigator.vibrate(12);
         send(0, 1, t.x, t.y);
-        send(2, 1, t.x, t.y);
+        if (current.puzzle.rightDrags) stroke = { id: t.id, button: 1 };
+        else send(2, 1, t.x, t.y);
         refresh();
       }, 450);
       held = t;
@@ -1225,11 +1228,13 @@ canvas.addEventListener('pointermove', (e) => {
     requestRender();
     return;
   }
-  if (held && held.id === e.pointerId && !held.moved && !held.fired) {
+  if (held && held.id === e.pointerId && !held.moved) {
     if (Math.hypot(e.clientX - held.x, e.clientY - held.y) < held.slop) return;
     clearTimeout(held.timer);
     held.moved = true;
-    if (onBoard(held.x, held.y)) {
+    if (held.fired) {
+      // The long press is over, or it drags with the right button.
+    } else if (onBoard(held.x, held.y)) {
       // The finger travelled: this is a drag with the left button.
       stroke = { id: e.pointerId, button: 0 };
       send(0, 0, held.x, held.y);
@@ -1265,7 +1270,15 @@ canvas.addEventListener('pointermove', (e) => {
 });
 
 function pointerEnd(e) {
-  if (!pointers.delete(e.pointerId)) return;
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  if (stroke && stroke.id === e.pointerId) {
+    p.x = e.clientX;
+    p.y = e.clientY;
+    endStroke();
+    dropHeld();
+  }
+  pointers.delete(e.pointerId);
   if (pinch) {
     if (pointers.size === 0) pinch = null;
     return;
@@ -1285,7 +1298,6 @@ function pointerEnd(e) {
       return;
     }
   }
-  if (stroke && stroke.id === e.pointerId) endStroke(e.clientX, e.clientY);
 }
 
 canvas.addEventListener('pointerup', pointerEnd);

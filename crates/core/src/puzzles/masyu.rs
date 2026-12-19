@@ -156,6 +156,10 @@ impl Puzzle for Masyu {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let g = Grid { w: p.usize("w"), h: p.usize("h") };
         let (sol, circ) = make(g, p.usize("d"), rng);

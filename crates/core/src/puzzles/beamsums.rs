@@ -72,7 +72,7 @@ impl Puzzle for BeamSums {
          impossible. Hard: follow such a supposition further. Lanterns on a \
          grey cell are given. Drag from a lantern to shine it that way, or click or tap it to turn it to the next way; \
          right click (or press and hold) turns it back. Dragging with the right button crosses a way off, or allows \
-         it again (without a mouse button: W, A, S or D with Shift); clicks skip the ways crossed off. A number fades when every lantern in its sight is turned and \
+         it again (by touch: press and hold, then drag); clicks skip the ways crossed off. A number fades when every lantern in its sight is turned and \
          it is right, and turns red when it can no longer be right. Keys: the arrows move a frame, W, A, S and D \
          shine the lantern in it up, left, down and right, with Shift they cross that way off, Enter clicks it, X \
          right-clicks it, Backspace clears it."
@@ -100,6 +100,10 @@ impl Puzzle for BeamSums {
         p.set("diff", diff);
     }
     fn animated(&self) -> bool {
+        true
+    }
+
+    fn right_drags(&self) -> bool {
         true
     }
 

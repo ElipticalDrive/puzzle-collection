@@ -684,6 +684,130 @@ async def hold(board, point):
     await board.settle()
 
 
+async def right_drag_by_touch(board):
+    """A long press holds the right button where the puzzle's right button drags; elsewhere it clicks."""
+    page = board.page
+
+    async def send(kind, *points):
+        await page.call("Input.dispatchTouchEvent", type=kind, touchPoints=[{"x": x, "y": y} for x, y in points])
+
+    async def inputs():
+        """What the game was told since the last look: [kind, button, x, y] each."""
+        return await page.js("window.told.splice(0)")
+
+    async def press(point):
+        """One finger down until the long press reaches the game."""
+        await inputs()
+        await send("touchStart", point)
+        await page.until("window.told.length > 0", "a long press", 5)
+
+    async def long_drag(path):
+        await press(path[0])
+        for a, b in zip(path, path[1:]):
+            for i in range(1, 9):
+                await send("touchMove", [a[k] + (b[k] - a[k]) * i / 8 for k in (0, 1)])
+        await send("touchEnd")
+        await board.settle()
+        return await inputs()
+
+    async def undone(blank, what):
+        await board.button("undo")
+        check(await board.picture() == blank, f"one Undo did not take {what} back")
+
+    kinds = lambda told: [t[:2] for t in told]
+    click = [[0, 1], [2, 1]]
+    try:
+        await page.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+        await page.until("innerWidth === 390", "a narrow screen", 10)
+        await page.js("""import('./engine.js').then(({ Engine }) => {
+          const pointer = Engine.prototype.pointer;
+          window.told = [];
+          window.untold = () => { Engine.prototype.pointer = pointer; };
+          Engine.prototype.pointer = function (...input) { window.told.push(input); return pointer.apply(this, input); };
+        })""")
+
+        # Three cells, against three right clicks of the mouse.
+        await board.open("hitori", "w=6,h=6", "touch")
+        await board.fitted(6, 6)
+        blank = await board.picture()
+        cells = [await board.at(x + 0.5, 1.5) for x in (1, 2, 3)]
+        for cell in cells:
+            await board.drag([cell, cell], "right")
+        three = await board.picture()
+        for _ in cells:
+            await board.button("undo")
+        check(await board.picture() == blank, "Undo did not take the right clicks back")
+        told = kinds(await long_drag([cells[0], cells[2]]))
+        check(told[0] == [0, 1] and told[-1] == [2, 1] and len(told) > 3 and all(t == [1, 1] for t in told[1:-1]),
+              f"a long press and drag told the game {told}")
+        check(await board.picture() == three, "a long press and drag over three cells did not mark the three")
+        await undone(blank, "the touch drag")
+
+        # Beam Sums: a lantern with room to its right, found with the mouse.
+        await board.open("beamsums", "w=6,h=6,diff=easy", "touch")
+        await board.fitted(6, 6)
+        blank = await board.picture()
+        for cell in [(x + 0.5, y + 0.5) for y in range(6) for x in range(3)]:
+            path = [await board.at(*cell), await board.at(cell[0] + 1, cell[1]), await board.at(cell[0] + 3, cell[1])]
+            await board.drag(path, "right")
+            crossed = await board.picture()
+            if crossed != blank:
+                break
+        check(crossed != blank, "no right drag crossed a way off")
+        await undone(blank, "the mouse's drag")
+        await long_drag(path)
+        check(await board.picture() == crossed, "a long press and drag did not cross off what the mouse's right drag does")
+        for theme in ("light", "dark"):
+            await page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": theme}])
+            await board.picture()
+            await board.shot(f"touch-right-drag-{theme}")
+        await page.call("Emulation.setEmulatedMedia", features=[])
+        await undone(blank, "the touch drag")
+        # A long press that only trembles is a right click where it began.
+        await board.drag([path[0], path[0]], "right")
+        turned = await board.picture()
+        check(turned != blank, "a right click turned no lantern")
+        await undone(blank, "the right click")
+        told = await long_drag([path[0], (path[0][0] + 5, path[0][1])])
+        check(kinds(told) == click and told[0][2:] == told[1][2:], f"a long press alone told the game {told}")
+        check(await board.picture() == turned, "a long press alone is not the right click")
+        await undone(blank, "the long press")
+
+        # A second finger lets go of the button where the first one is, and then both move the view.
+        for moved in (False, True):
+            await press(path[0])
+            first = path[1] if moved else path[0]
+            if moved:
+                await send("touchMove", first)
+            second = (first[0] + 40, first[1] + 120)
+            await send("touchStart", first, second)
+            await send("touchMove", first, (second[0] + 40, second[1] + 80))
+            await send("touchMove", first, (second[0] + 60, second[1] + 120))
+            await send("touchEnd")
+            await board.settle()
+            told = await inputs()
+            check(kinds(told) == ([[0, 1], [1, 1], [2, 1]] if moved else click) and told[-1][2:] == told[-2 if moved else 0][2:],
+                  f"a second finger during a held right {'drag' if moved else 'press'} told the game {told}")
+            await board.button("undo")
+            check(await board.picture() != blank, "two fingers did not zoom")
+            await board.button("fit")
+            check(await board.picture() == blank, "Undo and Fit did not bring the board back")
+        await touch(board, path[0])
+        check(kinds(await inputs()) == [[0, 0], [2, 0]], "a tap after the two fingers is not a click")
+        await undone(blank, "the tap")
+
+        # Lights Off does not ask for it: one right click, at once, and the finger's way is ignored.
+        await board.open("lights", "w=5,h=5", "touch")
+        await board.fitted(5, 5)
+        told = await long_drag([await board.at(1.5, 1.5), await board.at(3.5, 1.5)])
+        check(kinds(told) == click and told[0][2:] == told[1][2:], f"Lights Off: a long press and drag told the game {told}")
+    finally:
+        await page.js("window.untold?.()")
+        await page.call("Emulation.setEmulatedMedia", features=[])
+        await page.call("Emulation.clearDeviceMetricsOverride")
+    return "a long press drags with the right button where that does something, a second finger ends it; elsewhere it is one right click"
+
+
 async def beside_the_board(board):
     # Gems slides towards a click however far off it is, so the page must not pass one on.
     await board.open("gems", "w=10,h=8", "beside")
@@ -1339,7 +1463,7 @@ async def records(board):
     return "a solve by clicks is recorded once, one by Solve is not; the records list it, open it and are cleared on confirmation"
 
 
-PARTS = [("records", records), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("narrow screens", narrow_screens),
+PARTS = [("records", records), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("right drag by touch", right_drag_by_touch), ("narrow screens", narrow_screens),
          ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),

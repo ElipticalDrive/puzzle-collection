@@ -81,6 +81,10 @@ impl Puzzle for StarBattle {
         p.set("k", p.get("k").min(most_stars(p.usize("n")) as i64));
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let n = p.usize("n");
         let board = build(n, p.usize("k").min(most_stars(n)), rng)?;

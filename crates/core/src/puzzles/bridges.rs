@@ -88,6 +88,10 @@ impl Puzzle for Bridges {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, max) = (p.usize("w"), p.usize("h"), p.usize("max"));
         let target = (w * h * p.usize("islands") / 100).max(2);

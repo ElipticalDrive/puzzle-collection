@@ -96,6 +96,10 @@ impl Puzzle for LongestRun {
         p.set("h", h as i64);
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let diff = p.get("diff");
         let (w, h) = sized(p.usize("w"), p.usize("h"), diff);

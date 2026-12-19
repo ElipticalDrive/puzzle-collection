@@ -100,6 +100,10 @@ impl Puzzle for Tapa {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, diff) = (p.usize("w"), p.usize("h"), p.get("diff"));
         // A board should need its level; a small one may take a few tries.

@@ -91,6 +91,10 @@ impl Puzzle for Slither {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let g = G { w: p.usize("w"), h: p.usize("h") };
         let n = g.w * g.h;

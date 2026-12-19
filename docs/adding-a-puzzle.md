@@ -92,6 +92,9 @@ Pipes for an example.
   touch) the secondary one: clear, mark, rotate the other way.
 - Dragging repeats the action across cells where that makes sense. Moves
   made in one press-drag-release are undone together, automatically.
+- If a drag with the right button does more than a right click, return `true`
+  from `Puzzle::right_drags`: a long press by touch then holds the right
+  button until the finger lifts. A test compares the answer with play.
 - The undo tree lists moves as "Move 17", unless `Rules::label` says in a few
   words what a move changes (see `sudoku.rs`: "r3c4 = 5").
 - The middle button never reaches a puzzle (the page pans with it).

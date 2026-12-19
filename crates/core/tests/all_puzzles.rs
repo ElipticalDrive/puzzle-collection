@@ -543,6 +543,56 @@ fn play_at_random(play: &mut Play, rng: &mut Rng, steps: usize) {
     }
 }
 
+/// The page holds the right button for a finger only where `right_drags`
+/// says so: exactly the kinds where a right drag differs from a right click.
+#[test]
+fn right_drags_is_what_play_shows() {
+    let mut dragged = std::collections::HashSet::new();
+    for (id, params) in cases() {
+        if dragged.contains(id) {
+            continue;
+        }
+        let desc = generate(id, &params, "right").unwrap();
+        let (mut click, mut drag) = (load(id, &desc).unwrap(), load(id, &desc).unwrap());
+        let (w, h) = click.size();
+        let mut rng = Rng::new(7);
+        for _ in 0..150 {
+            let mut at = || (rng.below(1000) as f32 / 1000.0 * w, rng.below(1000) as f32 / 1000.0 * h);
+            // Something to clear, or to drag.
+            let ((x, y), (tx, ty)) = (at(), at());
+            let button = Button::Left;
+            for game in [&mut click, &mut drag] {
+                game.input(&Input::Down { x, y, button });
+                game.input(&Input::Drag { x: tx, y: ty, button });
+                game.input(&Input::Up { x: tx, y: ty, button });
+            }
+            let (x, y) = at();
+            // Along a row or a column, as most strokes go.
+            let (tx, ty) = if rng.below(2) == 0 { (x, rng.below(1000) as f32 / 1000.0 * h) } else { (w - x, y) };
+            let button = Button::Right;
+            for game in [&mut click, &mut drag] {
+                game.input(&Input::Down { x, y, button });
+            }
+            click.input(&Input::Up { x, y, button });
+            for k in 1..=8 {
+                let t = k as f32 / 8.0;
+                drag.input(&Input::Drag { x: x + (tx - x) * t, y: y + (ty - y) * t, button });
+            }
+            drag.input(&Input::Up { x: tx, y: ty, button });
+            if snapshot(&*click) != snapshot(&*drag) {
+                dragged.insert(id);
+                break;
+            }
+        }
+    }
+    let wrong: Vec<_> = puzzles::all()
+        .iter()
+        .map(|p| p.id())
+        .filter(|id| find(id).unwrap().right_drags() != dragged.contains(id))
+        .collect();
+    assert!(wrong.is_empty(), "right_drags() against what play showed: {wrong:?}");
+}
+
 /// The premise of saved games: what the player did, done again, gives the
 /// same game, its history included.
 #[test]

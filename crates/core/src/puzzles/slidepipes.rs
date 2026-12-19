@@ -103,6 +103,10 @@ impl Puzzle for SlidePipes {
         ]
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let wrap = p.get("wrap") == 1;

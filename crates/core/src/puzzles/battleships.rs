@@ -90,6 +90,10 @@ impl Puzzle for Battleships {
         p.set("longest", longest as i64);
     }
 
+    fn right_drags(&self) -> bool {
+        true
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let longest = longest_that_fits(w, h, p.usize("longest"));
