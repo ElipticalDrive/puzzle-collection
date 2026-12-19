@@ -48,6 +48,11 @@ static SPEC: [ParamSpec; 4] = [
     ParamSpec::choice("strip", "Hide some counts", &["off", "on"], 0),
 ];
 
+/// The height a board is made with: dominoes fill an even number of cells.
+fn height(w: usize, h: usize) -> usize {
+    h + w * h % 2
+}
+
 impl Puzzle for Magnets {
     fn id(&self) -> &'static str {
         "magnets"
@@ -80,11 +85,13 @@ impl Puzzle for Magnets {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        p.set("h", height(p.usize("w"), p.usize("h")) as i64);
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
-        let (w, mut h) = (p.usize("w"), p.usize("h"));
-        if w * h % 2 == 1 {
-            h += 1;
-        }
+        let w = p.usize("w");
+        let h = height(w, p.usize("h"));
         Ok(make(w, h, p.get("diff") == 1, p.get("strip") == 1, rng))
     }
 
@@ -1042,6 +1049,17 @@ mod tests {
     use super::*;
     use crate::cursor::press_at;
     use crate::{Button, Input, key};
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "magnets",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("w=6,h=5", 0x3e99859d9bd08e34), ("w=5,h=6", 0x9b57e4360fb4fef4)],
+            // A text over the cap and what is shown for it.
+            &[("w=5,h=5", "w=5,h=6")],
+        );
+    }
 
     fn mk(w: usize, h: usize, hard: bool, strip: bool, seed: u64) -> Vec<u8> {
         make(w, h, hard, strip, &mut Rng::new(seed))

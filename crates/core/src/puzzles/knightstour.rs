@@ -86,6 +86,12 @@ impl Puzzle for KnightsTour {
         true
     }
 
+    fn adjust(&self, p: &mut Params) {
+        let (w, h) = fit(p.usize("w"), p.usize("h"), p.get("closed") == 1);
+        p.set("w", w as i64);
+        p.set("h", h as i64);
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let closed = p.get("closed") == 1;
         let (w, h) = fit(p.usize("w"), p.usize("h"), closed);
@@ -861,6 +867,17 @@ impl KnightGame {
 mod tests {
     use super::*;
     use crate::{generate, load};
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "knightstour",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("w=6,h=6", 0x99c9d22a7d13471b), ("w=6,h=6,closed=on", 0x9540cf9e323b2901)],
+            // A text over the cap and what is shown for it.
+            &[("w=5,h=5,closed=on", "w=5,h=6,closed=on"), ("w=4,h=4", "w=4,h=5")],
+        );
+    }
 
     /// Check a generated description by the rules, independently of the
     /// generator, and return the game.

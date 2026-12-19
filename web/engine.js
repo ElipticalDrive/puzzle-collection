@@ -99,8 +99,9 @@ export class Engine {
   /** What a save is of. Throws if it is not a whole save of this version. */
   saveInfo(save) {
     this.#call(this.#x.efpc_save_info, save);
-    const [id, params, solved, moves, ...seed] = this.#outText().split('\n');
-    return { id, params, seed: seed.join('\n'), solved: solved === '1', moves: Number(moves) };
+    // `made`: what the board was generated from; `params` is what is shown.
+    const [id, params, made, solved, moves, ...seed] = this.#outText().split('\n');
+    return { id, params, made, seed: seed.join('\n'), solved: solved === '1', moves: Number(moves) };
   }
 
   /** Show a saved game as it was left; `desc` is the description of the puzzle it names. */

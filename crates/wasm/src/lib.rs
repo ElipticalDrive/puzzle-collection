@@ -191,8 +191,9 @@ pub extern "C" fn efpc_save() {
     s.out = s.play.as_ref().map_or(Vec::new(), Play::save);
 }
 
-/// What a save is of, into the output buffer, as lines: id, parameters,
-/// 1 if solved else 0, moves applied; the rest is the seed.
+/// What a save is of, into the output buffer, as lines: id, parameters as
+/// shown, parameters its board was made from (what to generate the description
+/// with), 1 if solved else 0, moves applied; the rest is the seed.
 ///
 /// # Safety
 /// The pointer/length pair must be valid (see [`efpc_alloc`]).
@@ -201,7 +202,7 @@ pub unsafe extern "C" fn efpc_save_info(save: *const u8, save_len: usize) -> u32
     let info = Saved::parse(unsafe { bytes(save, save_len) }).map(|s| {
         // The client compares parameters as text, and an older save may lack a newer one.
         let params = efpc_core::normalize(s.id, s.params).unwrap_or_else(|_| s.params.to_string());
-        format!("{}\n{}\n{}\n{}\n{}", s.id, params, s.solved as u32, s.moves, s.seed).into_bytes()
+        format!("{}\n{}\n{}\n{}\n{}\n{}", s.id, params, s.params, s.solved as u32, s.moves, s.seed).into_bytes()
     });
     finish(&mut state(), info)
 }
@@ -633,6 +634,7 @@ mod tests {
         assert_eq!(efpc_draw_over(0.0, 0.0, 7.0, 7.0, 40.0, 0, 1.0, 0.0), over);
 
         saved_and_resumed();
+        saves_of_capped_parameters();
 
         let (id, id_len) = give(b"akari");
         assert_eq!(unsafe { efpc_icon(id, id_len) }, 0);
@@ -644,6 +646,30 @@ mod tests {
         let (s, len) = give(save);
         let failed = unsafe { efpc_save_info(s, len) };
         (failed, String::from_utf8(out()).unwrap())
+    }
+
+    /// Saves made by the code before caps were shown, from parameters over one:
+    /// id, those parameters, the FNV-1a of the board, moves applied, the save.
+    fn saves_of_capped_parameters() {
+        for line in include_str!("../../core/tests/raw_saves.txt").lines() {
+            let [id, params, hash, moves, hex] = line.split('\t').collect::<Vec<_>>()[..] else { panic!("{line}") };
+            let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
+            let save: Vec<u8> = (0..hex.len()).step_by(2).map(byte).collect();
+            let shown = efpc_core::normalize(id, params).unwrap();
+            assert_ne!(shown, params);
+            let (failed, text) = info(&save);
+            assert_eq!(failed, 0);
+            let lines: Vec<&str> = text.split('\n').collect();
+            assert_eq!(lines, [id, &shown, params, "0", moves, "raw"], "{id}");
+            let ((i, i_len), (p, p_len), (s, s_len)) = (give(id.as_bytes()), give(lines[2].as_bytes()), give(b"raw"));
+            assert_eq!(unsafe { efpc_generate(i, i_len, p, p_len, s, s_len) }, 0);
+            let desc = out();
+            let got = desc.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+            assert_eq!(format!("{got:016x}"), hash, "{id}: the board");
+            assert_eq!(resume(&save, &desc), 0, "{id}");
+            efpc_save();
+            assert_eq!(out(), save, "{id}: saved again");
+        }
     }
 
     fn resume(save: &[u8], desc: &[u8]) -> u32 {
@@ -686,7 +712,10 @@ mod tests {
         let before = seen();
         efpc_save();
         let save = out();
-        assert_eq!(info(&save), (0, format!("map\nw=12,h=9,n=14,c=4,m=1\n0\n{}\na seed\nof two lines", before.4)));
+        assert_eq!(
+            info(&save),
+            (0, format!("map\nw=12,h=9,n=14,c=4,m=1\nw=12,h=9,n=14,c=4,m=1\n0\n{}\na seed\nof two lines", before.4))
+        );
 
         *state() = State {
             play: None,

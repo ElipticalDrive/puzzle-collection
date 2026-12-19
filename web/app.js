@@ -672,7 +672,8 @@ async function show(game, record) {
   const busyTimer = setTimeout(() => { $('busy').hidden = false; }, 150);
   let desc;
   try {
-    desc = record?.desc ?? await generate(puzzle.id, game.params, game.seed);
+    // A save's board is made from its own parameters, which may be over a cap shown lower.
+    desc = record?.desc ?? await generate(puzzle.id, record ? engine.saveInfo(record.save).made : game.params, game.seed);
     // The game on screen could be played until now.
     saveNow();
     if (record) engine.resume(record.save, desc);

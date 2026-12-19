@@ -99,6 +99,10 @@ impl Puzzle for FiveCells {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        p.set("h", board_h(p.usize("w"), p.usize("h"), p.usize("k")) as i64);
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, k) = (p.usize("w"), p.usize("k"));
         let h = board_h(w, p.usize("h"), k);
@@ -1251,6 +1255,17 @@ mod tests {
     use crate::cursor::press_at;
     use crate::key;
     use std::collections::HashSet;
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "fivecells",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("w=5,h=5", 0xb20b5e936637d3d2), ("w=4,h=6,k=4", 0x84c215aaf54b0047)],
+            // A text over the cap and what is shown for it.
+            &[("w=3,h=3", "w=3,h=5"), ("w=2,h=2,k=8", "w=2,h=8,k=8")],
+        );
+    }
 
     fn regions_ok(w: usize, h: usize, k: usize, reg: &[u32]) {
         let mut count = vec![0usize; w * h / k];

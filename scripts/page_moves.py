@@ -1265,6 +1265,24 @@ async def two_tabs(board):
     return "two tabs of one puzzle: the other's moves are taken over and said, a fork keeps both"
 
 
+async def raw_save(board):
+    """A save without a kept description, made from parameters over a cap, resumes."""
+    lines = (Path(__file__).parent.parent / "crates/core/tests/raw_saves.txt").read_text().splitlines()
+    _, params, _, _, save = next(line for line in lines if line.startswith("map\t")).split("\t")
+    await board.open("lights", "w=5,h=5", "elsewhere")
+    await board.page.js(f"""new Promise((done) => {{ indexedDB.open('efpc').onsuccess = (e) => {{
+        const change = e.target.result.transaction('games', 'readwrite');
+        change.objectStore('games').put({{ id: 'map', at: Date.now(), first: Date.now(), open: 1,
+            save: new Uint8Array({list(bytes.fromhex(save))}) }});
+        change.oncomplete = () => done(true);
+    }}; }})""")
+    await board.page.js(f"location.hash = '#map/{params}/raw'")
+    await board.page.until("!document.getElementById('undo').disabled && location.hash.includes('n=50,')",
+                           "the save resumed, its count shown as capped")
+    await board.shot("f-caps-raw-save")
+    return "a save without a description from parameters over a cap: resumed with its move, the cap shown"
+
+
 # The record of Lights Off as the database holds it, or null.
 LIGHTS_RECORD = """new Promise((done) => { indexedDB.open('efpc-records').onsuccess = (e) => {
   const one = e.target.result.transaction('puzzles').objectStore('puzzles').get('lights');
@@ -1326,4 +1344,4 @@ PARTS = [("records", records), ("tree lanes", tree_lanes), ("beside the board", 
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),
          ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
-         ("leaving", leaving), ("first visit", first_visit), ("two tabs", two_tabs)]
+         ("leaving", leaving), ("first visit", first_visit), ("two tabs", two_tabs), ("raw save", raw_save)]

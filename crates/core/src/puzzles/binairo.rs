@@ -49,6 +49,11 @@ fn even(v: usize) -> usize {
     ((v + 1) & !1).min(MAX_SIDE)
 }
 
+/// Whether a board of `n` cells asked for as hard is made so.
+fn made_hard(n: usize, hard: bool) -> bool {
+    hard && n <= HARD_MAX
+}
+
 impl Puzzle for Binairo {
     fn id(&self) -> &'static str {
         "binairo"
@@ -89,6 +94,7 @@ impl Puzzle for Binairo {
     fn adjust(&self, p: &mut Params) {
         p.set("w", even(p.usize("w")) as i64);
         p.set("h", even(p.usize("h")) as i64);
+        p.set("diff", made_hard(p.usize("w") * p.usize("h"), p.get("diff") == 1) as i64);
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
@@ -724,7 +730,7 @@ fn forces(w: usize, h: usize, sol: &[u8], given: &[u8], unique: bool, hard: bool
 fn make_givens(w: usize, h: usize, sol: &[u8], unique: bool, hard: bool, rng: &mut Rng) -> Vec<u8> {
     let n = w * h;
     if n <= PRUNE_MAX {
-        let hard = hard && n <= HARD_MAX;
+        let hard = made_hard(n, hard);
         let mut given = vec![1u8; n];
         let mut order: Vec<u32> = (0..n as u32).collect();
         rng.shuffle(&mut order);
