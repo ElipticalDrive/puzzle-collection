@@ -39,6 +39,11 @@ static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("range", "Extra balls (up to)", 0, MAX_RANGE as i64, 0),
 ];
 
+/// The most balls, and the most extra ones, in a box of this size: a quarter of it.
+fn most_balls(w: usize, h: usize) -> usize {
+    (w * h / 4).max(1)
+}
+
 impl Puzzle for RayDeduction {
     fn id(&self) -> &'static str {
         "raydeduction"
@@ -72,11 +77,17 @@ impl Puzzle for RayDeduction {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        let most = most_balls(p.usize("w"), p.usize("h")) as i64;
+        p.set("balls", p.get("balls").min(most));
+        p.set("range", p.get("range").min(most));
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let base = p.usize("balls").clamp(1, (w * h / 4).max(1));
+        let base = p.usize("balls").clamp(1, most_balls(w, h));
         // Never more extra balls than the usual most, a quarter of the box.
-        let range = p.usize("range").min((w * h / 4).max(1));
+        let range = p.usize("range").min(most_balls(w, h));
         let count = base + rng.below(range + 1);
         let mut cells: Vec<u32> = (0..(w * h) as u32).collect();
         // Partial shuffle: the first `count` entries are the balls.
@@ -734,6 +745,20 @@ impl RayGame {
 mod tests {
     use super::*;
     use crate::{generate, load};
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "raydeduction",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("w=5,h=5,balls=6,range=6", 0x15212a594197cef7), ("w=8,h=8,balls=5,range=2", 0x85ec6d03a78c6b30)],
+            // A text over the cap and what is shown for it.
+            &[
+                ("w=5,h=5,balls=3,range=50", "w=5,h=5,balls=3,range=6"),
+                ("w=4,h=4,balls=9,range=9", "w=4,h=4,balls=4,range=4"),
+            ],
+        );
+    }
 
     fn grid(w: usize, h: usize, balls: &[(usize, usize)]) -> Vec<bool> {
         let mut g = vec![false; w * h];

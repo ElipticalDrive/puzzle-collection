@@ -38,6 +38,11 @@ static SPEC: [ParamSpec; 6] = [
     ParamSpec::int("moves", "Scramble turns (0 = automatic)", 0, MAX_MOVES as i64, 0),
 ];
 
+/// The block asked for, at most as large as the board's shorter side.
+fn block(w: usize, h: usize, k: usize) -> usize {
+    k.min(w).min(h)
+}
+
 impl Puzzle for Twiddle {
     fn id(&self) -> &'static str {
         "twiddle"
@@ -79,9 +84,13 @@ impl Puzzle for Twiddle {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        p.set("k", block(p.usize("w"), p.usize("h"), p.usize("k")) as i64);
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let k = p.usize("k").min(w).min(h);
+        let k = block(w, h, p.usize("k"));
         let (rows, orient) = (p.get("rows") == 1, p.get("orient") == 1);
         let moves = match p.usize("moves") {
             0 => 4 * w * h,
@@ -821,6 +830,17 @@ mod tests {
     use super::*;
     use crate::cursor::press_at;
     use crate::key;
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "twiddle",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("w=3,h=4,k=3", 0x4f4dac7c3312c789), ("w=5,h=5,k=2", 0xdc3e3a06741a224f)],
+            // A text over the cap and what is shown for it.
+            &[("w=3,h=4,k=5", "w=3,h=4,k=3"), ("w=6,h=2,k=4", "w=6,h=2,k=2")],
+        );
+    }
 
     fn describe(w: usize, h: usize, k: usize, rows: bool, orient: bool, tiles: &[u32]) -> Vec<u8> {
         let mut out = Writer::new();

@@ -41,6 +41,11 @@ static DIFF: [&str; 2] = ["easy", "hard"];
 static SPEC: [ParamSpec; 2] =
     [ParamSpec::int("n", "Size", MIN_N as i64, MAX_N as i64, 5), ParamSpec::choice("diff", "Difficulty", &DIFF, 0)];
 
+/// Whether a board asked for as hard is made so.
+fn made_hard(n: usize, diff: i64) -> bool {
+    diff == 1 && n <= HARD_LIMIT
+}
+
 impl Puzzle for Skyscrapers {
     fn id(&self) -> &'static str {
         "skyscrapers"
@@ -77,9 +82,13 @@ impl Puzzle for Skyscrapers {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        p.set("diff", made_hard(p.usize("n"), p.get("diff")) as i64);
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let n = p.usize("n");
-        let hard = p.get("diff") == 1 && n <= HARD_LIMIT;
+        let hard = made_hard(n, p.get("diff"));
         let (sol, shown, given) = make(n, hard, rng);
         let mut out = Writer::new();
         out.var(n as u64);
@@ -819,6 +828,17 @@ impl Rules for SkGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "skyscrapers",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("n=5,diff=hard", 0x6c4f6765f4fbd230), ("n=9,diff=easy", 0x646972f67004bff5)],
+            // A text over the cap and what is shown for it.
+            &[("n=9,diff=hard", "n=9,diff=easy")],
+        );
+    }
 
     fn game(n: usize, diff: &str, seed: &str) -> (Vec<u8>, SkGame) {
         let desc = crate::generate("skyscrapers", &format!("n={n},diff={diff}"), seed).unwrap();

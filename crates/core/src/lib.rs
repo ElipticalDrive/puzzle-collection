@@ -13,6 +13,8 @@
 //! [`puzzles::all`]. No JavaScript changes are needed; the web client builds
 //! its menus from [`catalog_json`] and draws whatever the puzzle emits.
 
+#[cfg(test)]
+mod capped;
 pub mod codec;
 pub mod cursor;
 pub mod draw;

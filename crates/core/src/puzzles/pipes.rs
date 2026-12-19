@@ -55,6 +55,12 @@ static SPEC: [ParamSpec; 4] = [
     ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
+/// Whether a board can be made with one solution. With wrap and a side of 2,
+/// two cells join on either side alike: never one solution.
+fn can_be_unique(w: usize, h: usize, wrap: bool) -> bool {
+    !(wrap && w.min(h) == 2)
+}
+
 impl Puzzle for Pipes {
     fn id(&self) -> &'static str {
         "pipes"
@@ -95,12 +101,17 @@ impl Puzzle for Pipes {
         true
     }
 
+    fn adjust(&self, p: &mut Params) {
+        if !can_be_unique(p.usize("w"), p.usize("h"), p.get("wrap") == 1) {
+            p.set("unique", 0);
+        }
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let n = w * h;
         let wrap = p.get("wrap") == 1;
-        // With wrap and a side of 2, two cells join on either side alike: never one solution.
-        let unique = p.get("unique") == 1 && !(wrap && w.min(h) == 2);
+        let unique = p.get("unique") == 1 && can_be_unique(w, h, wrap);
         let mut sol = if unique { grow_unique(w, h, wrap, rng)? } else { grow(w, h, wrap, rng) };
         let mut turns: Vec<u8> = (0..n).map(|_| rng.below(4) as u8).collect();
         let cur: Vec<u8> = sol.iter().zip(&turns).map(|(&m, &q)| rot(m, q)).collect();
@@ -1123,6 +1134,21 @@ mod tests {
     use super::*;
     use crate::cursor::press_at;
     use crate::{generate, key, load};
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "pipes",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[
+                ("w=5,h=5,wrap=on,unique=on", 0x4e5761679f07244a),
+                ("w=2,h=5,wrap=off,unique=on", 0x52d3eeb21c50db3d),
+                ("w=2,h=4,wrap=on,unique=off", 0xcc6a9e3906aebfa7),
+            ],
+            // A text over the cap and what is shown for it.
+            &[("w=2,h=4,wrap=on,unique=on", "w=2,h=4,wrap=on,unique=off")],
+        );
+    }
 
     fn desc(w: usize, h: usize, seed: &str) -> Vec<u8> {
         generate("pipes", &format!("w={w},h={h}"), seed).unwrap()

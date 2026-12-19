@@ -48,6 +48,11 @@ static SPEC: [ParamSpec; 3] = [
 /// Number of ships of each length; index 0 is unused.
 type Fleet = [u32; MAX_LEN + 1];
 
+/// The longest ship a board of this size is given: one along its longer side.
+fn longest_that_fits(w: usize, h: usize, longest: usize) -> usize {
+    longest.min(w.max(h))
+}
+
 impl Puzzle for Battleships {
     fn id(&self) -> &'static str {
         "battleships"
@@ -80,9 +85,14 @@ impl Puzzle for Battleships {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        let longest = longest_that_fits(p.usize("w"), p.usize("h"), p.usize("longest"));
+        p.set("longest", longest as i64);
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let longest = p.usize("longest").min(w.max(h));
+        let longest = longest_that_fits(w, h, p.usize("longest"));
         let want = fleet_for(w, h, longest);
         loop {
             let (ship, fleet) = place(w, h, &want, rng);
@@ -1063,6 +1073,17 @@ impl Rules for ShipsGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "battleships",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("w=8,h=8,longest=4", 0x9ff9a41fed7bbc37), ("w=5,h=6,longest=6", 0xc27ddb21044835e2)],
+            // A text over the cap and what is shown for it.
+            &[("w=5,h=5,longest=8", "w=5,h=5,longest=5"), ("w=5,h=7,longest=8", "w=5,h=7,longest=7")],
+        );
+    }
 
     fn make(params: &str, seed: &str) -> (Vec<u8>, Desc) {
         let desc = crate::generate("battleships", params, seed).unwrap();

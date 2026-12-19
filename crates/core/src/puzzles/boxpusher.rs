@@ -54,6 +54,11 @@ static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("depth", "Pushes per box", 4, 1000, 20),
 ];
 
+/// The most boxes a board of this size is given.
+fn most_boxes(w: usize, h: usize) -> usize {
+    ((w - 2) * (h - 2) / ROOM_PER_BOX).max(1)
+}
+
 impl Puzzle for BoxPusher {
     fn id(&self) -> &'static str {
         "boxpusher"
@@ -88,6 +93,10 @@ impl Puzzle for BoxPusher {
             ("60×40, 30 boxes", "w=60,h=40,boxes=30,depth=20"),
             ("200×150, 200 boxes", "w=200,h=150,boxes=200,depth=20"),
         ]
+    }
+
+    fn adjust(&self, p: &mut Params) {
+        p.set("boxes", p.get("boxes").min(most_boxes(p.usize("w"), p.usize("h")) as i64));
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
@@ -194,7 +203,7 @@ impl Level {
 // ---------------------------------------------------------------- generator
 
 fn make(w: usize, h: usize, boxes: usize, depth: usize, rng: &mut Rng) -> Option<Level> {
-    let boxes = boxes.min((w - 2) * (h - 2) / ROOM_PER_BOX).max(1);
+    let boxes = boxes.min(most_boxes(w, h)).max(1);
     let mut best: Option<((usize, usize), Level)> = None;
     let mut work = 0;
     for attempt in 0..TRIES * 25 {
@@ -1092,6 +1101,17 @@ impl BoxGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "boxpusher",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("w=8,h=8,boxes=4", 0x2994c3f25a1504db), ("w=9,h=9,boxes=2", 0x91d0f81ce5bf5dfe)],
+            // A text over the cap and what is shown for it.
+            &[("w=8,h=8,boxes=30", "w=8,h=8,boxes=4")],
+        );
+    }
 
     fn level(w: usize, h: usize, boxes: usize, depth: usize, seed: u64) -> Level {
         make(w, h, boxes, depth, &mut Rng::new(seed)).expect("a level")

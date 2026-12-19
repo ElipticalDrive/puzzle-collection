@@ -38,6 +38,11 @@ static SPEC: [ParamSpec; 2] = [
     ParamSpec::int("k", "Stars per line", 1, MAX_K as i64, 1),
 ];
 
+/// The most stars a line of an `n`×`n` board is given.
+fn most_stars(n: usize) -> usize {
+    n / 4
+}
+
 impl Puzzle for StarBattle {
     fn id(&self) -> &'static str {
         "starbattle"
@@ -72,9 +77,13 @@ impl Puzzle for StarBattle {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        p.set("k", p.get("k").min(most_stars(p.usize("n")) as i64));
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let n = p.usize("n");
-        let board = build(n, p.usize("k").min(n / 4), rng)?;
+        let board = build(n, p.usize("k").min(most_stars(n)), rng)?;
         let mut out = Writer::new();
         out.var(n as u64);
         out.var(board.k as u64);
@@ -979,6 +988,17 @@ mod tests {
     use super::*;
     use crate::cursor::press_at;
     use crate::key;
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "starbattle",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("n=8,k=2", 0x1f56eee1ac0dcdd0), ("n=6,k=1", 0x43016121ba03a465)],
+            // A text over the cap and what is shown for it.
+            &[("n=8,k=3", "n=8,k=2"), ("n=6,k=3", "n=6,k=1")],
+        );
+    }
 
     /// The rules, checked from scratch.
     fn check(n: usize, b: &Board) {

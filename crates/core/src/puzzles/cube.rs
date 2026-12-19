@@ -64,6 +64,13 @@ static SPEC: [ParamSpec; 3] = [
     ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 4),
 ];
 
+/// Widen the narrower side (a row of triangles is half as wide as it has cells).
+fn grow(s: &Solid, w: &mut usize, h: &mut usize) {
+    let wide = if s.tri { *w as f32 / 2.0 } else { *w as f32 };
+    let high = if s.tri { *h as f32 * RH } else { *h as f32 };
+    if (wide <= high && *w < MAX_SIDE) || *h == MAX_SIDE { *w += 1 } else { *h += 1 }
+}
+
 impl Puzzle for Cube {
     fn id(&self) -> &'static str {
         "cube"
@@ -104,19 +111,23 @@ impl Puzzle for Cube {
         true
     }
 
+    fn adjust(&self, p: &mut Params) {
+        // A board needs a cell for every face and one to start on.
+        let s = Solid::build(p.usize("solid"));
+        let (mut w, mut h) = (p.usize("w"), p.usize("h"));
+        while w * h < s.nf + 1 {
+            grow(&s, &mut w, &mut h);
+        }
+        p.set("w", w as i64);
+        p.set("h", h as i64);
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let kind = p.usize("solid");
         let s = Solid::build(kind);
         let (mut w, mut h) = (p.usize("w"), p.usize("h"));
-        // Widen the narrower side (a row of triangles is half as wide as it has cells).
-        let tri = s.tri;
-        let grow = |w: &mut usize, h: &mut usize| {
-            let wide = if tri { *w as f32 / 2.0 } else { *w as f32 };
-            let high = if tri { *h as f32 * RH } else { *h as f32 };
-            if (wide <= high && *w < MAX_SIDE) || *h == MAX_SIDE { *w += 1 } else { *h += 1 }
-        };
         while w * h < s.nf + 1 {
-            grow(&mut w, &mut h);
+            grow(&s, &mut w, &mut h);
         }
         loop {
             for _ in 0..TRIES {
@@ -165,7 +176,7 @@ impl Puzzle for Cube {
                     return Ok(out.0);
                 }
             }
-            grow(&mut w, &mut h);
+            grow(&s, &mut w, &mut h);
         }
     }
 
@@ -1267,6 +1278,17 @@ impl Rules for CubeGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "cube",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("w=4,h=4", 0xc63aa3e2d827fb88), ("w=5,h=3", 0x271eb773656c8f45)],
+            // A text over the cap and what is shown for it.
+            &[("w=2,h=2", "w=3,h=3")],
+        );
+    }
 
     fn identity() -> [u8; MAXF] {
         let mut id = [0u8; MAXF];

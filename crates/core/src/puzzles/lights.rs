@@ -27,6 +27,11 @@ const FADE_MS: u32 = 150;
 static SPEC: [ParamSpec; 2] =
     [ParamSpec::int("w", "Width", 1, MAX_SIDE as i64, 5), ParamSpec::int("h", "Height", 1, MAX_SIDE as i64, 5)];
 
+/// The width a board is made with: one of a single cell gets a second.
+fn width(w: usize, h: usize) -> usize {
+    if w * h < 2 { 2 } else { w }
+}
+
 impl Puzzle for Lights {
     fn id(&self) -> &'static str {
         "lights"
@@ -60,11 +65,13 @@ impl Puzzle for Lights {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        p.set("w", width(p.usize("w"), p.usize("h")) as i64);
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
-        let (mut w, h) = (p.usize("w"), p.usize("h"));
-        if w * h < 2 {
-            w = 2;
-        }
+        let h = p.usize("h");
+        let w = width(p.usize("w"), h);
         let n = w * h;
         let mut press = vec![0u8; n];
         let mut i = 0;
@@ -350,6 +357,17 @@ mod tests {
     use super::*;
     use crate::cursor::press_at;
     use crate::{generate, key, load};
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "lights",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("w=5,h=5", 0x02be64495e8b9651), ("w=2,h=1", 0x847b8490455a3634)],
+            // A text over the cap and what is shown for it.
+            &[("w=1,h=1", "w=2,h=1")],
+        );
+    }
 
     fn blank(w: usize, h: usize) -> LightsGame {
         let n = w * h;

@@ -44,6 +44,11 @@ static SPEC: [ParamSpec; 4] = [
     ParamSpec::choice("diff", "Difficulty", &["easy", "hard"], 0),
 ];
 
+/// A side as it is made: every line holds as many of one symbol as of the other.
+fn even(v: usize) -> usize {
+    ((v + 1) & !1).min(MAX_SIDE)
+}
+
 impl Puzzle for Binairo {
     fn id(&self) -> &'static str {
         "binairo"
@@ -81,8 +86,12 @@ impl Puzzle for Binairo {
         ]
     }
 
+    fn adjust(&self, p: &mut Params) {
+        p.set("w", even(p.usize("w")) as i64);
+        p.set("h", even(p.usize("h")) as i64);
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
-        let even = |v: usize| ((v + 1) & !1).min(MAX_SIDE);
         let (w, h) = (even(p.usize("w")), even(p.usize("h")));
         let unique = p.get("unique") == 1;
         let hard = p.get("diff") == 1;
@@ -1085,6 +1094,17 @@ mod tests {
     use super::*;
     use crate::cursor::press_at;
     use crate::{generate, key, load};
+
+    #[test]
+    fn a_capped_value_is_shown_and_boards_within_the_cap_are_unchanged() {
+        crate::capped::check(
+            "binairo",
+            // FNV-1a of boards made before the cap was part of normalizing.
+            &[("w=6,h=8", 0xc236ade4f3e7e6d8), ("w=10,h=10,unique=on", 0xfa8880baf29e5235)],
+            // A text over the cap and what is shown for it.
+            &[("w=7,h=9", "w=8,h=10"), ("w=9,h=9,unique=on", "w=10,h=10,unique=on")],
+        );
+    }
 
     /// Count the grids (at most 2) that fit the clues, by plain backtracking
     /// over whole rows. Independent of the solver.
