@@ -81,11 +81,12 @@ const TOOK_OLD_KEYS: [&str; 26] = [
 
 /// The puzzles whose pointer input once did something else: Map Coloring's drags
 /// changed the game while held and now do so at release, Planar Untangle's
-/// presses took a point from less far. A journal of the new kind says so with
+/// presses took a point from less far, Masyu's clicks drew a line and its strokes
+/// could cross themselves. A journal of the new kind says so with
 /// the key [`NEW_DRAGS`], written before the first press; up to there a journal
 /// is replayed as the old puzzle played it, which the game is told with [`OLD_DRAGS`] (not written).
 /// No page sends either: they are no characters.
-const RELEASE_DRAGS: [&str; 2] = ["map", "untangle"];
+const RELEASE_DRAGS: [&str; 3] = ["map", "masyu", "untangle"];
 pub(crate) const NEW_DRAGS: u32 = 0x11_0000;
 pub(crate) const OLD_DRAGS: u32 = 0x11_0001;
 
@@ -553,7 +554,7 @@ mod tests {
         }
     }
 
-    /// Saves written when undo was a stack: the save in hex, then the status
+    /// Saves written when undo was a stack (Masyu's: when a click drew a line): the save in hex, then the status
     /// line, the moves applied and how many undos and redos there were. They
     /// hold drags, undos amid a drag, moves after an undo, a restart and a solve.
     #[test]
