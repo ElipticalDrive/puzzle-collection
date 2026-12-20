@@ -12,7 +12,9 @@
 //! on every line's count, the three totals, and for "hard" a bounded search)
 //! proves the solution unique, and monsters are revealed as givens where it
 //! cannot (then given back one by one while the proof holds). Above that
-//! limit any answer that fits the clues and totals wins.
+//! limit any answer that fits the clues and totals wins, unless the setting
+//! "unique" is on: then [`peel`] chooses the givens, with a [`Prover`] that
+//! keeps every line's bounds up to date and so does linear work in all.
 
 use crate::game::cell_at;
 use crate::{
@@ -34,11 +36,13 @@ const LETTER: [&str; 3] = ["G", "V", "Z"];
 const NAMES: [&str; 3] = ["Ghost", "Vampire", "Zombie"];
 
 static DIFF: [&str; 2] = ["easy", "hard"];
-static SPEC: [ParamSpec; 4] = [
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 5] = [
     ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 4),
     ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 4),
     ParamSpec::int("mirrors", "Mirrors (%)", 10, 50, 30),
     ParamSpec::choice("diff", "Difficulty", &DIFF, 0),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 impl Puzzle for Haunted {
@@ -56,21 +60,22 @@ impl Puzzle for Haunted {
          right-click clears. A number counts what you see looking in along its row or column, bouncing off the \
          diagonal mirrors: vampires only before the first mirror, ghosts only after it, zombies always, and a \
          monster passed twice counts twice. The status gives the totals of each kind. Grey cells are given. \
-         Up to about 3000 cells there is exactly one solution; beyond that any answer that fits the numbers \
-         and totals wins."
+         With unique solution on there is exactly one solution at every size, so every cell can be found by \
+         reasoning; on boards of more than 3000 cells that takes about two monsters in three given. With it off \
+         there is exactly one up to 3000 cells; beyond that any answer that fits the numbers and totals wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("4x4", "w=4,h=4,mirrors=30,diff=easy"),
-            ("5x5", "w=5,h=5,mirrors=30,diff=easy"),
-            ("7x7", "w=7,h=7,mirrors=30,diff=easy"),
-            ("10x10", "w=10,h=10,mirrors=30,diff=easy"),
-            ("20x15", "w=20,h=15,mirrors=30,diff=easy"),
-            ("60x40", "w=60,h=40,mirrors=30,diff=easy"),
-            ("300x200", "w=300,h=200,mirrors=30,diff=easy"),
+            ("4x4", "w=4,h=4,mirrors=30,diff=easy,unique=on"),
+            ("5x5", "w=5,h=5,mirrors=30,diff=easy,unique=on"),
+            ("7x7", "w=7,h=7,mirrors=30,diff=easy,unique=on"),
+            ("10x10", "w=10,h=10,mirrors=30,diff=easy,unique=on"),
+            ("20x15", "w=20,h=15,mirrors=30,diff=easy,unique=on"),
+            ("60x40", "w=60,h=40,mirrors=30,diff=easy,unique=on"),
+            ("300x200", "w=300,h=200,mirrors=30,diff=easy,unique=on"),
         ]
     }
 
@@ -81,6 +86,8 @@ impl Puzzle for Haunted {
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, pct, hard) = (p.usize("w"), p.usize("h"), p.usize("mirrors"), p.get("diff") == 1);
         let n = w * h;
+        // Up to the limit every board is proved unique as it is.
+        let unique = p.get("unique") == 1;
         let (mut best_code, mut best_given): (Vec<u8>, Vec<bool>) = (Vec::new(), Vec::new());
         let mut best = usize::MAX;
         let attempts = if n > PROVE_LIMIT {
@@ -95,7 +102,13 @@ impl Puzzle for Haunted {
         for _ in 0..attempts {
             let code = random_code(w, h, pct, rng);
             if n > PROVE_LIMIT {
-                (best_code, best_given) = (code, vec![false; n]);
+                (best_code, best_given) = if unique {
+                    let t = Topo::build(w, h, code);
+                    let given = peel(&t, rng);
+                    (t.code, given)
+                } else {
+                    (code, vec![false; n])
+                };
                 break;
             }
             let t = Topo::build(w, h, code);
@@ -521,6 +534,178 @@ fn plan(t: &Topo, hard: bool, rng: &mut Rng) -> Vec<bool> {
         if !solves(t, &given, hard) {
             given[i] = true;
         }
+    }
+    let monsters = t.code.iter().filter(|&&c| c >= 2).count();
+    if given.iter().filter(|g| **g).count() == monsters {
+        // Everything given would start solved; the totals decide the last one.
+        let last = (0..n).filter(|&i| given[i]).nth(rng.below(monsters)).unwrap();
+        given[last] = false;
+    }
+    given
+}
+
+/// The same deductions as [`propagate`], kept up to date: each line's bounds
+/// and the totals follow every change of a cell. A line is read only once its
+/// count equals one of its bounds, and each total forces the board once.
+struct Prover<'a> {
+    t: &'a Topo,
+    cand: Vec<u8>,
+    lo: Vec<u32>,
+    hi: Vec<u32>,
+    /// Lines to read.
+    tight: Vec<u32>,
+    /// Cells that may hold each monster, and cells that must.
+    may: [u32; 3],
+    must: [u32; 3],
+}
+
+impl<'a> Prover<'a> {
+    fn new(t: &'a Topo) -> Prover<'a> {
+        let cand = base(t, &vec![false; t.code.len()]);
+        let (mut lo, mut hi) = (vec![0; t.lines()], vec![0; t.lines()]);
+        for l in 0..t.lines() {
+            crate::work::tick(t.line(l).len());
+            for &e in t.line(l) {
+                let (a, b) = bounds(cand[(e >> 1) as usize], e & 1 == 1);
+                lo[l] += a;
+                hi[l] += b;
+            }
+        }
+        let tight = (0..t.lines()).filter(|&l| lo[l] == t.clue[l] || hi[l] == t.clue[l]).map(|l| l as u32).collect();
+        let monsters = t.code.iter().filter(|&&c| c >= 2).count() as u32;
+        let mut p = Prover { t, cand, lo, hi, tight, may: [monsters; 3], must: [0; 3] };
+        p.drain();
+        p
+    }
+
+    fn open(&self, c: usize) -> bool {
+        self.cand[c].count_ones() > 1
+    }
+
+    fn narrow(&mut self, c: usize, mask: u8) {
+        let old = self.cand[c];
+        if mask == old {
+            return;
+        }
+        debug_assert!(mask & old == mask && self.t.code[c] >= 2 && mask >> (self.t.code[c] - 2) & 1 == 1);
+        self.cand[c] = mask;
+        for m in 0..3 {
+            if old >> m & 1 == 1 && mask >> m & 1 == 0 {
+                self.may[m] -= 1;
+            }
+            if mask == 1 << m {
+                self.must[m] += 1;
+            }
+        }
+        crate::work::tick(self.t.cell(c).len() + 1);
+        for &e in self.t.cell(c) {
+            let (l, after) = ((e >> 1) as usize, e & 1 == 1);
+            let ((a, b), (x, y)) = (bounds(old, after), bounds(mask, after));
+            if a == x && b == y {
+                continue;
+            }
+            self.lo[l] = self.lo[l] + x - a;
+            self.hi[l] = self.hi[l] + y - b;
+            if self.lo[l] == self.t.clue[l] || self.hi[l] == self.t.clue[l] {
+                self.tight.push(l as u32);
+            }
+        }
+    }
+
+    /// Deduce all that follows.
+    fn drain(&mut self) {
+        loop {
+            while let Some(l) = self.tight.pop() {
+                let (t, l) = (self.t, l as usize);
+                if self.lo[l] == self.hi[l] {
+                    continue;
+                }
+                let low = self.lo[l] == t.clue[l];
+                crate::work::tick(t.line(l).len());
+                for &e in t.line(l) {
+                    let (c, after) = ((e >> 1) as usize, e & 1 == 1);
+                    let (a, b) = bounds(self.cand[c], after);
+                    if a != b {
+                        let want = if low { a } else { b };
+                        let keep = (0..3).filter(|&m| contrib(m, after) == want).fold(0, |k, m| k | 1 << m);
+                        self.narrow(c, self.cand[c] & keep);
+                    }
+                }
+            }
+            let Some((m, force)) = (0..3).find_map(|m| {
+                let want = self.t.target[m];
+                (self.may[m] == want && self.must[m] < want)
+                    .then_some((m, true))
+                    .or((self.must[m] == want && self.may[m] > want).then_some((m, false)))
+            }) else {
+                return;
+            };
+            crate::work::tick(self.cand.len());
+            for c in 0..self.cand.len() {
+                let mask = self.cand[c];
+                if mask >> m & 1 == 1 && mask != 1 << m {
+                    self.narrow(c, if force { 1 << m } else { mask & !(1 << m) });
+                }
+            }
+        }
+    }
+
+    fn reveal(&mut self, c: usize, given: &mut [bool]) {
+        if self.open(c) {
+            given[c] = true;
+            self.narrow(c, 1 << (self.t.code[c] - 2));
+        }
+    }
+}
+
+/// The givens of a large board with a unique solution. A ghost and a zombie
+/// met only after mirrors look alike to every line, so one of the two kinds
+/// is shown (the rarer). Then lines are taken, the most lopsided first: of the
+/// cells still adding an unknown amount to a line, the smaller group (those
+/// that add, or those that do not) is revealed, and the count settles the rest.
+fn peel(t: &Topo, rng: &mut Rng) -> Vec<bool> {
+    let n = t.code.len();
+    let mut given = vec![false; n];
+    let mut p = Prover::new(t);
+    let rare = if t.target[0] <= t.target[2] { 0 } else { 2 };
+    for (c, &code) in t.code.iter().enumerate() {
+        if code == 2 + rare {
+            p.reveal(c, &mut given);
+            p.drain();
+        }
+    }
+    let mut lines = t.all_lines();
+    rng.shuffle(&mut lines);
+    let (mut adds, mut not): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    // The smaller group's largest share of the line's unknowns, in tenths.
+    for share in 1..=5 {
+        for &l in &lines {
+            adds.clear();
+            not.clear();
+            crate::work::tick(t.line(l as usize).len());
+            for &e in t.line(l as usize) {
+                let (c, after) = ((e >> 1) as usize, e & 1 == 1);
+                let (a, b) = bounds(p.cand[c], after);
+                if a != b {
+                    let group = if contrib(t.code[c] as usize - 2, after) == b { &mut adds } else { &mut not };
+                    group.push(c);
+                }
+            }
+            let small = if adds.len() < not.len() { &adds } else { &not };
+            if small.len() * 10 <= (adds.len() + not.len()) * share {
+                for &c in small {
+                    p.reveal(c, &mut given);
+                }
+                p.drain();
+            }
+        }
+    }
+    // Whatever no line settles: cells on none, and those lines cannot tell apart.
+    let mut rest: Vec<usize> = (0..n).filter(|&i| p.open(i)).collect();
+    rng.shuffle(&mut rest);
+    for c in rest {
+        p.reveal(c, &mut given);
+        p.drain();
     }
     let monsters = t.code.iter().filter(|&&c| c >= 2).count();
     if given.iter().filter(|g| **g).count() == monsters {
@@ -959,6 +1144,75 @@ mod tests {
         let mut game = load("haunted", &desc).unwrap();
         assert!(game.solve() && game.solved());
     }
+
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        let mut checked = 0;
+        for diff in ["easy", "hard"] {
+            for pct in [10, 30, 50] {
+                for (w, h) in [(3, 3), (4, 3), (4, 4), (5, 4), (6, 5)] {
+                    for seed in 0..7 {
+                        let params = format!("w={w},h={h},mirrors={pct},diff={diff},unique=on");
+                        let desc = generate("haunted", &params, &format!("u{seed}")).unwrap();
+                        let (w, h, code, given) = decode(&desc).unwrap();
+                        if (0..w * h).filter(|&i| code[i] >= 2 && !given[i]).count() <= 11 {
+                            assert_eq!(solutions(w, h, &code, &given), 1, "{params} u{seed}");
+                            checked += 1;
+                        }
+                        // The large boards' choice of givens, on the same board.
+                        let t = Topo::build(w, h, code.clone());
+                        let given = peel(&t, &mut Rng::new(seed));
+                        let open = (0..w * h).filter(|&i| code[i] >= 2 && !given[i]).count();
+                        assert!(open >= 1);
+                        if open <= 11 {
+                            assert_eq!(solutions(w, h, &code, &given), 1, "peel {params} {seed}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked >= 200, "only {checked} boards checked");
+    }
+
+    #[test]
+    fn large_unique_boards_are_proved() {
+        for (w, h, pct) in [(61, 50, 30), (4, 1000, 10), (1000, 4, 50), (100, 100, 10), (100, 100, 50), (300, 200, 30)]
+        {
+            let params = format!("w={w},h={h},mirrors={pct},unique=on");
+            let (desc, done) = crate::work::counted(|| generate("haunted", &params, "big").unwrap());
+            crate::work::within(done, 40, w * h);
+            let (_, _, code, given) = decode(&desc).unwrap();
+            let monsters = code.iter().filter(|&&c| c >= 2).count();
+            let shown = given.iter().filter(|g| **g).count();
+            println!("{params}: {shown} given of {monsters}");
+            assert!(shown < monsters && shown * 10 <= monsters * 8, "{params}: {shown} of {monsters}");
+            let t = Topo::build(w, h, code);
+            assert!(solves(&t, &given, false), "{params}");
+        }
+    }
+
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, seed, before) in BEFORE {
+            let hash = |params: &str| {
+                let d = generate("haunted", params, seed).unwrap();
+                d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+            };
+            assert_eq!(hash(params), before, "{params}");
+            assert_eq!(hash(&format!("{params},unique=off")), before, "{params}");
+        }
+    }
+
+    const BEFORE: [(&str, &str, u32); 7] = [
+        ("", "s1", 0xa4b18c79),
+        ("w=7,h=7,diff=hard", "s2", 0x8fe4e9e9),
+        ("w=20,h=15,mirrors=45", "s3", 0x52b90de3),
+        ("w=60,h=50,diff=hard", "s4", 0xb15133a5),
+        ("w=61,h=50", "s5", 0x75bda7bb),
+        ("w=300,h=200", "s6", 0x8c95ce2b),
+        ("w=3,h=1000,mirrors=10", "s7", 0x0a9b55ee),
+    ];
 
     #[test]
     fn largest_board_generates_quickly() {
