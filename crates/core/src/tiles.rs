@@ -45,7 +45,7 @@ pub trait Tiles {
 }
 
 /// The pixels a frame fills, and where the board is on them.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Frame {
     pub width: usize,
     pub height: usize,

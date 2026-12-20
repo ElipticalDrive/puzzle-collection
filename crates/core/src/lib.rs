@@ -26,6 +26,7 @@ pub mod params;
 pub mod puzzles;
 pub mod rng;
 pub mod save;
+pub mod solid;
 pub mod tiles;
 mod work;
 
@@ -38,6 +39,7 @@ pub use mistakes::{Look, Mistake};
 pub use params::{Kind, ParamSpec, Params};
 pub use rng::Rng;
 pub use save::{Command, Play, Saved};
+pub use solid::{Solid, Spot, Turn, Typed};
 pub use tiles::{Frame, TileGrid, TilePainter, Tiles};
 
 /// Look a puzzle kind up by its id.

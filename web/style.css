@@ -239,6 +239,7 @@ main {
   background: radial-gradient(circle at 0.475em 50%, var(--panel) 0.3em, transparent 0.34em) var(--ink-soft);
 }
 .switch[aria-checked="true"] { color: var(--ink); }
+.switch:disabled, .switch[aria-disabled="true"] { opacity: 0.5; }
 .switch[aria-checked="true"]::after {
   background: radial-gradient(circle at 1.225em 50%, var(--panel) 0.3em, transparent 0.34em) var(--accent);
 }

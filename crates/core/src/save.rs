@@ -31,7 +31,7 @@
 //!
 //! `dx` and `dy` are zigzag `var`s: steps from the pointer's last position.
 
-use crate::{Button, Game, Input, Params, Reader, Writer, find, load};
+use crate::{Button, Game, Input, Params, Reader, Spot, Turn, Typed, Writer, find, load};
 
 /// The first byte of a save. Raise it when the layout changes.
 pub const VERSION: u8 = 1;
@@ -98,6 +98,9 @@ pub(crate) const NEW_BUMPS: u32 = 0x11_0002;
 /// colour every region passed.
 pub(crate) const NEW_TARGET: u32 = 0x11_0003;
 
+/// A point that is off every board.
+const OFF: (f32, f32) = (-1.0, -1.0);
+
 const DOWN: u8 = 8;
 const DRAG: u8 = 12;
 const UP: u8 = 16;
@@ -156,6 +159,8 @@ pub struct Play {
     noted_scale: f32,
     /// The inputs come from a journal, not from the player.
     replaying: bool,
+    /// What a press on the board's body holds (see [`Play::solid_pointer`]).
+    grip: Option<Spot>,
 }
 
 impl Play {
@@ -181,6 +186,7 @@ impl Play {
             scale: 0.0,
             noted_scale: 0.0,
             replaying: false,
+            grip: None,
         })
     }
 
@@ -192,6 +198,46 @@ impl Play {
     /// See [`crate::Rules::hover`].
     pub fn hover(&mut self, at: Option<(f32, f32)>) -> bool {
         self.game.hover(at)
+    }
+
+    /// The pointer (0 down, 1 dragged, 2 up) on the body of a board that has
+    /// one, turned so, at a point of the screen's plane: played and journalled
+    /// as the press on the flat board that does the same. Within the part it
+    /// went down on the pointer has not moved, and beside the body it is off
+    /// the board. Returns true if the display changed.
+    pub fn solid_pointer(&mut self, turn: &Turn, kind: u32, button: Button, x: f32, y: f32) -> bool {
+        let Some(solid) = self.game.solid() else { return false };
+        let mut spot = solid.hit(turn, x, y, kind == 0);
+        if kind == 0 {
+            self.grip = spot;
+        } else if self.grip.is_some_and(|g| spot.is_some_and(|s| s.part == g.part)) {
+            spot = self.grip;
+        }
+        let (x, y) = spot.map_or(OFF, |s| (s.x, s.y));
+        self.input(&match kind {
+            0 => Input::Down { x, y, button },
+            1 => Input::Drag { x, y, button },
+            _ => Input::Up { x, y, button },
+        })
+    }
+
+    /// [`Play::hover`] at a point of the screen's plane, on the body.
+    pub fn solid_hover(&mut self, turn: &Turn, at: Option<(f32, f32)>) -> bool {
+        let spot = at.zip(self.game.solid()).and_then(|((x, y), solid)| solid.hit(turn, x, y, false));
+        self.game.hover(spot.map(|s| (s.x, s.y)))
+    }
+
+    /// A key, on the side of the body that is in front.
+    pub fn solid_key(&mut self, turn: &Turn, code: u32) -> bool {
+        let Some(solid) = self.game.solid() else { return false };
+        match solid.typed(turn, code) {
+            Typed::Key(code) => self.input(&Input::Key(code)),
+            Typed::Seen(changed) => changed,
+            Typed::Click(x, y, button) => {
+                let down = self.input(&Input::Down { x, y, button });
+                self.input(&Input::Up { x, y, button }) | down
+            }
+        }
     }
 
     /// Grows with everything the player does.

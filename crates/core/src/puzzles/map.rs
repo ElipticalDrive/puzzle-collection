@@ -36,16 +36,17 @@
 //! region may be seen in several pieces, joined where nobody sees them.
 
 use crate::cursor::frame;
-use crate::draw::{colour as colour_of, tint};
+use crate::draw::{blend, colour as colour_of, tint};
 use crate::game::cell_at;
+use crate::puzzles::map_body::{Body, Fills, Look, MOST_CELLS, Paints, is};
 use crate::puzzles::map_relief::{Lit, Relief};
 use crate::puzzles::map_surface::{self, HOLE, Piece};
 use crate::save::{NEW_DRAGS, NEW_TARGET, OLD_DRAGS};
 use crate::{
-    Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
-    Tool, View, Writer, key,
+    Act, Button, Canvas, Cursor, Frame, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session,
+    Solid, Spot, Theme, Tool, Turn, Typed, View, Writer, key,
 };
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -131,6 +132,9 @@ impl Puzzle for Map {
          Pieces of one region are framed together under the pointer, and have the same letter while they have no colour. \
          The slab is round at its edges: a net lies evenly on its skin, so its lines crowd where that turns down, and \
          light falls on it from the upper left. The switch Relief above the board leaves both out. \
+         The switch 3D shows the slab itself, with its underside: drag with the right button, or with two fingers, to \
+         turn it; a double click beside it, or Fit, sets it upright again. Everything else is done on it as on the flat board, on either side: a click \
+         underneath colours the whole region, and so do the keys, whose cursor is on the side in front. \
          Borders on such a surface are level and upright, and there is at most one region for every four cells. \
          With more than 12 colours a coloured region also shows its colour's number, if you zoom in enough. \
          Keys: the arrows move the cursor to the next region that way (or to the board's edge), and W, A, S, D \
@@ -347,14 +351,18 @@ fn parse(desc: &[u8]) -> Result<MapGame, String> {
         sol.push(s);
         clue.push(b & 0x80 != 0);
     }
+    let mut under = Vec::new();
     if surface {
-        // The underside: only that it has the same shape.
+        // The underside, which has the same shape.
         let mut at = 0;
         while at < tiles {
             let id = r.range(0, n)?;
             let run = r.range(1, tiles - at)?;
             if cells[at..at + run].iter().any(|&top| (top == HOLE) != (id == n)) {
                 return Err("puzzle description is corrupt".into());
+            }
+            if tiles <= MOST_CELLS {
+                under.resize(at + run, if id == n { HOLE } else { id as u32 });
             }
             at += run;
         }
@@ -398,6 +406,8 @@ fn parse(desc: &[u8]) -> Result<MapGame, String> {
         pieces,
         wraps,
         relief: OnceCell::new(),
+        under,
+        body: RefCell::default(),
         over: None,
         conflicts: 0,
         stuck: vec![false; n],
@@ -1373,6 +1383,10 @@ struct MapGame {
     wraps: Vec<bool>,
     /// The surface's shape as it is drawn, from the first time it is.
     relief: OnceCell<Relief>,
+    /// The regions on the surface's underside, if it is not too large to be
+    /// shown as a solid, and that solid while it is.
+    under: Vec<u32>,
+    body: RefCell<Option<Body>>,
     /// The region under the pointer, if it is in several pieces.
     over: Option<u32>,
     /// Number of adjacent region pairs sharing a colour.
@@ -1862,9 +1876,21 @@ impl MapGame {
     /// The colour a region is shown in, with `left` of its last change of
     /// colour still to go. One a drag holds is shown part way to what it gets.
     fn fill(&self, region: u32, t: &Theme, left: f32) -> u32 {
+        self.fill_of(region, t, left, colour_of, tint)
+    }
+
+    /// The same with the shared colours as `shade` gives them, mixed by `tint`.
+    fn fill_of(
+        &self,
+        region: u32,
+        t: &Theme,
+        left: f32,
+        shade: impl Fn(usize) -> u32,
+        tint: fn(u32, u32, u32, u32) -> u32,
+    ) -> u32 {
         let own = |k: u8| match k {
             0 => t.cell,
-            k => colour_of(k as usize - 1),
+            k => shade(k as usize - 1),
         };
         let now = self.col[region as usize];
         if let Some(p) = &self.press
@@ -2023,7 +2049,9 @@ impl Rules for MapGame {
 
     fn hover(&mut self, at: Option<(f32, f32)>) -> bool {
         let over = at.filter(|_| self.pieces.is_some()).and_then(|(x, y)| self.region_at(x, y));
-        let over = over.filter(|&r| self.wraps[r as usize]);
+        // On the solid also one that goes on underneath.
+        let below = |r: u32| self.body.borrow().as_ref().is_some_and(|b| b.below[r as usize]);
+        let over = over.filter(|&r| self.wraps[r as usize] || below(r));
         std::mem::replace(&mut self.over, over) != over
     }
 
@@ -2170,12 +2198,253 @@ impl Rules for MapGame {
         self.paint(v, t, c, 0.0);
     }
 
+    fn solid(&self) -> Option<&dyn Solid> {
+        self.pieces.is_some().then_some(self)
+    }
+
     fn anim_ms(&self) -> u32 {
         if self.faded.is_empty() { 0 } else { FADE_MS }
     }
 
     fn draw_anim(&self, v: &View, th: &Theme, c: &mut Canvas, t: f32) {
         self.paint(v, th, c, 1.0 - t);
+    }
+}
+
+impl MapGame {
+    /// Do something with the solid, which is made if it is not there.
+    fn with_body<T>(&self, act: impl FnOnce(&mut Body) -> T) -> T {
+        let make = || {
+            let pieces = self.pieces.as_deref().unwrap_or_default();
+            Body::new(&self.cells, &self.under, (self.w, self.h), self.col.len(), pieces)
+        };
+        act(self.body.borrow_mut().get_or_insert_with(make))
+    }
+
+    /// The point of the board where a press does what one on a cell of the solid's face does:
+    /// there, or of a region's cell underneath, where the region is on top.
+    fn point_for(&self, body: &Body, face: usize, cell: usize) -> Spot {
+        let part = body.faces[face][cell];
+        let at = if self.cells[cell] == part { cell } else { self.rep[part as usize] as usize };
+        Spot { x: (at % self.w) as f32 + 0.5, y: (at / self.w) as f32 + 0.5, part }
+    }
+
+    /// The regions with a frame round them, as [`MapGame::paint`] draws them.
+    fn framed(&self, body: &Body) -> [Option<u32>; 2] {
+        let source = self.press.as_ref().filter(|p| !p.stayed && self.carries(p)).map(|p| p.region);
+        let under = body.cursor.map(|i| body.faces[1][i]);
+        let cursor = under.or_else(|| self.cursor.cell().map(|i| self.cells[i]));
+        [source, cursor.or(self.over.filter(|_| source.is_none()))]
+    }
+
+    /// How every cell of both faces looks, and the fills' colours.
+    fn looks(&self, body: &Body, t: &Theme, shades: &[u32], left: f32, px: f32) -> (Vec<Look>, Fills) {
+        let (w, h) = (self.w, self.h);
+        let mut fills = Fills::default();
+        let few = self.c <= NUMBERED_ABOVE;
+        let shade = |k: usize| shades.get(k).copied().unwrap_or_else(|| colour_of(k));
+        let framed = self.framed(body);
+        let held = self.press.as_ref().filter(|p| !p.held.is_empty());
+        let regions: Vec<Look> = (0..self.col.len() as u32)
+            .map(|r| {
+                let fill = self.fill_of(r, t, left, shade, blend);
+                let kind = if fill == t.cell { 2 } else { !few as usize };
+                let mut marks = if framed.contains(&Some(r)) { is::FRAMED } else { 0 };
+                if held.is_some_and(|p| p.seen.contains(&r)) {
+                    marks |= is::HELD;
+                } else if self.stuck[r as usize] {
+                    marks |= is::STUCK;
+                }
+                Look { fill: fills.number(fill, kind), marks }
+            })
+            .collect();
+        let mut looks = vec![Look::default(); 2 * w * h];
+        for (cells, looks) in body.faces.iter().zip(looks.chunks_mut(w * h)) {
+            for i in (0..w * h).filter(|&i| cells[i] != HOLE) {
+                let r = cells[i];
+                looks[i] = Look { fill: regions[r as usize].fill, marks: looks[i].marks | regions[r as usize].marks };
+                let mut meet = |j: usize, here: u16, there: u16| {
+                    if cells[j] != r && cells[j] != HOLE {
+                        let own = self.col[r as usize];
+                        let both = if own != 0 && own == self.col[cells[j] as usize] { is::CLASH } else { 0 };
+                        looks[i].marks |= here * (is::BORDER | both);
+                        looks[j].marks |= there * (is::BORDER | both);
+                    }
+                };
+                if i % w + 1 < w {
+                    meet(i + 1, 2, 1);
+                }
+                if i + w < w * h {
+                    meet(i + w, 8, 4);
+                }
+            }
+        }
+        let numbered = self.numbered(px);
+        for (face, marks) in [self.pieces.as_ref(), Some(&body.marks)].into_iter().enumerate() {
+            for p in marks.into_iter().flatten().filter(|p| self.clue[p.region as usize]) {
+                let aside = numbered && self.col[p.region as usize] != 0;
+                looks[face * w * h + p.cell as usize].marks |= if aside { is::GIVEN_ASIDE } else { is::GIVEN };
+            }
+        }
+        let cursor = body.cursor.map(|i| w * h + i).or(self.cursor.cell());
+        if let Some(i) = cursor {
+            looks[i].marks |= is::CURSOR;
+        }
+        (looks, fills)
+    }
+
+    /// Whether coloured regions of the solid have their colour's number where a cell is so large.
+    fn numbered(&self, px: f32) -> bool {
+        self.c > NUMBERED_ABOVE && px >= NUMBER_PIXELS
+    }
+
+    /// Where an arrow (or W, A, S, D, one cell) leads from a cell of the underside.
+    fn go_below(&self, cells: &[u32], from: usize, code: u32, one: bool) -> usize {
+        let mut to = from;
+        let mut best = from;
+        while let Some(next) = self.grid.beside(to, code) {
+            to = next;
+            if cells[to] == HOLE {
+                continue;
+            }
+            best = to;
+            if one || cells[to] != cells[from] {
+                break;
+            }
+        }
+        best
+    }
+}
+
+impl Solid for MapGame {
+    fn refusal(&self) -> Option<String> {
+        let count = self.w * self.h;
+        (count > MOST_CELLS)
+            .then(|| format!("3D is for boards of up to {MOST_CELLS} cells; this one has {count}, too many to turn"))
+    }
+
+    fn show(&self, on: bool) {
+        if !on {
+            *self.body.borrow_mut() = None;
+        } else if self.refusal().is_none() {
+            self.with_body(|_| ());
+        }
+    }
+
+    fn paint(&self, turn: &Turn, frame: &Frame, t: &Theme, shades: &[u32], at: f32, pixels: &mut Vec<u32>) {
+        pixels.clear();
+        if self.refusal().is_some() {
+            return;
+        }
+        self.with_body(|body| {
+            body.shoot(turn, frame);
+            let (looks, fills) = self.looks(body, t, shades, (1.0 - at).clamp(0.0, 1.0), frame.scale as f32);
+            let held = match self.press.as_ref().map_or(0, |p| p.colour) {
+                0 => t.cell,
+                k => shades.get(k as usize - 1).copied().unwrap_or_else(|| colour_of(k as usize - 1)),
+            };
+            body.shade(&looks, &Paints { theme: t, fills: fills.list, held, given: GIVEN_DOT }, pixels);
+        });
+    }
+
+    fn draw_over(&self, turn: &Turn, scale: f32, t: &Theme, c: &mut Canvas) {
+        if self.refusal().is_some() {
+            return;
+        }
+        self.with_body(|body| {
+            for (face, marks) in [self.pieces.as_ref(), Some(&body.marks)].into_iter().enumerate() {
+                for p in marks.into_iter().flatten() {
+                    let colour = self.col[p.region as usize];
+                    let lettered = colour == 0 && p.name > 0;
+                    if !lettered && (colour == 0 || !self.numbered(scale)) {
+                        continue;
+                    }
+                    let Some(([x, y], size)) = body.middle_of(turn, face, p.cell as usize) else { continue };
+                    let name = if lettered { map_surface::letters(p.name) } else { colour.to_string() };
+                    let size = size * [0.66, 0.54, 0.42][name.len().min(3) - 1];
+                    // Too small to read, or seen from the side.
+                    if size * scale >= 5.0 {
+                        c.text(x, y + 0.04 * size, size, if lettered { t.ink } else { GIVEN_DOT }, &name);
+                    }
+                }
+            }
+            // Where cells are tiny the cursor's frame is larger than its cell.
+            let cursor = body.cursor.map(|i| (1, i)).or(self.cursor.cell().map(|i| (0, i)));
+            if let Some((face, i)) = cursor.filter(|_| scale < 12.0)
+                && let Some(([x, y], _)) = body.middle_of(turn, face, i)
+            {
+                c.ring(x, y, 7.0 / scale, 2.0 / scale, t.accent);
+                c.ring(x, y, 5.5 / scale, 1.0 / scale, t.cell);
+            }
+        });
+    }
+
+    fn hit(&self, turn: &Turn, x: f32, y: f32, press: bool) -> Option<Spot> {
+        if self.refusal().is_some() {
+            return None;
+        }
+        self.with_body(|body| {
+            let at = body.hit(turn, x, y);
+            if press {
+                body.cursor = None;
+                if let Some((1, cell)) = at {
+                    body.last = cell;
+                }
+            }
+            at.map(|(face, cell)| self.point_for(body, face, cell))
+        })
+    }
+
+    fn place(&self, turn: &Turn, x: f32, y: f32) -> (f32, f32) {
+        if self.refusal().is_some() { (x, y) } else { self.with_body(|body| body.place(turn, x, y)) }
+    }
+
+    /// Arrows go by what is seen: to the right on the screen, though the board
+    /// may be seen from behind. There the cursor is one of the underside.
+    fn typed(&self, turn: &Turn, code: u32) -> Typed {
+        if self.refusal().is_some() {
+            return Typed::Key(code);
+        }
+        let (across, down) = (turn.yaw.cos() < 0.0, turn.pitch.cos() < 0.0);
+        let letter = char::from_u32(code).map_or(' ', |ch| ch.to_ascii_lowercase());
+        let arrow = match (code, letter) {
+            (key::LEFT..=key::DOWN, _) => Some(code),
+            (_, 'a') => Some(key::LEFT),
+            (_, 'w') => Some(key::UP),
+            (_, 'd') => Some(key::RIGHT),
+            (_, 's') => Some(key::DOWN),
+            _ => None,
+        };
+        let one = arrow.is_some_and(|arrow| arrow != code);
+        let arrow = arrow.map(|arrow| match arrow {
+            key::LEFT if across => key::RIGHT,
+            key::RIGHT if across => key::LEFT,
+            key::UP if down => key::DOWN,
+            key::DOWN if down => key::UP,
+            _ => arrow,
+        });
+        self.with_body(|body| {
+            let clicks = [key::ENTER, key::BACKSPACE].contains(&code) || letter == 'x';
+            if !turn.behind() {
+                body.cursor = None;
+                let step = |arrow: u32| b"awds"[(arrow - key::LEFT) as usize] as u32;
+                return Typed::Key(arrow.map_or(code, |arrow| if one { step(arrow) } else { arrow }));
+            }
+            if arrow.is_none() && !clicks {
+                return Typed::Key(code);
+            }
+            let Some(at) = body.cursor else {
+                body.cursor = Some(body.last);
+                return Typed::Seen(true);
+            };
+            if let Some(arrow) = arrow {
+                body.last = self.go_below(&body.faces[1], at, arrow, one);
+                body.cursor = Some(body.last);
+                return Typed::Seen(body.last != at);
+            }
+            let Spot { x, y, .. } = self.point_for(body, 1, at);
+            Typed::Click(x, y, if code == key::ENTER { Button::Left } else { Button::Right })
+        })
     }
 }
 
@@ -3968,5 +4237,254 @@ mod tests {
         assert!(play.game().solved());
         let save = play.save();
         assert!(Saved::parse(&save).unwrap().resume(&desc).unwrap().game().solved());
+    }
+
+    // The surface as a solid.
+
+    fn degrees(yaw: i32, pitch: i32) -> Turn {
+        Turn { yaw: (yaw as f32).to_radians(), pitch: (pitch as f32).to_radians() }
+    }
+
+    /// A frame with a margin of two cells round the board.
+    fn frame_of(game: &MapGame, scale: usize) -> Frame {
+        let (margin, scale) = ((2 * scale) as f64, scale as f64);
+        let side = |cells: usize| (cells as f64 * scale + 2.0 * margin) as usize;
+        Frame { width: side(game.w), height: side(game.h), scale, x: margin, y: margin }
+    }
+
+    /// The point of the screen's plane at a pixel's middle.
+    fn point_at(f: &Frame, x: usize, y: usize) -> (f32, f32) {
+        (((x as f64 + 0.5 - f.x) / f.scale) as f32, ((y as f64 + 0.5 - f.y) / f.scale) as f32)
+    }
+
+    const SOLIDS: [&str; 5] = [
+        "w=23,h=15,n=43,c=5,surface=round-holes",
+        "w=27,h=18,n=60,c=5,surface=holes",
+        "w=30,h=23,n=80,c=8,surface=round-holes",
+        "w=40,h=30,n=90,c=7,surface=holes",
+        "w=53,h=40,n=200,c=12,surface=round-holes",
+    ];
+
+    /// Every cell of both faces is seen from somewhere, a ray to a pixel meets
+    /// the cell painted there, and the body stays where the flat board is.
+    #[test]
+    fn rays_meet_every_cell_of_the_solid_where_it_is_painted() {
+        for (nth, params) in SOLIDS.iter().enumerate() {
+            for seed in 0..2 {
+                let desc = crate::generate("map", params, &format!("ray{seed}")).unwrap();
+                let game = parse(&desc).unwrap();
+                let frame = frame_of(&game, 5);
+                let count = game.w * game.h;
+                game.with_body(|body| {
+                    assert!(body.least_piece() > -1e-4, "{params}: a piece is turned over");
+                    let mut met = vec![false; 2 * count];
+                    let (mut rays, mut beside) = (0, 0);
+                    let turns = (0..72).map(|k| degrees(30 * (k % 12) + 7 * nth as i32, 25 * (k / 12) - 60));
+                    for turn in [degrees(0, 0), degrees(180, 0), degrees(0, 180)].into_iter().chain(turns) {
+                        body.shoot(&turn, &frame);
+                        for y in 0..frame.height {
+                            for x in 0..frame.width {
+                                let Some((face, cell)) = body.shown_at(x, y) else { continue };
+                                let (px, py) = point_at(&frame, x, y);
+                                let inside = -0.2..game.w as f32 + 0.2;
+                                assert!(inside.contains(&px) && py > -0.2 && py < game.h as f32 + 0.2, "{turn:?}");
+                                let first = !met[face * count + cell];
+                                if !first && (x * 31 + y * 17) % 499 != 0 {
+                                    continue;
+                                }
+                                rays += 1;
+                                if body.hit(&turn, px, py) == Some((face, cell)) {
+                                    met[face * count + cell] = true;
+                                } else {
+                                    // On a line between cells either may win.
+                                    beside += 1;
+                                    let hit = body.hit(&turn, px, py);
+                                    let near = (y - 1..y + 2).flat_map(|y| (x - 1..x + 2).map(move |x| (x, y)));
+                                    let seen: Vec<_> = near.map(|(x, y)| body.shown_at(x, y)).collect();
+                                    assert!(seen.contains(&hit), "{params} {turn:?}: {hit:?} among {seen:?}");
+                                }
+                            }
+                        }
+                        // Beside the body there is nothing to meet.
+                        for (x, y) in [(0, 0), (frame.width - 1, 3), (5, frame.height - 1)] {
+                            let (px, py) = point_at(&frame, x, y);
+                            assert_eq!(body.hit(&turn, px, py), None);
+                        }
+                    }
+                    assert!(beside * 50 < rays, "{params}: {beside} of {rays} rays met a cell beside the painted one");
+                    for (i, met) in met.iter().enumerate() {
+                        let hole = body.faces[i / count][i % count] == HOLE;
+                        assert_eq!(*met, !hole, "{params} {seed}: cell {} of face {}", i % count, i / count);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Clicks and drags on the solid, however it is turned, do what the same
+    /// do on the flat board, and the save is one of the flat board's.
+    #[test]
+    fn play_on_the_solid_is_play_on_the_flat_board() {
+        for (nth, params) in SOLIDS[..4].iter().enumerate() {
+            let desc = crate::generate("map", params, "both").unwrap();
+            let shape = parse(&desc).unwrap();
+            let mut rng = Rng::from_text(&format!("solid{nth}"));
+            let mut solid = Play::new("map", params, "both", &desc).unwrap();
+            let mut flat = Play::new("map", params, "both", &desc).unwrap();
+            solid.game().solid().unwrap().show(true);
+            let look = |play: &Play| {
+                let mut c = Canvas::default();
+                let view = View { x0: 0.0, y0: 0.0, x1: shape.w as f32, y1: shape.h as f32, scale: 20.0 };
+                play.game().draw(&view, &Theme::LIGHT, &mut c);
+                (c.cmds, play.game().status())
+            };
+            let (mut below, mut dragged) = (0, 0);
+            for step in 0..700 {
+                let turn = degrees(rng.below(360) as i32, rng.below(360) as i32);
+                let mut any = || (rng.below(shape.w * 8) as f32 / 8.0, rng.below(shape.h * 8) as f32 / 8.0);
+                let points = [any(), any(), any()];
+                // What is there, found from the body alone; then any cell on top of that region.
+                let met = points.map(|(x, y)| shape.with_body(|b| b.hit(&turn, x, y).map(|(f, i)| (f, b.faces[f][i]))));
+                let Some((face, first)) = met[0] else { continue };
+                let mut on_top = |r: u32| {
+                    let all: Vec<u32> =
+                        (0..shape.cells.len() as u32).filter(|&i| shape.cells[i as usize] == r).collect();
+                    middle_of(shape.w, all[rng.below(all.len())])
+                };
+                let tool = step % (shape.c + 1);
+                solid.set_tool(tool);
+                flat.set_tool(tool);
+                let drags = step % 3 == 0;
+                let button = if !drags && step % 7 == 0 { Button::Right } else { Button::Left };
+                let (x, y) = points[0];
+                solid.solid_pointer(&turn, 0, button, x, y);
+                let (x, y) = on_top(first);
+                flat.input(&Input::Down { x, y, button });
+                let (home, mut last) = ((x, y), (x, y));
+                if drags {
+                    for (&(x, y), met) in points.iter().zip(met).skip(1) {
+                        solid.solid_pointer(&turn, 1, button, x, y);
+                        last = met.map_or((-1.0, -1.0), |(_, r)| if r == first { home } else { on_top(r) });
+                        // Within the region it began in it has not moved.
+                        flat.input(&Input::Drag { x: last.0, y: last.1, button });
+                    }
+                    dragged += 1;
+                }
+                let end = if drags { points[2] } else { points[0] };
+                solid.solid_pointer(&turn, 2, button, end.0, end.1);
+                flat.input(&Input::Up { x: last.0, y: last.1, button });
+                assert!(look(&solid) == look(&flat), "{params}, step {step}: {met:?}");
+                below += face;
+            }
+            assert!(below > 50 && dragged > 50, "{params}: {below} presses underneath, {dragged} drags");
+            let saved = solid.save();
+            let again = Saved::parse(&saved).unwrap().resume(&desc).unwrap();
+            assert!(look(&again) == look(&solid), "{params}: the save is of another board");
+        }
+    }
+
+    /// From behind the arrows move a cursor over the underside as they point on
+    /// the screen, and Enter and X click there; in front they are the flat board's.
+    #[test]
+    fn keys_play_on_the_side_of_the_solid_that_is_in_front() {
+        let desc = crate::generate("map", SOLIDS[2], "keys").unwrap();
+        let mut game = parse(&desc).unwrap();
+        let flat = |game: &MapGame, yaw, pitch, k| Solid::typed(game, &degrees(yaw, pitch), k);
+        assert_eq!(flat(&game, 20, -30, key::LEFT), Typed::Key(key::LEFT));
+        assert_eq!(flat(&game, 180, 180, key::LEFT), Typed::Key(key::RIGHT), "upside down");
+        assert_eq!(flat(&game, 180, 180, 'W' as u32), Typed::Key('s' as u32));
+        assert_eq!(flat(&game, 180, 0, '3' as u32), Typed::Key('3' as u32));
+        for turn in [degrees(170, 10), degrees(10, 170)] {
+            game.with_body(|b| b.cursor = None);
+            assert_eq!(Solid::typed(&game, &turn, key::UP), Typed::Seen(true));
+            let place = |game: &MapGame| {
+                game.with_body(|b| {
+                    let i = b.cursor.unwrap();
+                    let z = turn.rows();
+                    let (x, y) = ((i % b.faces[0].len().min(30)) as f32, (i / 30) as f32);
+                    (z[0][0] * x + z[0][1] * y, z[1][0] * x + z[1][1] * y, b.faces[1][i])
+                })
+            };
+            let mut coloured = 0;
+            for step in 0..200 {
+                let arrow = [key::LEFT, key::UP, key::RIGHT, key::DOWN][step * 7 % 11 % 4];
+                let code = if step % 2 == 0 { arrow } else { b"awds"[arrow as usize - 1] as u32 };
+                let (x, y, _) = place(&game);
+                let moved = Solid::typed(&game, &turn, code) == Typed::Seen(true);
+                let (nx, ny, r) = place(&game);
+                let way = [x - nx, y - ny, nx - x, ny - y][arrow as usize - 1];
+                assert_eq!(way > 0.5, moved, "{turn:?}: key {code}");
+                assert_ne!(r, HOLE);
+                game.tool = step % game.c;
+                let before = game.col[r as usize];
+                let Typed::Click(x, y, button) = Solid::typed(&game, &turn, key::ENTER) else { panic!("no click") };
+                act(&mut game, Input::Down { x, y, button });
+                act(&mut game, Input::Up { x, y, button });
+                let wanted = match game.tool as u8 + 1 {
+                    _ if game.clue[r as usize] => before,
+                    k if k == before => 0,
+                    k => k,
+                };
+                assert_eq!(game.col[r as usize], wanted);
+                coloured += (wanted != before) as usize;
+            }
+            assert!(coloured > 20, "{coloured}");
+        }
+    }
+
+    /// The marks are on both faces, and the solid leaves the flat picture as it was.
+    #[test]
+    fn marks_show_on_both_faces_of_the_solid() {
+        let desc = crate::generate("map", SOLIDS[3], "marks").unwrap();
+        let mut game = parse(&desc).unwrap();
+        let frame = frame_of(&game, 12);
+        let sides = [degrees(0, 0), degrees(180, 0)];
+        let rgb = |c: u32| 0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | c >> 16;
+        let count = |game: &MapGame, side: usize, colour: u32| {
+            let mut pixels = Vec::new();
+            Solid::paint(game, &sides[side], &frame, &Theme::LIGHT, &[], 1.0, &mut pixels);
+            pixels.iter().filter(|p| **p == rgb(colour)).count()
+        };
+        let t = &Theme::LIGHT;
+        let flat = picture(&game).cmds;
+        for (side, turn) in sides.iter().enumerate() {
+            assert_eq!((count(&game, side, t.accent), count(&game, side, t.err)), (0, 0));
+            let mut c = Canvas::default();
+            game.draw_over(turn, 12.0, t, &mut c);
+            assert!(c.text.len() > 2, "no letters on face {side}");
+        }
+        assert_eq!(picture(&game).cmds, flat, "the solid changed the flat picture");
+        // Two regions that touch on both faces in one colour.
+        let touch = |cells: &[u32]| -> HashSet<(u32, u32)> {
+            let level = (0..cells.len()).filter(|i| i % game.w + 1 < game.w).map(|i| (cells[i], cells[i + 1]));
+            level.filter(|(a, b)| a != b && *a != HOLE && *b != HOLE).map(|(a, b)| (a.min(b), a.max(b))).collect()
+        };
+        let both =
+            game.with_body(|b| touch(&b.faces[0]).intersection(&touch(&b.faces[1])).copied().collect::<Vec<_>>());
+        let free = |r: u32| !game.clue[r as usize];
+        let &(a, b) = both.iter().find(|(a, b)| free(*a) && free(*b)).expect("two regions touch on both faces");
+        game.apply(MapMove::Paint(vec![(a, 1), (b, 1)]));
+        assert!(count(&game, 0, t.err) > 5 && count(&game, 1, t.err) > 5);
+        // The pointer on one face frames the region on both.
+        let (x, y) = middle_of(game.w, game.rep[a as usize]);
+        assert!(game.hover(Some((x, y))));
+        assert!(count(&game, 0, t.accent) > 20 && count(&game, 1, t.accent) > 20);
+        game.hover(None);
+        game.show(false);
+        assert!(game.body.borrow().is_none());
+    }
+
+    #[test]
+    fn a_board_too_large_to_turn_says_so() {
+        let desc = crate::generate("map", "w=500,h=401,n=20000,c=5,surface=round-holes", "large").unwrap();
+        let game = parse(&desc).unwrap();
+        let reason = game.refusal().expect("refused");
+        assert!(reason.contains("200000") && reason.contains("200500"), "{reason}");
+        assert!(game.under.is_empty());
+        game.show(true);
+        assert!(game.body.borrow().is_none());
+        assert_eq!(game.hit(&Turn::default(), 5.0, 5.0, true), None);
+        let flat = parse(&crate::generate("map", "w=10,h=10,n=20,c=5", "flat").unwrap()).unwrap();
+        assert!(Rules::solid(&flat).is_none());
     }
 }

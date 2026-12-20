@@ -27,7 +27,7 @@ use std::ops::Range;
 
 /// The band's width for a board's short side, in cells: a quarter of it, but no
 /// more than 10, where boards are not so large that this would not be seen.
-fn band(short: f32) -> f32 {
+pub(super) fn band(short: f32) -> f32 {
     (short / 4.0).clamp(4.0, 10.0).max((short / 14.0).min(24.0))
 }
 
@@ -62,8 +62,8 @@ const LEVELS: i32 = 8;
 const TONES: usize = 2 * LEVELS as usize + 1;
 /// The most that is mixed in for light (of white) and shade (of black), in
 /// thousandths, for few colours and for many, and for a region without colour.
-const LIGHT: [u32; 3] = [180, 50, 110];
-const SHADE: [u32; 3] = [220, 50, 260];
+pub(super) const LIGHT: [u32; 3] = [180, 50, 110];
+pub(super) const SHADE: [u32; 3] = [220, 50, 260];
 /// The most of the dark (or on dark cells the light) that a line of the net has, in thousandths.
 const LINE: u32 = 260;
 /// The pixels between the net's lines below which none is drawn, and from which they are at full strength.
@@ -646,7 +646,7 @@ impl Relief {
 }
 
 /// `part` thousandths of `over`, the rest of `under`.
-fn mix(under: u32, over: u32, part: u32) -> u32 {
+pub(super) fn mix(under: u32, over: u32, part: u32) -> u32 {
     let one = |s: u32| ((under >> s & 255) * (1000 - part) + (over >> s & 255) * part + 500) / 1000;
     one(16) << 16 | one(8) << 8 | one(0)
 }

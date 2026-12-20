@@ -81,10 +81,13 @@ thread_local! {
 
 /// `part` of `whole` parts of the shared colour `of`, the rest of `under`.
 pub fn tint(of: u32, under: u32, part: u32, whole: u32) -> u32 {
-    let mixed = [16, 8, 0]
-        .iter()
-        .fold(0, |out, &s| out | (((of >> s & 255) * part + (under >> s & 255) * (whole - part)) / whole) << s);
-    follows(mixed, of)
+    follows(blend(of, under, part, whole), of)
+}
+
+/// [`tint`], not noted: for pixels, which are made of the player's own colours at once.
+pub fn blend(of: u32, under: u32, part: u32, whole: u32) -> u32 {
+    let one = |s: u32| ((of >> s & 255) * part + (under >> s & 255) * (whole - part)) / whole;
+    one(16) << 16 | one(8) << 8 | one(0)
 }
 
 /// Note that `mixed` was made from the shared colour `of`; returns `mixed`. A
