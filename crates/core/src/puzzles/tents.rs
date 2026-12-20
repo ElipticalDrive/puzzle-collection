@@ -13,6 +13,12 @@
 //! board, otherwise the part it could not decide is thrown away and laid
 //! out again. Above that size any valid layout is accepted.
 //!
+//! With the setting `unique` on every board is proved, at every size. Up to
+//! [`SOLVE_LIMIT`] cells the layout above is kept only if the solver finished
+//! it. Otherwise (and above that size) [`grow_forced`] builds the board in an
+//! order the solver can follow: one edge line has no tents, and each new tree
+//! has one place left for its tent, given the tents laid before.
+//!
 //! Winning is by the rules: counters of lines with the wrong number and of
 //! touching pairs, and, when they are zero, a matching of trees and tents.
 
@@ -36,10 +42,15 @@ const M: f32 = 1.0;
 const NONE: u32 = u32::MAX;
 
 static DIFF: [&str; 2] = ["easy", "hard"];
-static SPEC: [ParamSpec; 3] = [
+static UNIQUE: [&str; 2] = ["off", "on"];
+/// Layouts tried for a solved one, up to [`SOLVE_LIMIT`] cells, before the
+/// board is grown instead.
+const TRIES: usize = 4;
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 8),
     ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 8),
     ParamSpec::choice("diff", "Difficulty", &DIFF, 0),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 impl Puzzle for Tents {
@@ -56,20 +67,23 @@ impl Puzzle for Tents {
         "Left-click a cell to place or remove a tent; right-click marks grass (no tent), and dragging with the \
          right button paints grass. Every tree needs one tent directly beside it (not diagonally) and every tent \
          one tree, no two tents may touch even at a corner, and the numbers give the tents in each row and \
-         column. Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. Up to 2400 cells there is exactly one solution; above that, any valid answer wins."
+         column. Any answer that keeps these rules wins. With unique solution on there is exactly one, at every size, \
+         found by the deductions of the difficulty (above 2400 cells those of easy are enough, starting from a \
+         line without tents). With it off that is usual up to 2400 cells but not promised. Keys: the arrows \
+         move a frame, Enter clicks its cell, X right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("8x8", "w=8,h=8,diff=easy"),
-            ("10x10", "w=10,h=10,diff=easy"),
-            ("15x15", "w=15,h=15,diff=hard"),
-            ("20x20", "w=20,h=20,diff=hard"),
-            ("50x40", "w=50,h=40,diff=easy"),
-            ("300x200", "w=300,h=200,diff=easy"),
-            ("2000x1400", "w=2000,h=1400,diff=easy"),
+            ("8x8", "w=8,h=8,diff=easy,unique=on"),
+            ("10x10", "w=10,h=10,diff=easy,unique=on"),
+            ("15x15", "w=15,h=15,diff=hard,unique=on"),
+            ("20x20", "w=20,h=20,diff=hard,unique=on"),
+            ("50x40", "w=50,h=40,diff=easy,unique=on"),
+            ("300x200", "w=300,h=200,diff=easy,unique=on"),
+            ("2000x1400", "w=2000,h=1400,diff=easy,unique=on"),
         ]
     }
 
@@ -79,7 +93,7 @@ impl Puzzle for Tents {
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, hard) = (p.usize("w"), p.usize("h"), p.get("diff") == 1);
-        let l = make(w, h, hard, rng);
+        let l = if p.get("unique") == 1 { make_unique(w, h, hard, rng) } else { make(w, h, hard, rng) };
         let mut out = Writer::new();
         out.var(w as u64);
         out.var(h as u64);
@@ -274,6 +288,92 @@ fn make(w: usize, h: usize, hard: bool, rng: &mut Rng) -> Layout {
         }
     }
     best
+}
+
+// ------------------------------------------------------------- unique boards
+
+/// A layout the solver finishes from the counts and trees alone.
+fn make_unique(w: usize, h: usize, hard: bool, rng: &mut Rng) -> Layout {
+    if w * h <= SOLVE_LIMIT {
+        for _ in 0..TRIES {
+            let l = make(w, h, hard, rng);
+            if l.tree.contains(&true) && undecided(&l, hard).is_empty() {
+                return l;
+            }
+        }
+    }
+    loop {
+        let l = grow_forced(w, h, rng);
+        if l.tree.contains(&true) {
+            return l;
+        }
+    }
+}
+
+/// Pairs laid one by one so that the solver can follow: a tree is put down
+/// only where every side of it but its tent's is off the board, a tree, in
+/// one edge line that stays empty, or touched by an earlier tent. So after
+/// the empty line each tree in turn has one place for its tent, and when all
+/// tents are found the counts clear the rest.
+fn grow_forced(w: usize, h: usize, rng: &mut Rng) -> Layout {
+    let n = w * h;
+    let mut l = Layout { w, h, tent: vec![false; n], tree: vec![false; n], link: vec![NONE; n] };
+    // Cells no tent can go on any more.
+    let mut closed = vec![false; n];
+    let edge = rng.below(4);
+    for (i, c) in closed.iter_mut().enumerate() {
+        let (x, y) = (i % w, i / w);
+        *c = [x == 0, x == w - 1, y == 0, y == h - 1][edge];
+    }
+    // Cells to try as a tree, taken in random order; a cell comes back when
+    // something near it changes.
+    let mut pool: Vec<u32> = (0..n as u32).collect();
+    let mut queued = vec![true; n];
+    while !pool.is_empty() {
+        let s = pool.swap_remove(rng.below(pool.len())) as usize;
+        queued[s] = false;
+        if l.tree[s] || l.tent[s] {
+            continue;
+        }
+        let (mut open, mut count) = (0, 0);
+        for j in around4(w, h, s) {
+            if j == NONE {
+                continue;
+            }
+            let j = j as usize;
+            if l.tent[j] {
+                count = 2;
+            } else if !l.tree[j] && !closed[j] {
+                open = j;
+                count += 1;
+            }
+        }
+        if count != 1 {
+            continue;
+        }
+        let t = open;
+        l.tree[s] = true;
+        l.tent[t] = true;
+        l.link[s] = t as u32;
+        l.link[t] = s as u32;
+        closed[t] = true;
+        around8(w, h, t, |j| closed[j] = true);
+        let mut again = |c: usize, r: usize| {
+            let (x, y) = (c % w, c / w);
+            for ny in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                for nx in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                    let i = ny * w + nx;
+                    if !queued[i] && !l.tree[i] && !l.tent[i] {
+                        queued[i] = true;
+                        pool.push(i as u32);
+                    }
+                }
+            }
+        };
+        again(t, 2);
+        again(s, 1);
+    }
+    l
 }
 
 // -------------------------------------------------------------------- solver
@@ -878,20 +978,13 @@ mod tests {
         tent: Vec<bool>,
     }
 
-    fn decode(desc: &[u8]) -> Board {
-        let mut r = Reader::new(desc);
-        let w = r.range(4, MAX_SIDE).unwrap();
-        let h = r.range(4, MAX_SIDE).unwrap();
-        let bytes = (w * h).div_ceil(8);
-        let tree = unpack(r.take(bytes).unwrap(), w * h);
-        let tent = unpack(r.take(bytes).unwrap(), w * h);
-        Board { w, h, tree, tent }
-    }
-
     fn board(params: &str, seed: &str) -> (Vec<u8>, Board) {
         let desc = crate::generate("tents", params, seed).unwrap();
-        let b = decode(&desc);
-        (desc, b)
+        let mut r = Reader::new(&desc);
+        let (w, h) = (r.range(3, MAX_SIDE).unwrap(), r.range(3, MAX_SIDE).unwrap());
+        let tree = unpack(r.take((w * h).div_ceil(8)).unwrap(), w * h);
+        let tent = unpack(r.take((w * h).div_ceil(8)).unwrap(), w * h);
+        (desc, Board { w, h, tree, tent })
     }
 
     /// Independent perfect-matching check by plain recursion (small boards only).
@@ -1004,6 +1097,77 @@ mod tests {
             for seed in 0..n {
                 let (_, b) = board(params, &format!("u{seed}"));
                 assert_eq!(solutions(&b), 1, "{params} seed {seed}");
+            }
+        }
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, before) in [
+            ("w=3,h=3,diff=easy", [0xbedf_08c3, 0xa2c7_93b0, 0xee2e_52a7]),
+            ("w=8,h=8,diff=easy", [0x1096_fa0e, 0xd66f_2dda, 0x6395_bac6]),
+            ("w=15,h=15,diff=hard", [0x1b0d_8b03, 0xb685_9078, 0x4c74_a272]),
+            ("w=40,h=60,diff=easy", [0xc639_2974, 0x05b7_2529, 0x4732_d204]),
+            ("w=48,h=50,diff=hard", [0xb91e_f72c, 0x9772_0a53, 0x59e5_a3c3]),
+            ("w=60,h=50,diff=easy", [0x70a7_ca63, 0x0764_efed, 0xa3ac_7aa4]),
+            ("w=300,h=200,diff=hard", [0xb62b_c990, 0x52a9_f8f7, 0xf8d6_10a7]),
+        ] {
+            for (seed, before) in ["s1", "s2", "s3"].iter().zip(before) {
+                for params in [params.to_string(), format!("{params},unique=off")] {
+                    let (desc, _) = board(&params, seed);
+                    let hash = desc.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+                    assert_eq!(hash, before, "{params} {seed}");
+                }
+            }
+        }
+    }
+
+    fn solved_by_solver(b: &Board, hard: bool) -> bool {
+        let l = Layout { w: b.w, h: b.h, tent: b.tent.clone(), tree: b.tree.clone(), link: vec![NONE; b.w * b.h] };
+        let mut s = Solver::new(&l);
+        s.run(hard);
+        s.st.iter().zip(&b.tent).all(|(&v, &t)| v != 0 && (v == 1) == t)
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        for (w, h, n) in [(3, 3, 40), (3, 8, 20), (4, 4, 40), (5, 5, 30), (6, 5, 20), (5, 6, 10)] {
+            for diff in ["easy", "hard"] {
+                for seed in 0..n {
+                    let params = format!("w={w},h={h},diff={diff},unique=on");
+                    let (_, b) = board(&params, &format!("q{seed}"));
+                    assert!(obeys_rules(&b, &b.tent), "{params} seed {seed}");
+                    assert_eq!(solutions(&b), 1, "{params} seed {seed}");
+                }
+            }
+            // The grown boards, which small sizes rarely fall back to.
+            for seed in 0..n {
+                let l = grow_forced(w, h, &mut Rng::new(seed));
+                let b = Board { w, h, tree: l.tree, tent: l.tent };
+                if b.tree.contains(&true) {
+                    assert!(obeys_rules(&b, &b.tent), "{w}x{h} grown {seed}");
+                    assert_eq!(solutions(&b), 1, "{w}x{h} grown {seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_unique_board_is_solved_by_the_solver() {
+        for (params, hard) in [
+            ("w=50,h=50,diff=hard", true),
+            ("w=60,h=50,diff=easy", false),
+            ("w=3,h=900,diff=easy", false),
+            ("w=200,h=150,diff=hard", true),
+        ] {
+            for seed in 0..3 {
+                let (_, b) = board(&format!("{params},unique=on"), &format!("d{seed}"));
+                assert!(obeys_rules(&b, &b.tent), "{params} seed {seed}");
+                assert!(solved_by_solver(&b, hard), "{params} seed {seed}");
+                // As many tents as a board of random pairs, near enough.
+                let tents = b.tent.iter().filter(|t| **t).count();
+                assert!(tents * 8 > b.w * b.h, "{params} seed {seed}: {tents} tents");
             }
         }
     }
