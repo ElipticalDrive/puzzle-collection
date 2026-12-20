@@ -308,11 +308,12 @@ async def triangles(board):
         return 'none';
     })()""")
     check(wrong == "none", f"triangles beside squares: {wrong}")
-    await board.open("map", "w=12,h=12,n=40,c=4,m=2", "triangles")
-    blank = await board.picture()
-    await board.button("solve")
-    check(await board.picture() != blank, "Solve painted nothing on a map with diagonal borders")
-    return "triangles meet the squares beside them without a seam, and Map Coloring's diagonal borders draw"
+    for slopes in ("m=2", "s=3"):  # the setting's old form, for s=1, and a later one
+        await board.open("map", f"w=12,h=12,n=36,c=4,{slopes}", "triangles")
+        blank = await board.picture()
+        await board.button("solve")
+        check(await board.picture() != blank, f"Solve painted nothing on a map with slanting borders, {slopes}")
+    return "triangles meet the squares beside them without a seam, and Map Coloring's slanting borders draw"
 
 
 async def grey_tints(board):
@@ -1492,7 +1493,51 @@ async def records(board):
     return "a solve by clicks is recorded once, one by Solve is not; the records list it, open it and are cleared on confirmation"
 
 
-PARTS = [("records", records), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("right drag by touch", right_drag_by_touch), ("narrow screens", narrow_screens),
+async def renamed_setting(board):
+    """Map Coloring's slopes were the setting m, one more than s: a game begun then keeps its clock,
+    and a best time of then is shown."""
+    page, params = board.page, "w=8,h=8,n=10,c=4"
+    await board.open("map", f"{params},s=0", "clock")
+    await board.fitted(8, 8)
+
+    async def move(cells):
+        before = await board.status()
+        for x, y in cells:
+            await board.click(x + 0.5, y + 0.5)
+            if await board.status() != before:
+                return
+        check(False, "no click coloured a region")
+
+    cells = [(x, y) for y in range(8) for x in range(8)]
+    await move(cells)
+    await board.open("lights", "w=3,h=3", "elsewhere")
+    check(await page.js("JSON.parse(localStorage['efpc.play.map']).key") == f"{params},s=0/clock", "the clock's note")
+    # Both as the page wrote them before the setting was renamed.
+    await page.js(f"""(() => {{
+        const note = JSON.parse(localStorage['efpc.play.map']);
+        localStorage['efpc.play.map'] = JSON.stringify({{ ...note, key: '{params},m=1/clock', ms: 600000, flushed: 600000 }});
+        return new Promise((done) => {{ indexedDB.open('efpc-records').onsuccess = (e) => {{
+            const change = e.target.result.transaction('puzzles', 'readwrite'), all = change.objectStore('puzzles');
+            all.get('map').onsuccess = (got) => all.put({{ ...got.target.result, params: '{params},m=1',
+                fastest: {{ '{params},m=1': {{ params: '{params},m=1', at: 1, ms: 61000 }} }} }});
+            change.oncomplete = () => done(true);
+        }}; }});
+    }})()""")
+    await board.open("map", f"{params},m=1", "clock")
+    await board.fitted(8, 8)
+    await move(reversed(cells))
+    await board.button("records-button")
+    await page.until("document.querySelector('#records-list a[data-id=map]')?.textContent.includes('1:01')",
+                     "the best time from before the setting was renamed")
+    await page.call("Input.dispatchKeyEvent", type="keyDown", key="Escape", code="Escape", windowsVirtualKeyCode=27)
+    await board.open("lights", "w=3,h=3", "elsewhere")
+    note = json.loads(await page.js("localStorage['efpc.play.map']"))
+    check(note["key"] == f"{params},s=0/clock" and note["ms"] > 600000 and note["known"],
+          f"a game begun before the setting was renamed lost its clock: {note}")
+    return "a Map Coloring game begun before its setting was renamed keeps its clock, and the best time of then is shown"
+
+
+PARTS = [("records", records), ("renamed setting", renamed_setting), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("right drag by touch", right_drag_by_touch), ("narrow screens", narrow_screens),
          ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),

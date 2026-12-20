@@ -264,17 +264,22 @@ under Linux. Loading the engine is not counted.
 | Side Lengths | 300x300, hard | 13.3 s | 10.0 s | 1.33 |
 | Tapa | 600x600, normal | 10.3 s | 7.7 s | 1.34 |
 | Ripple Effect | 1000x500, k=9 | 10.2 s | 7.9 s | 1.30 |
+| Map Coloring | 3000x3000, 2,250,000 regions, 3 colours, s=8 | 13.1 s | 8.7 s | 1.51 |
 | Longest Run | 1000x1000, normal | 6.5 s | 5.1 s | 1.27 |
 | Nurikabe | 2000x2000 | 6.3 s | 5.4 s | 1.15 |
+| Map Coloring | 2000x2000, 500,000 regions, 8 colours, s=2 | 4.5 s | 2.6 s | 1.76 |
+| Map Coloring | the same, s=8 | 3.3 s | 2.4 s | 1.41 |
 | Side Lengths | 100x100, hard | 3.3 s | 2.5 s | 1.31 |
 | Tapa | 300x300, hard | 3.2 s | 2.4 s | 1.32 |
 | Beam Sums | 1000x1000, hard | 3.1 s | 2.3 s | 1.35 |
 | Side Lengths | 300x300, normal | 2.9 s | 2.5 s | 1.16 |
 | Beam Sums | 1000x1000, normal | 2.8 s | 2.1 s | 1.32 |
+| Map Coloring | the same, s=1 | 2.6 s | 1.0 s | 2.62 |
 | Side Lengths | 300x300, easy | 2.7 s | 2.2 s | 1.20 |
 | Tapa | 300x300, normal (largest preset) | 2.0 s | 1.6 s | 1.22 |
 | Longest Run | 100x100, hard | 1.9 s | 1.6 s | 1.20 |
 | Longest Run | 100x100, normal | 1.3 s | 1.0 s | 1.26 |
+| Map Coloring | the same, s=0 | 0.93 s | 0.37 s | 2.49 |
 | Beam Sums | 1000x1000, easy (largest preset) | 0.92 s | 0.66 s | 1.40 |
 | Beam Sums | 100x100, normal | 0.81 s | 0.63 s | 1.28 |
 | Side Lengths | 100x100, normal | 0.73 s | 0.65 s | 1.14 |
@@ -289,6 +294,7 @@ under Linux. Loading the engine is not counted.
 | Tapa | 100x100, easy | 0.30 s | 0.21 s | 1.39 |
 | Tapa | 300x300, easy | 0.29 s | 0.22 s | 1.33 |
 | Slitherlink | 700x500 (largest preset) | 0.12 s | 0.06 s | 2.02 |
+| Map Coloring | 1000x700 (largest preset) | 0.11 s | 0.05 s | 1.98 |
 | Sudoku | 25x25, easy (largest preset) | 3 ms | 1 ms | 3.2 |
 | Hashiwokakero | 45x45 | under 1 ms | under 1 ms | |
 
@@ -298,3 +304,19 @@ for a square), where it stays under 20 s; 1000x1000 took 21 s before the cap,
 and 41 s before its solver was made faster. Its rows were measured again after
 that. Side Lengths hard needs no cap: 300x300, its largest size, stays under 20 s
 since its numbers are taken away with one solve of the board a batch.
+
+Map Coloring's rows are of 2026-12-19, beside other work on the machine. Its
+borders have the slopes x and 1/x up to the setting s, at most 8: a triangle is
+then up to four squares large, 1/8 and 1/9 would differ by less than a degree,
+and a square's cut fits a byte. With s from 2 up at most one region for every
+four squares is made (`Puzzle::adjust`), else one for every two; no size is
+capped. Panned frames of the 2000x2000 boards above, the whole frame in the page
+(a 1280x485 canvas in headless Chromium) and the engine's share natively (for a
+1920x1080 view):
+
+| s | page, 4 px a cell | page, 30 px | native, 0.5 px | native, 4 px | native, 30 px |
+|---|---|---|---|---|---|
+| 0 | 5.2 ms | 0.7 ms | 1.4 ms | 2.0 ms | 0.02 ms |
+| 1 | 10.5 ms | 1.0 ms | 1.4 ms | 2.9 ms | 0.04 ms |
+| 2 | 7.8 ms | 0.7 ms | 1.4 ms | 3.4 ms | 0.03 ms |
+| 8 | 8.0 ms | 0.8 ms | 1.6 ms | 3.7 ms | 0.03 ms |

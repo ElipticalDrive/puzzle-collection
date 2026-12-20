@@ -202,7 +202,12 @@ pub unsafe extern "C" fn efpc_save_info(save: *const u8, save_len: usize) -> u32
     let info = Saved::parse(unsafe { bytes(save, save_len) }).map(|s| {
         // The client compares parameters as text, and an older save may lack a newer one.
         let params = efpc_core::normalize(s.id, s.params).unwrap_or_else(|_| s.params.to_string());
-        format!("{}\n{}\n{}\n{}\n{}\n{}", s.id, params, s.params, s.solved as u32, s.moves, s.seed).into_bytes()
+        // What differs only in old keys or missing defaults is the same board's.
+        let same = efpc_core::find(s.id)
+            .and_then(|p| efpc_core::Params::parse(p.params(), s.params).ok())
+            .is_some_and(|p| p.encode() == params);
+        let made = if same { &params } else { s.params };
+        format!("{}\n{}\n{}\n{}\n{}\n{}", s.id, params, made, s.solved as u32, s.moves, s.seed).into_bytes()
     });
     finish(&mut state(), info)
 }
@@ -553,7 +558,7 @@ mod tests {
         let (seed, seed_len) = give(b"abi");
         unsafe {
             assert_eq!(efpc_normalize(id, id_len, params, params_len), 0);
-            assert_eq!(out(), b"w=12,h=9,n=14,c=4,m=1");
+            assert_eq!(out(), b"w=12,h=9,n=14,c=4,s=0");
             assert_eq!(efpc_generate(id, id_len, params, params_len, seed, seed_len), 0);
             let desc = out();
             let (d, d_len) = give(&desc);
@@ -714,7 +719,7 @@ mod tests {
         let save = out();
         assert_eq!(
             info(&save),
-            (0, format!("map\nw=12,h=9,n=14,c=4,m=1\nw=12,h=9,n=14,c=4,m=1\n0\n{}\na seed\nof two lines", before.4))
+            (0, format!("map\nw=12,h=9,n=14,c=4,s=0\nw=12,h=9,n=14,c=4,s=0\n0\n{}\na seed\nof two lines", before.4))
         );
 
         *state() = State {

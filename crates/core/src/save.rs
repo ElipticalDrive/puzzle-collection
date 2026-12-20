@@ -165,7 +165,7 @@ impl Play {
         // Not [`crate::normalize`]: a save keeps the parameters its board was
         // made from, before `Puzzle::adjust`, which the mark depends on.
         let parsed = Params::parse(puzzle.params(), params)?;
-        let (params, stable) = (parsed.encode(), parsed.stable());
+        let (params, stable) = (parsed.kept(), parsed.stable());
         let game = load(id, desc)?;
         let mark = hash(&[id.as_bytes(), b"/", stable.as_bytes(), b"/", seed.as_bytes(), b"/", desc]);
         Ok(Play {

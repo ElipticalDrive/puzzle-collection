@@ -151,9 +151,28 @@ export function initRecords({ catalog, engine, describe, playing, closed }) {
 
   const keyOf = ({ params, seed }) => `${params}/${seed}`;
 
+  /** A game's key, or its parameters alone, as they are written now: a setting may have been renamed since. */
+  function renewed(id, key) {
+    const [, params, seed] = key.match(/^([^/]*)(.*)$/s);
+    try { return engine().normalize(id, params) + seed; } catch { return key; }
+  }
+
+  /** {@link renewed} for all a record is looked up by; of two best times that become one the shorter stays. */
+  function renew(record) {
+    record.seen = record.seen.map((key) => renewed(record.id, key));
+    const fastest = {};
+    for (const [key, solve] of Object.entries(record.fastest)) {
+      const params = renewed(record.id, key);
+      if (!(fastest[params]?.ms <= solve.ms)) fastest[params] = solve;
+    }
+    record.fastest = fastest;
+    return record;
+  }
+
   function begin(game) {
     let note = null;
     try { note = JSON.parse(localStorage.getItem(NOTE + game.puzzle.id)); } catch { /* none */ }
+    if (note?.key) note.key = renewed(game.puzzle.id, note.key);
     if (note?.key !== keyOf(game)) {
       // A game with moves but no note was begun elsewhere: its time is not known.
       note = { key: keyOf(game), ms: 0, flushed: 0, undos: 0, solve: false, known: game.saved.at === null };
@@ -202,7 +221,7 @@ export function initRecords({ catalog, engine, describe, playing, closed }) {
     };
     session.played = true;
     flush(true);
-    update(puzzle.id, (record) => count(record, keyOf(game), solve));
+    update(puzzle.id, (record) => count(renew(record), keyOf(game), solve));
   }
 
   /** After anything changed on screen. `held`: a drag is under way, and the game not yet as it will be. */
@@ -279,7 +298,7 @@ export function initRecords({ catalog, engine, describe, playing, closed }) {
     else cell('Hardest', '—');
     let params = record.params;
     try { params = localStorage.getItem(`efpc.params.${puzzle.id}`) || params; } catch { /* as recorded */ }
-    const best = record.fastest[params];
+    const best = renew(record).fastest[renewed(puzzle.id, params)];
     cell('Best time', best ? duration(best.ms) : '—', settings(puzzle, params));
     cell('Last played', record.last ? new Date(record.last).toLocaleDateString() : '—');
   }

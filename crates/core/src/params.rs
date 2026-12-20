@@ -18,20 +18,29 @@ pub struct ParamSpec {
     pub default: i64,
     /// Added after the puzzle's seeds and saves existed: see [`Params::stable`].
     pub added: bool,
+    /// The key this went by before, and what was added to its value there: see [`ParamSpec::was`].
+    pub was: Option<(&'static str, i64)>,
 }
 
 impl ParamSpec {
     pub const fn int(key: &'static str, label: &'static str, min: i64, max: i64, default: i64) -> Self {
-        ParamSpec { key, label, kind: Kind::Int { min, max }, default, added: false }
+        ParamSpec { key, label, kind: Kind::Int { min, max }, default, added: false, was: None }
     }
 
     pub const fn choice(key: &'static str, label: &'static str, names: &'static [&'static str], default: i64) -> Self {
-        ParamSpec { key, label, kind: Kind::Choice(names), default, added: false }
+        ParamSpec { key, label, kind: Kind::Choice(names), default, added: false, was: None }
     }
 
     /// Mark a parameter that came after the puzzle did.
     pub const fn added(mut self) -> Self {
         self.added = true;
+        self
+    }
+
+    /// Mark a number that used to be written `key` = its value + `more`. Texts
+    /// with the old key are still read; seeds and saves go on having it.
+    pub const fn was(mut self, key: &'static str, more: i64) -> Self {
+        self.was = Some((key, more));
         self
     }
 }
@@ -49,11 +58,15 @@ impl Params {
         for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let (key, value) = part.split_once('=').ok_or_else(|| format!("expected key=value, got '{part}'"))?;
             let (key, value) = (key.trim(), value.trim());
-            let i = spec.iter().position(|s| s.key == key).ok_or_else(|| format!("unknown parameter '{key}'"))?;
+            let old = |s: &ParamSpec| s.was.is_some_and(|(was, _)| was == key);
+            let i = spec.iter().position(|s| s.key == key || old(s));
+            let i = i.ok_or_else(|| format!("unknown parameter '{key}'"))?;
+            let more = spec[i].was.filter(|_| old(&spec[i])).map_or(0, |(_, more)| more);
             vals[i] = match spec[i].kind {
                 Kind::Int { min, max } => value
                     .parse::<i64>()
                     .map_err(|_| format!("'{value}' is not a number (parameter '{key}')"))?
+                    .saturating_sub(more)
                     .clamp(min, max),
                 Kind::Choice(names) => match names.iter().position(|n| *n == value) {
                     Some(k) => k as i64,
@@ -81,29 +94,37 @@ impl Params {
     }
 
     pub fn encode(&self) -> String {
-        self.text(false)
+        self.text(false, false)
+    }
+
+    /// [`Params::encode`] with the keys there were before ([`ParamSpec::was`]):
+    /// what a saved game says, so that saves and links made from them go on
+    /// saying the same.
+    pub fn kept(&self) -> String {
+        self.text(true, false)
     }
 
     /// [`Params::encode`] without the added parameters that have their default:
     /// what seeds the generator and names a saved game, so that a parameter
     /// added to a puzzle changes neither for those that do not use it.
     pub fn stable(&self) -> String {
-        self.text(true)
+        self.text(true, true)
     }
 
-    fn text(&self, stable: bool) -> String {
+    fn text(&self, old_keys: bool, sparse: bool) -> String {
         let mut out = String::new();
         for (s, v) in self.spec.iter().zip(&self.vals) {
-            if stable && s.added && *v == s.default {
+            if sparse && s.added && *v == s.default {
                 continue;
             }
             if !out.is_empty() {
                 out.push(',');
             }
-            out.push_str(s.key);
+            let (key, more) = s.was.filter(|_| old_keys).unwrap_or((s.key, 0));
+            out.push_str(key);
             out.push('=');
             match s.kind {
-                Kind::Int { .. } => out.push_str(&v.to_string()),
+                Kind::Int { .. } => out.push_str(&(v + more).to_string()),
                 Kind::Choice(names) => out.push_str(names[*v as usize]),
             }
         }
