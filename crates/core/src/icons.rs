@@ -73,7 +73,7 @@ pub const RECIPES: &[Recipe] = &[
     board("codebreaker", FINDING, "colours=6,pegs=4,guesses=6,dup=on,blank=off", "b", "1234 enter 2156 enter 6123 enter 4415 enter").crop(0.0, 0.0, 3.0, 3.0),
     board("cube", MOVING, "solid=cube,w=3,h=3", "j", "down left"),
     board("dominosa", DIVIDING, "n=2,diff=easy", "h", "solve").crop(0.0, 0.0, 2.0, 2.0),
-    board("fillomino", NUMBERS, "w=4,h=4", "l", "solve").crop(0.0, 0.0, 3.0, 3.0),
+    board("fillomino", NUMBERS, "w=4,h=4,unique=off", "l", "solve").crop(0.0, 0.0, 3.0, 3.0),
     board("fivecells", DIVIDING, "w=4,h=4,k=4", "b", "solve").crop(1.0, 2.0, 2.0, 2.0),
     board("flood", MOVING, "w=5,h=5,c=4,slack=0", "a", ""),
     board("futoshiki", NUMBERS, "n=3,diff=easy,mode=inequality", "a", "solve").crop(0.0, 0.0, 1.8, 1.8),
