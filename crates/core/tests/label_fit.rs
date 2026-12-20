@@ -99,7 +99,7 @@ fn largest(id: &str, max: &dyn Fn(&str) -> i64) -> Vec<String> {
             format!("{} regions painted", max("n")),
             format!("{} regions cleared", max("n")),
         ],
-        "masyu" | "slither" => strokes(edges()),
+        "masyu" | "nearestcorner" | "slither" => strokes(edges()),
         "mines" => vec![format!("{} cells opened", area())],
         // A pair has two cells at least, and a long path leaves the others theirs:
         // the highest number with one cell, and the longest path below a million.

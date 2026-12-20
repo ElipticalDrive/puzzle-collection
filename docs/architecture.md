@@ -268,10 +268,13 @@ under Linux. Loading the engine is not counted.
 | Suguru | 1000x1000, k=9 | 16.6 s | 11.4 s | 1.45 |
 | Arrow Path | 2000x8 | 13.5 s | 9.5 s | 1.42 |
 | Side Lengths | 300x300, hard | 13.3 s | 10.0 s | 1.33 |
+| Nearest Corner | 300x300, hard | 12.8 s | 8.8 s | 1.46 |
 | Tapa | 600x600, normal | 10.3 s | 7.7 s | 1.34 |
 | Ripple Effect | 1000x500, k=9 | 10.2 s | 7.9 s | 1.30 |
 | Map Coloring | 3000x3000, 2,250,000 regions, 3 colours, s=8 | 13.1 s | 8.7 s | 1.51 |
 | Longest Run | 1000x1000, normal | 6.5 s | 5.1 s | 1.27 |
+| Nearest Corner | 300x300, normal | 5.9 s | 4.0 s | 1.48 |
+| Nearest Corner | 300x300, easy | 5.5 s | 3.7 s | 1.49 |
 | Nurikabe | 2000x2000 | 6.3 s | 5.4 s | 1.15 |
 | Map Coloring | 2000x2000, 500,000 regions, 8 colours, s=2 | 4.5 s | 2.6 s | 1.76 |
 | Map Coloring | the same, s=8 | 3.3 s | 2.4 s | 1.41 |
@@ -282,6 +285,7 @@ under Linux. Loading the engine is not counted.
 | Beam Sums | 1000x1000, normal | 2.8 s | 2.1 s | 1.32 |
 | Map Coloring | the same, s=1 | 2.6 s | 1.0 s | 2.62 |
 | Side Lengths | 300x300, easy | 2.7 s | 2.2 s | 1.20 |
+| Nearest Corner | 100x100, hard | 2.2 s | 1.5 s | 1.44 |
 | Tapa | 300x300, normal (largest preset) | 2.0 s | 1.6 s | 1.22 |
 | Longest Run | 100x100, hard | 1.9 s | 1.6 s | 1.20 |
 | Longest Run | 100x100, normal | 1.3 s | 1.0 s | 1.26 |
@@ -290,6 +294,8 @@ under Linux. Loading the engine is not counted.
 | Beam Sums | 100x100, normal | 0.81 s | 0.63 s | 1.28 |
 | Side Lengths | 100x100, normal | 0.73 s | 0.65 s | 1.14 |
 | Tapa | 100x100, hard | 0.71 s | 0.54 s | 1.31 |
+| Nearest Corner | 100x100, normal | 0.58 s | 0.36 s | 1.60 |
+| Nearest Corner | 100x100, easy (largest preset) | 0.56 s | 0.35 s | 1.63 |
 | Longest Run | 1000x1000, easy (largest preset) | 0.66 s | 0.52 s | 1.26 |
 | Beam Sums | 100x100, hard | 0.58 s | 0.44 s | 1.30 |
 | Side Lengths | 100x100, easy (largest preset) | 0.54 s | 0.42 s | 1.27 |

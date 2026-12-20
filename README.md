@@ -60,6 +60,7 @@ rather than stored. It shares no code with it. What is different here:
 | Masyu | Draw one closed loop through the cell centres that passes through every circle: turning on black circles, going straight on white ones. |
 | Minesweeper | Open every safe cell of the minefield without opening a mine. |
 | Mosaic | Colour cells black or white so that each number counts the black cells around it, itself included. |
+| Nearest Corner | Draw one closed loop through the cell centres that passes every number. Each number is the distance to the nearest corner of the loop, looking straight up, down, left and right from it. |
 | Nonogram | Fill cells so that every row and column shows the lengths of its runs of filled cells. |
 | Norinori | Shade two cells in every region so that the shaded cells form separate dominoes. |
 | Number Path | Fill the grid with the numbers from 1 upwards so that each number touches the next. |

@@ -75,6 +75,7 @@ Puzzles whose rules were made for this collection.
 
 - Beam Sums (lanterns to turn; a number is the sum of the distances to those that shine on it)
 - Longest Run (two colours; a number is the longer of the runs through its cell)
+- Nearest Corner (a loop through cells; a number is the distance to the nearest corner in its row and column)
 - Side Lengths (rectangles; every number is the length of a side of the one it is in)
 
 ### The client

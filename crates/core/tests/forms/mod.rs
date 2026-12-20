@@ -42,6 +42,7 @@ map: A colour 64 | A cleared | 4500000 regions {painted,cleared}
 masyu: {line,cross,clear} A-{B,C} | 9999999 {lines drawn,crosses,edges cleared}
 mines: A {opened,flagged,unflagged} | 9000000 cells opened
 mosaic: A {black,white,cleared}
+nearestcorner: {line,cross,clear} A-{B,C} | 9999999 {lines drawn,crosses,edges cleared}
 nonogram: A {filled,marked empty,cleared}
 norinori: A {shaded,dot,cleared}
 numberlink: path 2000000: 1 cell | path 999999: 4000000 {cells,erased} | path 2000000 {redrawn,joined}

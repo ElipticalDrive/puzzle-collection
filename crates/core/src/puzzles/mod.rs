@@ -39,6 +39,7 @@ pub mod map;
 pub mod masyu;
 pub mod mines;
 pub mod mosaic;
+pub mod nearestcorner;
 pub mod nonogram;
 pub mod norinori;
 pub mod numberlink;
@@ -112,6 +113,7 @@ pub fn all() -> &'static [&'static dyn Puzzle] {
         &masyu::Masyu,
         &mines::Mines,
         &mosaic::Mosaic,
+        &nearestcorner::NearestCorner,
         &nonogram::Nonogram,
         &norinori::Norinori,
         &numberlink::Numberlink,
