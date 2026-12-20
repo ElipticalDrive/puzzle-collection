@@ -15,8 +15,18 @@
 //! refilled), keeping changes that do not leave more cells undecided.
 //! Larger boards keep the first draw, and any answer matching the numbers
 //! wins.
+//!
+//! With `unique` on, every board has exactly one solution. Up to
+//! [`PROVE_CELLS`] cells it is searched for as above, for a few restarts.
+//! Otherwise, or when those fail, the levels are chosen to suit the tanks
+//! ([`peel`]): rows and columns are taken in a random order, and each is made
+//! to hold the fewest or the most cells it still can, which settles every
+//! tank in it. The line's number alone says which levels do that, so a player
+//! (or the line rule) can follow the same order; after all rows every tank is
+//! settled.
 
 use crate::game::cell_at;
+use crate::work;
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
     Writer,
@@ -35,11 +45,17 @@ const NODE_LIMIT: usize = 200;
 /// Changes tried before starting over with new tanks.
 const REPAIRS: usize = 600;
 const RESTARTS: usize = 300;
+/// Restarts tried with `unique` on before [`peel`] makes the board instead.
+const UNIQUE_RESTARTS: usize = 3;
 const WATER: u32 = PALETTE[1];
 const FREE: u32 = u32::MAX;
 
-static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 6), ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 6)];
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 6),
+    ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 6),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
+];
 
 impl Puzzle for Aquarium {
     fn id(&self) -> &'static str {
@@ -54,22 +70,24 @@ impl Puzzle for Aquarium {
     fn help(&self) -> &'static str {
         "Click a cell to fill its tank with water up to that row; click the top row of the water to lower it by \
          one. Right-click (or press and hold) to mark that row of the tank and everything above it as surely \
-         empty, and again to remove the mark. Dragging repeats either action. Up to 400 cells (sides up to 100) \
-         there is exactly one solution; on larger boards any answer matching the numbers wins."
+         empty, and again to remove the mark. Dragging repeats either action. With unique solution on there is \
+         exactly one solution at every size; on large boards it can be found a row or column at a time, each \
+         holding as few or as many cells as it still can. With it off, boards of up to 400 cells (sides up to \
+         100) have one solution too, and on larger ones any answer matching the numbers wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5×5", "w=5,h=5"),
-            ("6×6", "w=6,h=6"),
-            ("8×8", "w=8,h=8"),
-            ("10×10", "w=10,h=10"),
-            ("15×15", "w=15,h=15"),
-            ("30×20", "w=30,h=20"),
-            ("100×70", "w=100,h=70"),
-            ("1000×700", "w=1000,h=700"),
+            ("5×5", "w=5,h=5,unique=on"),
+            ("6×6", "w=6,h=6,unique=on"),
+            ("8×8", "w=8,h=8,unique=on"),
+            ("10×10", "w=10,h=10,unique=on"),
+            ("15×15", "w=15,h=15,unique=on"),
+            ("30×20", "w=30,h=20,unique=on"),
+            ("100×70", "w=100,h=70,unique=on"),
+            ("1000×700", "w=1000,h=700,unique=on"),
         ]
     }
 
@@ -79,8 +97,14 @@ impl Puzzle for Aquarium {
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let board = if proves(w, h) { unique_board(w, h, rng)? } else { Board::random(w, h, rng) };
-        let (tanks, levels) = board.tanks();
+        let (tanks, levels) = if p.get("unique") == 1 {
+            unique_answer(w, h, rng)
+        } else if proves(w, h) {
+            let found = unique_board(w, h, RESTARTS, rng);
+            found.ok_or("no puzzle with a single solution found; try another seed or size")?.tanks()
+        } else {
+            Board::random(w, h, rng).tanks()
+        };
 
         let mut out = Writer::new();
         out.var(w as u64);
@@ -554,8 +578,8 @@ fn judge(board: &Board, rng: &mut Rng) -> (usize, usize) {
     }
 }
 
-fn unique_board(w: usize, h: usize, rng: &mut Rng) -> Result<Board, String> {
-    for _ in 0..RESTARTS {
+fn unique_board(w: usize, h: usize, restarts: usize, rng: &mut Rng) -> Option<Board> {
+    for _ in 0..restarts {
         let mut board = Board::random(w, h, rng);
         let (mut score, mut cell) = judge(&board, rng);
         for _ in 0..REPAIRS {
@@ -574,10 +598,66 @@ fn unique_board(w: usize, h: usize, rng: &mut Rng) -> Result<Board, String> {
             }
         }
         if score == 0 {
-            return Ok(board);
+            return Some(board);
         }
     }
-    Err("no puzzle with a single solution found; try another seed or size".into())
+    None
+}
+
+/// Tanks and levels with exactly one solution, at any size.
+fn unique_answer(w: usize, h: usize, rng: &mut Rng) -> (Tanks, Vec<u32>) {
+    let found = if proves(w, h) { unique_board(w, h, UNIQUE_RESTARTS, rng) } else { None };
+    if let Some(board) = found {
+        return board.tanks();
+    }
+    let (tanks, _) = Board::random(w, h, rng).tanks();
+    let levels = peel(w, h, &tanks, rng);
+    (tanks, levels)
+}
+
+/// Levels, not all zero, that the row and column numbers alone decide. Each
+/// line in turn, in a random order, is given the fewest or the most cells it
+/// can hold with the ranges left by the lines before it, whichever is nearer
+/// half of it. Only one choice of levels within the ranges has that number.
+fn peel(w: usize, h: usize, tanks: &Tanks, rng: &mut Rng) -> Vec<u32> {
+    let mut order: Vec<usize> = (0..w + h).collect();
+    loop {
+        rng.shuffle(&mut order);
+        let mut lo = vec![0u32; tanks.len()];
+        let mut hi: Vec<u32> = (0..tanks.len()).map(|t| tanks.height(t) as u32).collect();
+        for &line in &order {
+            let (from, step, n) = if line < h { (line * w, 1, w) } else { (line - h, w, h) };
+            // Each cell's tank and its row within the tank, from the bottom.
+            let cells = || {
+                (0..n).map(|k| {
+                    let i = from + k * step;
+                    let t = tanks.of[i] as usize;
+                    (t, tanks.bottom[t] - (i / w) as u32)
+                })
+            };
+            work::tick(n);
+            let (mut least, mut most) = (0, 0);
+            for (t, d) in cells() {
+                least += (d < lo[t]) as usize;
+                most += (d < hi[t]) as usize;
+            }
+            let (a, b) = ((2 * least).abs_diff(n), (2 * most).abs_diff(n));
+            let fill = b < a || (b == a && rng.below(2) == 0);
+            for (t, d) in cells() {
+                if d >= lo[t] && d < hi[t] {
+                    if fill {
+                        lo[t] = d + 1;
+                    } else {
+                        hi[t] = d;
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(lo, hi);
+        if lo.iter().any(|&k| k > 0) {
+            return lo;
+        }
+    }
 }
 
 struct Tank {
@@ -972,9 +1052,14 @@ mod tests {
     }
 
     fn make(w: usize, h: usize, seed: &str) -> Puzzled {
-        let desc = crate::generate("aquarium", &format!("w={w},h={h}"), seed).unwrap();
+        make_with(&format!("w={w},h={h}"), seed)
+    }
+
+    fn make_with(params: &str, seed: &str) -> Puzzled {
+        let desc = crate::generate("aquarium", params, seed).unwrap();
         let mut r = Reader::new(&desc);
-        assert_eq!((r.var().unwrap(), r.var().unwrap()), (w as u64, h as u64));
+        let (w, h) = (r.var().unwrap() as usize, r.var().unwrap() as usize);
+        assert!(params.starts_with(&format!("w={w},h={h}")));
         let n = r.var().unwrap() as usize;
         let mut of = Vec::new();
         while of.len() < w * h {
@@ -1165,5 +1250,104 @@ mod tests {
         assert_eq!(seen(0, 1), [(0, 4, Done), (4, 1, Open), (5, 1, Over), (6, 1, Done)]);
         assert_eq!(seen(0, 3), [(0, 3, Done), (3, 3, Over), (6, 1, Done)]);
         assert_eq!(seen(4, 2), [(4, 2, Over), (6, 1, Done)]);
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, seed, before) in [
+            ("", "s1", 0xC112_2054u32),
+            ("w=3,h=3", "s2", 0x3C10_4806),
+            ("w=10,h=10", "s3", 0x3128_4CC5),
+            ("w=20,h=20", "s4", 0x8AEA_423F),
+            ("w=100,h=4", "s5", 0xFC2F_B46D),
+            ("w=21,h=20", "s6", 0xD446_D9A4),
+            ("w=101,h=3", "s7", 0x1066_D3E8),
+            ("w=100,h=70", "s8", 0x72E1_29D3),
+            ("w=1000,h=700", "s9", 0xB3BF_D5DC),
+        ] {
+            let hash = |params: &str| {
+                let d = crate::generate("aquarium", params, seed).unwrap();
+                d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+            };
+            assert_eq!(hash(params), before, "{params}");
+            let off = if params.is_empty() { "unique=off".into() } else { format!("{params},unique=off") };
+            assert_eq!(hash(&off), before, "{params}");
+        }
+    }
+
+    /// The line rule written again for the test: a row or column whose number
+    /// is the fewest (or most) it can hold puts every tank in it at its
+    /// fewest (or most). True if that alone settles every tank.
+    fn lines_settle(p: &Puzzled) -> bool {
+        let n = p.sol.len();
+        let mut bottom = vec![0; n];
+        let mut height = vec![0; n];
+        for (i, &t) in p.of.iter().enumerate() {
+            bottom[t as usize] = i / p.w;
+        }
+        for (i, &t) in p.of.iter().enumerate() {
+            height[t as usize] = height[t as usize].max((bottom[t as usize] - i / p.w) as u32 + 1);
+        }
+        let want = count(p, &p.sol);
+        let mut lines = vec![Vec::new(); p.h + p.w];
+        for (i, &t) in p.of.iter().enumerate() {
+            let cell = (t as usize, (bottom[t as usize] - i / p.w) as u32);
+            lines[i / p.w].push(cell);
+            lines[p.h + i % p.w].push(cell);
+        }
+        let (mut lo, mut hi) = (vec![0; n], height);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (line, &want) in lines.iter().zip(&want) {
+                let least = line.iter().filter(|&&(t, d)| d < lo[t]).count() as u32;
+                let most = line.iter().filter(|&&(t, d)| d < hi[t]).count() as u32;
+                if least == most || (want != least && want != most) {
+                    continue;
+                }
+                for &(t, d) in line {
+                    if d >= lo[t] && d < hi[t] {
+                        if want == most {
+                            lo[t] = d + 1;
+                        } else {
+                            hi[t] = d;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+        lo == hi && lo == p.sol
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        for (w, h) in [(3, 3), (4, 4), (5, 5), (6, 5), (10, 3), (3, 10)] {
+            for n in 0..12 {
+                let seed = format!("u{n}");
+                let p = make_with(&format!("w={w},h={h},unique=on"), &seed);
+                assert_eq!(brute(&p), 1, "{w}x{h} {seed}");
+                // The same sizes made the way large boards are.
+                let mut rng = Rng::new(n);
+                let (tanks, _) = Board::random(w, h, &mut rng).tanks();
+                let sol = peel(w, h, &tanks, &mut rng);
+                let p = Puzzled { w, h, of: tanks.of, sol, desc: Vec::new() };
+                assert_eq!(brute(&p), 1, "peeled {w}x{h} {seed}");
+                assert!(lines_settle(&p), "peeled {w}x{h} {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_unique_board_is_settled_line_by_line() {
+        for (w, h) in [(21, 20), (101, 3), (3, 2000), (30, 20), (100, 70), (1000, 700)] {
+            let (p, done) = work::counted(|| make_with(&format!("w={w},h={h},unique=on"), "large"));
+            work::within(done, 3, w * h);
+            assert!(connected(w, h, &p.of, p.sol.len()), "{w}x{h}");
+            assert!(p.sol.iter().any(|&k| k > 0), "{w}x{h}: all empty");
+            assert!(lines_settle(&p), "{w}x{h}");
+            assert!(crate::load("aquarium", &p.desc).is_ok());
+        }
     }
 }
