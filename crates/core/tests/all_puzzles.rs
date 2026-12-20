@@ -1042,6 +1042,14 @@ fn directed() -> Vec<(&'static str, String)> {
             }
         }
     }
+
+    // A Map Coloring drag painted every region it passed; saves from then still do.
+    let line = include_str!("old_saves.txt").lines().find(|line| line.starts_with("01f5")).unwrap();
+    let hex = line.split('\t').next().unwrap();
+    let save: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let saved = Saved::parse(&save).unwrap();
+    let play = saved.resume(&generate(saved.id, saved.params, saved.seed).unwrap()).unwrap();
+    out.push(("map", last(&play)));
     out
 }
 

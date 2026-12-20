@@ -198,21 +198,30 @@ async def map_drag(board):
             break
     one, painted = await board.status(), await board.picture()
     check(one != start, "no click coloured a region")
-    # From there along every row.
-    path = [await board.at(*cell)]
-    for y in range(8):
-        for x in (0.5, 7.5) if y % 2 == 0 else (7.5, 0.5):
-            path.append(await board.at(x, y + 0.5))
-    # Held: nothing is coloured yet, and stripes show what will be (PAGE_SHOTS takes it, light and dark).
-    over = path[:11]
-    await board.mouse("mouseMoved", over[0])
-    await board.mouse("mousePressed", over[0], button="left", buttons=1, clickCount=1)
-    for a, b in zip(over, over[1:]):
+    # From there along every row to another region, which a release there alone colours.
+    rows = [(x, y + 0.5) for y in range(8) for x in ((0.5, 7.5) if y % 2 == 0 else (7.5, 0.5))]
+    for end in [(x + 0.5, y + 0.5) for y in reversed(range(8)) for x in range(8)]:
+        path = [await board.at(*point) for point in [cell, *rows[:11], end]]
+        await board.drag(path)
+        after = await board.status()
+        if count(after) > count(one):
+            break
+        # Cleared or repainted nothing: the board is as it was.
+        check(after == one, f"a drag from a coloured region took a colour away: {after}")
+    check(count(after) == count(one) + 1, f"a drag did not colour one region: {after}")
+    coloured = await board.picture()
+    await board.button("undo")
+    check(await board.status() == one and await board.picture() == painted, "one Undo did not take the drag back")
+    # Held: nothing is coloured yet; the source is framed and the region under
+    # the pointer striped (PAGE_SHOTS takes it, light and dark).
+    await board.mouse("mouseMoved", path[0])
+    await board.mouse("mousePressed", path[0], button="left", buttons=1, clickCount=1)
+    for a, b in zip(path, path[1:]):
         for i in range(1, 13):
             point = [a[k] + (b[k] - a[k]) * i / 12 for k in (0, 1)]
             await board.mouse("mouseMoved", point, button="left", buttons=1)
     held = await board.picture()
-    check(await board.status() == one and held != painted, "a held drag changed the board, or showed nothing")
+    check(await board.status() == one and held not in (painted, coloured), "a held drag changed the board, or showed nothing")
     for theme in ("light", "dark"):
         await board.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": theme}])
         await board.picture()
@@ -223,12 +232,7 @@ async def map_drag(board):
     await board.mouse("mouseReleased", path[0], button="left", buttons=0, clickCount=1)
     await board.settle()
     check(await board.status() == one and await board.picture() == painted, "a drag back to its start set something")
-    await board.drag(path)
-    after = await board.status()
-    check(count(after) >= count(one) + 2, f"a drag from a coloured region coloured fewer than two more: {after}")
-    await board.button("undo")
-    check(await board.status() == one and await board.picture() == painted, "one Undo did not take the drag back")
-    return f"a Map Coloring drag copies a colour over {count(after) - count(one)} regions, one Undo restores them"
+    return "a Map Coloring drag colours the one region it is released on, one Undo restores it"
 
 
 async def greys(board):

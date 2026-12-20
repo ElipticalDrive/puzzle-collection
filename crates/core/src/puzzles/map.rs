@@ -32,7 +32,7 @@
 use crate::cursor::frame;
 use crate::draw::{colour as colour_of, tint};
 use crate::game::cell_at;
-use crate::save::{NEW_DRAGS, OLD_DRAGS};
+use crate::save::{NEW_DRAGS, NEW_TARGET, OLD_DRAGS};
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
     Tool, View, Writer, key,
@@ -85,9 +85,11 @@ impl Puzzle for Map {
     fn help(&self) -> &'static str {
         "Pick a colour from the toolbar (press 1-9 for the first nine, [ and ] to step through all of them), \
          then click a region to paint it. \
-         Click it again, or right-click it, to clear it. Drag from a coloured region to copy its colour onto \
-         the regions you pass; drag from an empty one to clear them. A drag shows what it will change in stripes \
-         and changes it when you let go; to call it off, drag back into the region you began in and let go there. Dotted regions are given and cannot change. \
+         Click it again, or right-click it, to clear it. To copy a colour, drag from a region that has it and \
+         let go on the region that is to get it: only that one changes, not those passed on the way. Dragging \
+         from an empty region clears the one you let go on. While you drag, the region you began in is framed \
+         and stripes show what the one under the pointer will get; to call it off, let go on the framed region \
+         or outside the board. Dragging with the right button clears every region passed. Dotted regions are given and cannot change. \
          With Borders set to 2, borders also run diagonally. Regions that only touch at a corner \
          are not neighbours. \
          With 3 or 4 colours there is exactly one solution; with more, any proper colouring wins. \
@@ -231,6 +233,8 @@ fn parse(desc: &[u8]) -> Result<MapGame, String> {
         blank: 0,
         tool: 0,
         press: None,
+        target_only: true,
+        target_marked: false,
         at_once: false,
         marked: false,
         faded: Vec::new(),
@@ -840,6 +844,11 @@ struct MapGame {
     at_once: bool,
     /// The journal has been told that its drags wait.
     marked: bool,
+    /// A left drag colours only the region it is released on, not all it
+    /// passes as in journals written before (see `save::NEW_TARGET`).
+    target_only: bool,
+    /// The journal has been told that.
+    target_marked: bool,
     /// The regions the last move changed, with the colours they had.
     faded: Vec<u32>,
     /// By region: the colour it had before the last move, or [`KEPT`].
@@ -856,7 +865,8 @@ struct Press {
     last: (f32, f32),
     /// No other region entered yet.
     stayed: bool,
-    /// The regions a release will set to `colour`, in the order passed.
+    /// The regions a release will set to `colour`, in the order passed; of a
+    /// drag that colours its target only, the one under the pointer.
     held: Vec<u32>,
     /// The same regions, to look up.
     seen: HashSet<u32>,
@@ -903,8 +913,14 @@ impl MapGame {
         if self.takes(r, colour) { Act::Move(MapMove::Set(r, colour)) } else { Act::None }
     }
 
+    /// Whether `p` is a drag that carries its colour to where it is released.
+    fn carries(&self, p: &Press) -> bool {
+        self.target_only && p.button == Button::Left
+    }
+
     /// Take up every region on the straight way of the pointer from where it was
     /// to (x, y), to paint at once or to hold for the release: a fast drag reports points that lie regions apart.
+    /// A drag that carries its colour holds the region at (x, y) alone.
     fn drag_to(&mut self, x: f32, y: f32) -> Act<MapMove> {
         let Some(mut p) = self.press.take() else { return Act::None };
         let (fx, fy) = std::mem::replace(&mut p.last, (x, y));
@@ -920,6 +936,7 @@ impl MapGame {
         let mut painted: Vec<(u32, u8)> = Vec::new();
         let mut entered = 0.0;
         let mut more = false;
+        let (carries, stayed) = (self.carries(&p), p.stayed);
         for _ in 0..=steps {
             let across = cx != tx && (cy == ty || at_x <= at_y);
             let left = if (cx, cy) == (tx, ty) {
@@ -942,7 +959,7 @@ impl MapGame {
                 for t in [first, last].into_iter().take(1 + (first != last) as usize) {
                     let r = self.cells[t];
                     p.stayed &= r == p.region;
-                    if !self.takes(r, p.colour) {
+                    if carries || !self.takes(r, p.colour) {
                         continue;
                     }
                     if !self.at_once {
@@ -961,6 +978,16 @@ impl MapGame {
                 at_y += 1.0 / dy.abs();
             }
         }
+        if carries {
+            let under = self.region_at(x, y).filter(|&r| r != p.region && self.takes(r, p.colour));
+            // The frame round the source appears with the first other region.
+            more = stayed != p.stayed || p.held.first().copied() != under;
+            p.held.clear();
+            p.seen.clear();
+            if let Some(r) = under {
+                p.hold(r);
+            }
+        }
         self.press = Some(p);
         if painted.is_empty() { Act::None.or_redraw(more) } else { Act::Move(MapMove::Paint(painted)) }
     }
@@ -971,6 +998,13 @@ impl MapGame {
         let home = self.region_at(x, y) == Some(p.region);
         if p.stayed && home && p.button == Button::Left {
             return self.click(p.region);
+        }
+        if self.carries(&p) {
+            let act = match self.region_at(x, y) {
+                Some(r) if r != p.region => self.set(r, p.colour),
+                _ => Act::None,
+            };
+            return act.or_redraw(!p.stayed);
         }
         // Back where it began: the drag is called off.
         let off = home && !p.stayed;
@@ -1080,14 +1114,12 @@ impl MapGame {
 
     /// The border of the region under the cursor, inside it, in two colours so
     /// that one differs from its fill. Only the cells in view are looked at.
-    fn outline(&self, v: &View, t: &Theme, c: &mut Canvas) {
+    fn outline(&self, region: u32, v: &View, t: &Theme, c: &mut Canvas) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
-        let Some(at) = self.cursor.cell() else { return };
         if s != 1 {
             return;
         }
-        let region = self.cells[at];
         let width = c.tiny(v).map_or(0.16, |px| 3.0 / px);
         if self.grid.m == 2 {
             for y in y0..y1 {
@@ -1280,7 +1312,12 @@ impl Rules for MapGame {
             }
             Input::Key(OLD_DRAGS) => {
                 self.at_once = true;
+                self.target_only = false;
                 Act::None
+            }
+            Input::Key(NEW_TARGET) => {
+                self.target_only = true;
+                Act::None.or_redraw(!std::mem::replace(&mut self.target_marked, true))
             }
             Input::Down { x, y, button } => {
                 self.press = None;
@@ -1553,7 +1590,13 @@ impl MapGame {
             }
         }
         c.frame(t, w, h);
-        self.outline(v, t, c);
+        // The region a drag takes its colour from, once it has left it.
+        if let Some(p) = self.press.as_ref().filter(|p| !p.stayed && self.carries(p)) {
+            self.outline(p.region, v, t, c);
+        }
+        if let Some(at) = self.cursor.cell() {
+            self.outline(self.cells[at], v, t, c);
+        }
         self.draw_cursor(v, t, c);
     }
 }
@@ -1949,7 +1992,7 @@ mod tests {
             let mut point = || (rng.below(2000) as f32 / 100.0 + 0.003, rng.below(1500) as f32 / 100.0 + 0.001);
             let ((ax, ay), (bx, by)) = (point(), point());
             let region = game.region_at(ax, ay).unwrap();
-            let (button, last) = (Button::Left, (ax, ay));
+            let (button, last) = (Button::Right, (ax, ay));
             let (held, seen) = (Vec::new(), HashSet::new());
             game.press = Some(Press { button, region, colour: 9, last, stayed: true, held, seen });
             game.drag_to(bx, by);
@@ -2162,37 +2205,71 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_copies_the_colour_it_starts_on() {
+    fn a_drag_colours_only_the_region_it_is_released_on() {
         let mut game = Map.load(&strip()).unwrap();
-        stroke(game.as_mut(), &[0, 1, 2], Button::Left);
-        assert_eq!(colours(game.as_ref()), [1, 1, 1, 0, 0]);
-        // From a region that is not given, past the given one, which stays.
+        // Over five regions.
+        stroke(game.as_mut(), &[0, 1, 2, 3, 4], Button::Left);
+        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 1]);
         assert!(game.undo());
-        click(game.as_mut(), 4);
-        game.set_tool(1);
-        click(game.as_mut(), 3);
-        stroke(game.as_mut(), &[3, 2, 1, 0], Button::Left);
-        assert_eq!(colours(game.as_ref()), [1, 2, 2, 2, 1]);
-        // One Undo takes back the whole drag.
-        assert!(game.undo());
-        assert_eq!(colours(game.as_ref()), [1, 0, 0, 2, 1]);
+        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
         assert!(game.redo());
-        assert_eq!(colours(game.as_ref()), [1, 2, 2, 2, 1]);
+        // Another colour, carried in one leap past the others onto a given
+        // region, which keeps its own, then onto one that has a colour.
+        game.set_tool(1);
+        click(game.as_mut(), 1);
+        stroke(game.as_mut(), &[1, 0], Button::Left);
+        assert_eq!(colours(game.as_ref()), [1, 2, 0, 0, 1]);
+        stroke(game.as_mut(), &[1, 4], Button::Left);
+        assert_eq!(colours(game.as_ref()), [1, 2, 0, 0, 2]);
+        assert!(game.undo());
+        assert_eq!(colours(game.as_ref()), [1, 2, 0, 0, 1]);
+        // From an empty region: the one released on is cleared, no other.
+        stroke(game.as_mut(), &[2, 3, 4], Button::Left);
+        assert_eq!(colours(game.as_ref()), [1, 2, 0, 0, 0]);
     }
 
     #[test]
-    fn a_fast_drag_misses_no_region_and_one_from_an_empty_region_clears() {
+    fn a_drag_back_to_its_start_or_off_the_board_does_nothing() {
         let mut game = Map.load(&strip()).unwrap();
-        stroke(game.as_mut(), &[0, 4], Button::Left);
-        assert_eq!(colours(game.as_ref()), [1; 5]);
-        assert!(game.undo());
-        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
-        assert!(game.redo());
-        click(game.as_mut(), 1);
-        stroke(game.as_mut(), &[1, 4, 0], Button::Left);
-        assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
-        assert!(game.undo());
-        assert_eq!(colours(game.as_ref()), [1, 0, 1, 1, 1]);
+        let before = (colours(game.as_ref()), game.epoch());
+        stroke(game.as_mut(), &[0, 4, 0], Button::Left);
+        assert_eq!((colours(game.as_ref()), game.epoch()), before);
+        game.input(&pointer(0.5, 0, Button::Left));
+        game.input(&pointer(3.5, 1, Button::Left));
+        game.input(&pointer(7.0, 1, Button::Left));
+        // Redrawn, to take the frame away.
+        assert!(game.input(&pointer(7.0, 2, Button::Left)));
+        assert_eq!((colours(game.as_ref()), game.epoch()), before);
+    }
+
+    #[test]
+    fn a_held_drag_shows_its_colour_under_the_pointer_alone() {
+        let mut game = parse(&strip()).unwrap();
+        let fills = |g: &MapGame| -> Vec<u32> { (0..5).map(|r| g.fill(r, &Theme::LIGHT, 0.0)).collect() };
+        let empty = fills(&game);
+        game.input(&pointer(0.5, 0, Button::Left));
+        for x in 1..5 {
+            game.input(&pointer(x as f32 + 0.5, 1, Button::Left));
+            let now = fills(&game);
+            assert!((0..5).all(|r| (now[r] != empty[r]) == (r == x)), "at {x}: {now:?}");
+            assert_eq!(game.col[x], 0);
+        }
+        // Back on the source: no preview.
+        game.input(&pointer(0.5, 1, Button::Left));
+        assert_eq!(fills(&game), empty);
+    }
+
+    #[test]
+    fn a_right_drag_clears_all_it_passes() {
+        let mut game = Map.load(&strip()).unwrap();
+        for x in 1..5 {
+            click(game.as_mut(), x);
+        }
+        let moves = game.epoch();
+        stroke(game.as_mut(), &[1, 4, 1], Button::Right);
+        assert_eq!((colours(game.as_ref()), game.epoch()), ([1; 5], moves));
+        stroke(game.as_mut(), &[1, 4], Button::Right);
+        assert_eq!((colours(game.as_ref()), game.epoch()), ([1, 0, 0, 0, 0], moves + 1));
     }
 
     #[test]
@@ -2220,33 +2297,6 @@ mod tests {
         // Leaving and coming back is a drag, not a click.
         stroke(game.as_mut(), &[1, 2, 1], Button::Left);
         assert_eq!(colours(game.as_ref()), [1, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn a_held_drag_changes_nothing_and_one_back_to_its_start_sets_nothing() {
-        let mut game = Map.load(&strip()).unwrap();
-        click(game.as_mut(), 4);
-        game.set_tool(1);
-        click(game.as_mut(), 1);
-        let before = (colours(game.as_ref()), game.epoch(), game.status());
-        game.input(&pointer(1.5, 0, Button::Left));
-        for x in [2.5, 3.5, 4.5] {
-            assert!(game.input(&pointer(x, 1, Button::Left)) || x == 4.5);
-            assert_eq!((game.epoch(), game.status()), (before.1, before.2.clone()));
-        }
-        game.input(&pointer(3.5, 2, Button::Left));
-        assert_eq!(colours(game.as_ref()), [1, 2, 2, 2, 2]);
-        assert!(game.undo());
-        assert_eq!(colours(game.as_ref()), before.0);
-        for button in [Button::Left, Button::Right] {
-            let moves = game.epoch();
-            stroke(game.as_mut(), &[1, 4, 1], button);
-            assert_eq!((colours(game.as_ref()), game.epoch()), (before.0, moves));
-        }
-        // A right drag that ends elsewhere clears what it passed, at once.
-        let moves = game.epoch();
-        stroke(game.as_mut(), &[1, 4], Button::Right);
-        assert_eq!((colours(game.as_ref()), game.epoch()), ([1, 0, 0, 0, 0], moves + 1));
     }
 
     #[test]
@@ -2285,7 +2335,7 @@ mod tests {
         }
         let saved = play.save();
         let again = Saved::parse(&saved).unwrap().resume(&desc).unwrap();
-        assert_eq!(colours(again.game()), [1, 1, 1, 0, 1]);
+        assert_eq!(colours(again.game()), [1, 0, 1, 0, 1]);
     }
 
     #[test]

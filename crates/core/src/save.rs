@@ -93,6 +93,10 @@ pub(crate) const OLD_DRAGS: u32 = 0x11_0001;
 /// dips towards it: a key of its own, after [`NEW_DRAGS`], as journals with that one
 /// alone were written before.
 pub(crate) const NEW_BUMPS: u32 = 0x11_0002;
+/// The same for Map Coloring's left drags, which since colour only the region they are
+/// released on: a key of its own, after [`NEW_DRAGS`], as journals with that one alone
+/// colour every region passed.
+pub(crate) const NEW_TARGET: u32 = 0x11_0003;
 
 const DOWN: u8 = 8;
 const DRAG: u8 = 12;
@@ -214,6 +218,9 @@ impl Play {
             self.input(&Input::Key(NEW_DRAGS));
             if self.id == "masyu" {
                 self.input(&Input::Key(NEW_BUMPS));
+            }
+            if self.id == "map" {
+                self.input(&Input::Key(NEW_TARGET));
             }
         }
         let exact = match *input {
@@ -584,6 +591,59 @@ mod tests {
                 saved.id
             );
         }
+    }
+
+    #[test]
+    fn a_map_save_of_drags_that_painted_all_they_passed_goes_on_with_the_new_drag() {
+        let lines = include_str!("../tests/old_saves.txt").lines();
+        let line = lines.map(|l| l.split('\t').next().unwrap()).rfind(|hex| hex.starts_with("01f5")).unwrap();
+        let save: Vec<u8> =
+            (0..line.len()).step_by(2).map(|i| u8::from_str_radix(&line[i..i + 2], 16).unwrap()).collect();
+        let saved = Saved::parse(&save).unwrap();
+        assert_eq!((saved.id, saved.seed), ("map", "passed"));
+        let desc = generate(saved.id, saved.params, saved.seed).unwrap();
+        let mut play = saved.resume(&desc).unwrap();
+        play.command(Command::Restart);
+        let start = play.game().status();
+        let count = |play: &Play| play.game().status().split(' ').next().unwrap().parse::<usize>().unwrap();
+        let (before, button) = (count(&play), Button::Left);
+        // From each region to the far corner of the board and back again, until
+        // a drag colours something: it must be one region only.
+        let points: Vec<(f32, f32)> = (0..64).map(|i| ((i % 8) as f32 + 0.5, (i / 8) as f32 + 0.5)).collect();
+        let drag = |play: &mut Play, (x, y): (f32, f32), (u, v): (f32, f32)| {
+            play.input(&Input::Down { x, y, button });
+            play.input(&Input::Drag { x: u, y: v, button });
+            play.input(&Input::Up { x: u, y: v, button });
+        };
+        // A click first, so that there is a colour to copy.
+        for &(x, y) in &points {
+            if play.game().status() != start {
+                break;
+            }
+            play.input(&Input::Down { x, y, button });
+            play.input(&Input::Up { x, y, button });
+        }
+        assert_eq!(count(&play), before + 1);
+        let clicked = play.game().status();
+        'found: for &from in &points {
+            for &to in &points {
+                let moves = play.game().epoch();
+                drag(&mut play, from, to);
+                if count(&play) > before + 1 {
+                    assert_eq!(play.game().epoch(), moves + 1);
+                    break 'found;
+                }
+                // A click, or a drag that cleared: take it back.
+                if play.game().epoch() != moves {
+                    play.command(Command::Undo);
+                    assert_eq!(play.game().status(), clicked);
+                }
+            }
+        }
+        // One region more, where a drag as the save's were would colour every one passed.
+        assert_eq!(count(&play), before + 2);
+        let again = Saved::parse(&play.save()).unwrap().resume(&desc).unwrap();
+        assert_eq!((again.save(), again.game().status()), (play.save(), play.game().status()));
     }
 
     /// The status line does not tell a bump from a straight line; the picture does.
