@@ -20,8 +20,13 @@
 //!    numbers are then hidden while the solver still finishes. Larger
 //!    boards show every number and any shading that keeps the rules wins.
 //!
+//! With `unique` on, boards above [`PROVE_LIMIT`] cells are proved as well,
+//! by [`Prover`], tile by tile (see [`make_large`]), up to [`UNIQUE_LIMIT`].
+//!
 //! (Rooms first and a shading repaired afterwards, as first planned, did
 //! not settle: clearing cells to free a shade kept opening new runs.)
+
+use std::collections::VecDeque;
 
 use crate::game::cell_at;
 use crate::{
@@ -45,11 +50,32 @@ const ATTEMPTS: usize = 40;
 const RESHADE_TRIES: usize = 6;
 /// Search steps for reshading around one cut.
 const RESHADE_NODES: usize = 400;
+/// The largest board `unique` is offered for: above it generating can take
+/// more than ten seconds.
+const UNIQUE_LIMIT: usize = 60_000;
+/// Cells a probe of the large boards' prover may decide before it gives up.
+const PROBE_CELLS: usize = 200;
+/// How far from a cell its neighbours may go round to reach each other.
+const DETOUR: usize = 8;
+/// Stuck places shaded anew farther than this also have rooms joined.
+const MERGE_FROM: usize = 3;
+/// Side of the tiles a large board is proved in.
+const TILE: usize = 12;
+/// Tries at a tile before the tile before it is opened again.
+const PASSES: usize = 30;
+/// Tries at a tile between joining its rooms again.
+const REJOIN: usize = 6;
+/// Tiles opened again before the board is started afresh.
+const BACKS: usize = 50;
 /// Largest room side the generator makes (the solver enumerates rooms of up to 16 cells).
 const ROOM_SIDE: usize = 4;
 
-static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 4, MAX_SIDE as i64, 8), ParamSpec::int("h", "Height", 4, MAX_SIDE as i64, 8)];
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("w", "Width", 4, MAX_SIDE as i64, 8),
+    ParamSpec::int("h", "Height", 4, MAX_SIDE as i64, 8),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
+];
 
 impl Puzzle for Heyawake {
     fn id(&self) -> &'static str {
@@ -65,8 +91,9 @@ impl Puzzle for Heyawake {
     fn help(&self) -> &'static str {
         "Left click shades a cell or clears it; right click marks it with a dot (surely unshaded). Drag to \
          repeat. A number counts the shaded cells in its room. Shaded cells that touch and rooms with too \
-         many shaded cells turn red. Up to 1600 cells (40×40) there is exactly one solution, which follows by \
-         deduction; larger boards show every number and any shading that keeps the rules wins. Keys: the arrows move a \
+         many shaded cells turn red. Any shading that keeps the rules wins. With unique solution on there is \
+         exactly one, which follows by deduction; it is offered up to 60000 cells (300×200). With it off \
+         there is one up to 1600 cells (40×40), and larger boards show every number and may have several. Keys: the arrows move a \
          frame, Enter clicks its cell, X right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -74,13 +101,13 @@ impl Puzzle for Heyawake {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("6×6", "w=6,h=6"),
-            ("8×8", "w=8,h=8"),
-            ("10×10", "w=10,h=10"),
-            ("15×12", "w=15,h=12"),
-            ("25×20", "w=25,h=20"),
-            ("100×70", "w=100,h=70"),
-            ("600×400", "w=600,h=400"),
+            ("6×6", "w=6,h=6,unique=on"),
+            ("8×8", "w=8,h=8,unique=on"),
+            ("10×10", "w=10,h=10,unique=on"),
+            ("15×12", "w=15,h=12,unique=on"),
+            ("25×20", "w=25,h=20,unique=on"),
+            ("100×70", "w=100,h=70,unique=on"),
+            ("600×400", "w=600,h=400,unique=off"),
         ]
     }
 
@@ -88,9 +115,24 @@ impl Puzzle for Heyawake {
         true
     }
 
+    fn adjust(&self, p: &mut Params) {
+        if p.usize("w") * p.usize("h") > UNIQUE_LIMIT {
+            p.set("unique", 0);
+        }
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let (rects, sol, shown) = make(w, h, rng)?;
+        let unique = p.get("unique") == 1 && w * h <= UNIQUE_LIMIT;
+        // Up to the limit every board is proved as it is: on and off make the same one.
+        let (rects, sol, shown) = if unique && w * h > PROVE_LIMIT {
+            make_large(w, h, rng)?
+        } else {
+            match make(w, h, rng) {
+                Err(_) if unique => make_large(w, h, rng)?,
+                made => made?,
+            }
+        };
         let mut out = Writer::new();
         out.var(w as u64);
         out.var(h as u64);
@@ -668,6 +710,798 @@ fn valid_shading(w: usize, h: usize, room: &[u32], black: &[bool]) -> bool {
     count == black.iter().filter(|b| !**b).count()
 }
 
+/// What a room's number `k` (-1 when hidden) forces in it; false on a contradiction.
+fn room_forced(w: usize, h: usize, rect: Rect, k: i32, st: &mut [u8], q: &mut Vec<u32>) -> bool {
+    if k < 0 || rect.w * rect.h > 16 {
+        return true;
+    }
+    let mut unk = [0usize; 16];
+    let (mut nu, mut blacks) = (0, 0);
+    for i in rect.cells(w) {
+        match st[i] {
+            BLACK => blacks += 1,
+            // Undecided, so this cannot fail.
+            UNK if neighbours(i, w, h).any(|j| st[j] == BLACK) => _ = set(st, q, i, WHITE),
+            UNK => {
+                unk[nu] = i;
+                nu += 1;
+            }
+            _ => {}
+        }
+    }
+    let need = k - blacks;
+    if need < 0 || need as usize > nu {
+        return false;
+    }
+    if nu == 0 {
+        return true;
+    }
+    let mut adj = [0u32; 16];
+    for a in 0..nu {
+        for b in 0..nu {
+            let (p, q) = (unk[a], unk[b]);
+            if p + 1 == q && q % w != 0 || q + 1 == p && p % w != 0 || p + w == q || q + w == p {
+                adj[a] |= 1 << b;
+            }
+        }
+    }
+    let mut acc = (u32::MAX, 0u32, false);
+    choose(0, need as usize, 0, nu, &adj, &mut acc);
+    if !acc.2 {
+        return false;
+    }
+    for (a, &i) in unk[..nu].iter().enumerate() {
+        let ok = if acc.0 >> a & 1 == 1 {
+            set(st, q, i, BLACK)
+        } else if acc.1 >> a & 1 == 0 {
+            set(st, q, i, WHITE)
+        } else {
+            true
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rooms as the large boards' generator holds them.
+struct Board {
+    w: usize,
+    h: usize,
+    rects: Vec<Rect>,
+    room: Vec<u32>,
+    /// Each room's number, -1 when hidden.
+    num: Vec<i32>,
+    /// Rooms whose number has forced a cell.
+    used: Vec<bool>,
+    /// The tile each room belongs to; the generator proves tile after tile.
+    tile: Vec<u32>,
+}
+
+impl Board {
+    fn new(w: usize, h: usize, rects: Vec<Rect>, room: Vec<u32>, num: Vec<i32>) -> Board {
+        let used = vec![false; rects.len()];
+        let tile = vec![0; rects.len()];
+        Board { w, h, rects, room, num, used, tile }
+    }
+
+    fn count(&self, sol: &[bool], r: usize) -> i32 {
+        self.rects[r].cells(self.w).filter(|&i| sol[i]).count() as i32
+    }
+
+    /// Count the last room, just cut from `from`, and `from` again.
+    fn cut(&mut self, sol: &[bool], from: usize) {
+        self.num[from] = self.count(sol, from);
+        self.num.push(self.count(sol, self.rects.len() - 1));
+        // What the whole room's number forced needs both numbers.
+        self.used.push(self.used[from]);
+        self.tile.push(self.tile[from]);
+    }
+
+    /// The rooms of the tiles `from..=to`.
+    fn rooms_of(&self, from: u32, to: u32) -> Vec<usize> {
+        (0..self.rects.len()).filter(|&r| (from..=to).contains(&self.tile[r])).collect()
+    }
+
+    fn diagonals(&self, i: usize) -> impl Iterator<Item = usize> + use<> {
+        let (w, h) = (self.w, self.h);
+        let (x, y) = (i % w, i / w);
+        [
+            (x > 0 && y > 0).then(|| i - w - 1),
+            (x + 1 < w && y > 0).then(|| i - w + 1),
+            (x > 0 && y + 1 < h).then(|| i + w - 1),
+            (x + 1 < w && y + 1 < h).then(|| i + w + 1),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn on_edge(&self, i: usize) -> bool {
+        let (x, y) = (i % self.w, i / self.w);
+        x == 0 || y == 0 || x + 1 == self.w || y + 1 == self.h
+    }
+
+    /// The cells at most `by` away from the rectangle.
+    fn around(&self, r: Rect, by: usize) -> impl Iterator<Item = usize> + use<> {
+        let w = self.w;
+        let (x0, y0) = ((r.x as usize).saturating_sub(by), (r.y as usize).saturating_sub(by));
+        let (x1, y1) = (((r.x + r.w) as usize + by).min(w), ((r.y + r.h) as usize + by).min(self.h));
+        (y0..y1).flat_map(move |y| (x0..x1).map(move |x| y * w + x))
+    }
+}
+
+/// The deductions of [`Solver`] made local, for boards of any size: every
+/// step costs what it changes. Connectivity is the rule that shaded cells,
+/// joined by their corners and by the border, never close a ring (a
+/// union-find that can be rolled back).
+struct Prover {
+    st: Vec<u8>,
+    /// Cells in the order decided; those before `head` are followed up.
+    trail: Vec<u32>,
+    head: usize,
+    /// Union-find over the cells and, last, the border.
+    parent: Vec<u32>,
+    size: Vec<u32>,
+    /// The members of each set, as rings.
+    next: Vec<u32>,
+    joined: Vec<bool>,
+    unions: Vec<(u32, u32)>,
+    rooms: Vec<u32>,
+    dirty: Vec<bool>,
+    /// Cells to probe.
+    probes: VecDeque<u32>,
+    waiting: Vec<bool>,
+    /// Only rooms of these tiles, and lines lying wholly in them, are used.
+    upto: u32,
+}
+
+impl Prover {
+    fn new(b: &Board) -> Prover {
+        let n = b.w * b.h;
+        let mut size = vec![1u32; n + 1];
+        size[n] = n as u32 + 1;
+        Prover {
+            st: vec![UNK; n],
+            trail: Vec::with_capacity(n),
+            head: 0,
+            parent: (0..=n as u32).collect(),
+            size,
+            next: (0..=n as u32).collect(),
+            joined: vec![false; n],
+            unions: Vec::new(),
+            rooms: Vec::new(),
+            dirty: vec![false; b.rects.len()],
+            probes: VecDeque::new(),
+            waiting: vec![false; n],
+            upto: 0,
+        }
+    }
+
+    fn find(&self, mut i: usize) -> usize {
+        while self.parent[i] as usize != i {
+            i = self.parent[i] as usize;
+        }
+        i
+    }
+
+    /// Whether shading `i` would close a ring.
+    #[allow(clippy::explicit_counter_loop)]
+    fn closes(&self, b: &Board, i: usize) -> bool {
+        let mut roots = [usize::MAX; 5];
+        let mut k = 0;
+        let border = b.on_edge(i).then(|| b.w * b.h);
+        for j in b.diagonals(i).filter(|&j| self.joined[j]).chain(border) {
+            let r = self.find(j);
+            if roots[..k].contains(&r) {
+                return true;
+            }
+            roots[k] = r;
+            k += 1;
+        }
+        false
+    }
+
+    /// Add the shaded `i` to the sets; cells that would now close a ring are unshaded.
+    fn join(&mut self, b: &Board, i: usize) -> bool {
+        if self.closes(b, i) {
+            return false;
+        }
+        self.joined[i] = true;
+        let mut near = Vec::new();
+        let border = b.on_edge(i).then(|| b.w * b.h);
+        for j in b.diagonals(i).filter(|&j| self.joined[j]).chain(border) {
+            let (mut big, mut small) = (self.find(i), self.find(j));
+            if self.size[big] < self.size[small] {
+                std::mem::swap(&mut big, &mut small);
+            }
+            let mut m = small;
+            loop {
+                near.extend(b.diagonals(m).filter(|&d| self.st[d] == UNK));
+                m = self.next[m] as usize;
+                if m == small {
+                    break;
+                }
+            }
+            self.parent[small] = big as u32;
+            self.size[big] += self.size[small];
+            self.next.swap(big, small);
+            self.unions.push((small as u32, big as u32));
+        }
+        for d in near {
+            if self.st[d] == UNK && self.closes(b, d) {
+                set(&mut self.st, &mut self.trail, d, WHITE);
+            }
+        }
+        true
+    }
+
+    /// The line rule on the windows holding `i`: one per room segment in or
+    /// beside which it lies.
+    fn lines(&mut self, b: &Board, i: usize) -> bool {
+        let (x, y) = (i % b.w, i / b.w);
+        for (step, pos, len) in [(1, x, b.w), (b.w, y, b.h)] {
+            let first = i - pos * step;
+            let across = |a: usize| {
+                let r = b.rects[b.room[first + a * step] as usize];
+                if step == 1 { (r.x as usize, r.w as usize) } else { (r.y as usize, r.h as usize) }
+            };
+            let own = across(pos);
+            let before = (pos > 0 && b.room[i - step] != b.room[i]).then(|| across(pos - 1));
+            let after = (pos + 1 < len && b.room[i + step] != b.room[i]).then(|| across(pos + 1));
+            for (start, size) in [Some(own), before, after].into_iter().flatten() {
+                if start == 0 || start + size >= len {
+                    continue;
+                }
+                if (start - 1..=start + size).any(|a| b.tile[b.room[first + a * step] as usize] > self.upto) {
+                    continue;
+                }
+                let (mut open, mut last, mut shaded) = (0, 0, false);
+                for a in start - 1..=start + size {
+                    let c = first + a * step;
+                    match self.st[c] {
+                        BLACK => shaded = true,
+                        UNK => (open, last) = (open + 1, c),
+                        _ => {}
+                    }
+                }
+                if !shaded && open == 0 {
+                    return false;
+                }
+                if !shaded && open == 1 {
+                    set(&mut self.st, &mut self.trail, last, BLACK);
+                }
+            }
+        }
+        true
+    }
+
+    fn mark(&mut self, r: u32) {
+        if !self.dirty[r as usize] {
+            self.dirty[r as usize] = true;
+            self.rooms.push(r);
+        }
+    }
+
+    /// Follow up what was decided, at most `limit` cells of it; false on a contradiction.
+    fn propagate(&mut self, b: &mut Board, limit: usize) -> bool {
+        let end = self.head.saturating_add(limit);
+        let mut ok = true;
+        while ok {
+            if self.head < self.trail.len() {
+                if self.head >= end {
+                    break;
+                }
+                let i = self.trail[self.head] as usize;
+                self.head += 1;
+                if self.st[i] == BLACK {
+                    ok = neighbours(i, b.w, b.h).all(|j| set(&mut self.st, &mut self.trail, j, WHITE))
+                        && self.join(b, i);
+                }
+                ok = ok && self.lines(b, i);
+                self.mark(b.room[i]);
+                for j in neighbours(i, b.w, b.h) {
+                    self.mark(b.room[j]);
+                }
+            } else if let Some(r) = self.rooms.pop() {
+                let r = r as usize;
+                self.dirty[r] = false;
+                if b.tile[r] > self.upto {
+                    continue;
+                }
+                let before = self.trail.len();
+                ok = room_forced(b.w, b.h, b.rects[r], b.num[r], &mut self.st, &mut self.trail);
+                b.used[r] |= !ok || self.trail.len() > before;
+            } else {
+                break;
+            }
+        }
+        for r in self.rooms.drain(..) {
+            self.dirty[r as usize] = false;
+        }
+        ok
+    }
+
+    fn undo(&mut self, trail: usize, unions: usize) {
+        while self.unions.len() > unions {
+            let (small, big) = self.unions.pop().expect("longer than the mark");
+            let (small, big) = (small as usize, big as usize);
+            self.next.swap(big, small);
+            self.parent[small] = small as u32;
+            self.size[big] -= self.size[small];
+        }
+        for &i in &self.trail[trail..] {
+            self.st[i as usize] = UNK;
+            self.joined[i as usize] = false;
+        }
+        self.trail.truncate(trail);
+        self.head = trail;
+    }
+
+    fn wait(&mut self, b: &Board, i: usize) {
+        if self.st[i] == UNK && !self.waiting[i] && b.tile[b.room[i] as usize] <= self.upto {
+            self.waiting[i] = true;
+            self.probes.push_back(i as u32);
+        }
+    }
+
+    /// Propagate for good and probe again near what that decides.
+    fn keep(&mut self, b: &mut Board) -> bool {
+        let from = self.trail.len().min(self.head);
+        if !self.propagate(b, usize::MAX) {
+            return false;
+        }
+        for k in from..self.trail.len() {
+            let i = self.trail[k] as usize;
+            let cell = Rect { x: (i % b.w) as u32, y: (i / b.w) as u32, w: 1, h: 1 };
+            for j in b.around(cell, 2) {
+                self.wait(b, j);
+            }
+        }
+        true
+    }
+
+    /// Look at the rooms of the tiles from `from` on, and at what lies around them.
+    fn start(&mut self, b: &mut Board, from: u32) -> bool {
+        for r in b.rooms_of(from, self.upto) {
+            self.mark(r as u32);
+            for i in b.around(b.rects[r], 1) {
+                if !self.lines(b, i) {
+                    return false;
+                }
+                self.wait(b, i);
+            }
+        }
+        self.keep(b)
+    }
+
+    /// Try both colours of the waiting cells and keep what the other refutes,
+    /// until none waits. False on a contradiction.
+    fn run(&mut self, b: &mut Board) -> bool {
+        while let Some(i) = self.probes.pop_front() {
+            let i = i as usize;
+            self.waiting[i] = false;
+            for v in [BLACK, WHITE] {
+                if self.st[i] != UNK {
+                    break;
+                }
+                let (trail, unions) = (self.trail.len(), self.unions.len());
+                set(&mut self.st, &mut self.trail, i, v);
+                let ok = self.propagate(b, PROBE_CELLS);
+                self.undo(trail, unions);
+                if !ok {
+                    set(&mut self.st, &mut self.trail, i, BLACK + WHITE - v);
+                    if !self.keep(b) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Take back everything after a mark.
+    fn back(&mut self, trail: usize, unions: usize) {
+        self.undo(trail, unions);
+        for i in self.probes.drain(..) {
+            self.waiting[i as usize] = false;
+        }
+    }
+
+    /// Cut a room near the open cell `i`, keeping the solution. What was
+    /// deduced still holds: the rules only get stricter.
+    fn tighten(&mut self, b: &mut Board, sol: &mut [bool], i: usize, from: u32, rng: &mut Rng) -> bool {
+        let cell = Rect { x: (i % b.w) as u32, y: (i / b.w) as u32, w: 1, h: 1 };
+        let near = std::iter::once(i).chain(b.around(cell, 2));
+        for c in near.collect::<Vec<_>>() {
+            let r = b.room[c] as usize;
+            let rect = b.rects[r];
+            if b.tile[r] < from
+                || b.tile[r] > self.upto
+                || !split(b.w, b.h, &mut b.rects, &mut b.room, sol, r, (true, true), false, rng)
+            {
+                continue;
+            }
+            b.cut(sol, r);
+            self.dirty.push(false);
+            for j in b.around(rect, 1) {
+                self.mark(b.room[j]);
+                if !self.lines(b, j) {
+                    return false;
+                }
+            }
+            for j in b.around(rect, 2) {
+                self.wait(b, j);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// Rooms and a shading with one solution, at any size. The board is proved
+/// tile by tile, in reading order, using only the rooms reached so far: a
+/// cell once proved keeps its colour, and the rules that proved it stay. So
+/// the whole run is one proof of the finished board, and what has to be
+/// changed, where the deductions stop, is taken back only as far as the last
+/// proved tile. There rooms are cut, which a proof survives, and where no cut
+/// keeps the shading, the cells not yet proved are shaded anew.
+fn make_large(w: usize, h: usize, rng: &mut Rng) -> Result<Made, String> {
+    let n = w * h;
+    let across = w.div_ceil(TILE);
+    let tiles = (across * h.div_ceil(TILE)) as u32;
+    'attempt: for _ in 0..ATTEMPTS {
+        let mut sol = shade(w, h, rng);
+        let (rects, room) = rooms(w, h, &mut sol, rng);
+        let num = counts(&rects, &sol, w);
+        let mut b = Board::new(w, h, rects, room, num);
+        for (t, r) in b.tile.iter_mut().zip(&b.rects) {
+            *t = (r.y as usize / TILE * across + r.x as usize / TILE) as u32;
+        }
+        let mut p = Prover::new(&b);
+        // Where each tile's proof began.
+        let mut marks: Vec<(usize, usize)> = Vec::new();
+        let mut backs = 0;
+        let mut k = 0;
+        while k < tiles {
+            marks.push((p.trail.len(), p.unions.len()));
+            p.upto = k;
+            let mut from = k;
+            let mut pass = 0;
+            loop {
+                if !(p.start(&mut b, from) && p.run(&mut b)) {
+                    return Err("the Heyawake prover contradicted itself".into());
+                }
+                let mut open: Vec<usize> = b
+                    .rooms_of(from, k)
+                    .into_iter()
+                    .flat_map(|r| b.rects[r].cells(w))
+                    .filter(|&i| p.st[i] == UNK)
+                    .collect();
+                rng.shuffle(&mut open);
+                let mut stuck = Vec::new();
+                for i in open {
+                    while p.st[i] == UNK {
+                        if !p.tighten(&mut b, &mut sol, i, from, rng) {
+                            stuck.push(i);
+                            break;
+                        }
+                        if !(p.keep(&mut b) && p.run(&mut b)) {
+                            return Err("the Heyawake prover contradicted itself".into());
+                        }
+                    }
+                }
+                if stuck.is_empty() {
+                    break;
+                }
+                pass += 1;
+                if pass == PASSES {
+                    // Too much is fixed around the place: open the tile before as well.
+                    backs += 1;
+                    if from == 0 || backs > BACKS {
+                        continue 'attempt;
+                    }
+                    from -= 1;
+                    pass = 0;
+                }
+                // Tiles proved together share a mark: they open together.
+                while from > 0 && marks[from as usize - 1] == marks[from as usize] {
+                    from -= 1;
+                }
+                let (trail, unions) = marks[from as usize];
+                p.back(trail, unions);
+                // The tiles opened again began no later than this.
+                marks[from as usize..].fill((trail, unions));
+                // Cuts pile up over the tries and pin the shading: join them again.
+                if pass % REJOIN == 0 {
+                    let cells: Vec<usize> = b.rooms_of(from, k).into_iter().flat_map(|r| b.rects[r].cells(w)).collect();
+                    for i in cells {
+                        if rng.below(3) == 0 {
+                            let r = b.room[i] as usize;
+                            merge(&mut b, r, from);
+                        }
+                    }
+                }
+                reshade(&mut b, &mut sol, &stuck, &p.st, from, 2 + pass / 2 % 7, rng);
+                p.dirty.resize(b.rects.len(), false);
+                for r in b.rooms_of(from, tiles - 1) {
+                    b.num[r] = b.count(&sol, r);
+                }
+            }
+            marks.truncate(k as usize + 1);
+            k += 1;
+        }
+        // Every cell proved, or the board is not used.
+        if p.trail.len() != n || (0..b.rects.len()).any(|r| b.num[r] != b.count(&sol, r)) {
+            continue;
+        }
+        // A number that never forced a cell is not needed for the proof.
+        let shown = b.used.clone();
+        return Ok((b.rects, sol, shown));
+    }
+    Err("could not generate a Heyawake board; try another seed".into())
+}
+
+/// Cut a room at each stuck place and shade the cells around it anew so that
+/// the rules hold again. Only what is open in `st`, and rooms of tiles from
+/// `from` on, are changed.
+fn reshade(b: &mut Board, sol: &mut [bool], stuck: &[usize], st: &[u8], from: u32, by: usize, rng: &mut Rng) {
+    let (w, h) = (b.w, b.h);
+    let mut done = vec![false; w * h];
+    for &i in stuck {
+        if done[i] {
+            continue;
+        }
+        let cell = Rect { x: (i % w) as u32, y: (i / w) as u32, w: 1, h: 1 };
+        let mut near: Vec<usize> = b.around(cell, 2).filter(|&c| b.tile[b.room[c] as usize] >= from).collect();
+        rng.shuffle(&mut near);
+        // A place that stays open gets other shading and other rooms.
+        if by > MERGE_FROM {
+            stir(b, sol, st, cell, by, rng);
+            near.iter().any(|&c| {
+                let r = b.room[c] as usize;
+                merge(b, r, from)
+            });
+        }
+        let near: Vec<usize> = b.around(cell, 2).filter(|&c| b.tile[b.room[c] as usize] >= from).collect();
+        if !(0..RESHADE_TRIES.min(near.len())).any(|_| {
+            let c = near[rng.below(near.len())];
+            cut_anew(b, sol, st, b.room[c] as usize, rng)
+        }) {
+            // No cut works here: other numbers may still say more.
+            stir(b, sol, st, cell, by, rng);
+        }
+        for j in b.around(cell, by + 2) {
+            done[j] = true;
+        }
+    }
+}
+
+/// Join room `r` to a room beside it that makes a rectangle of at most
+/// [`ROOM_SIDE`] a side. Every line rule still holds: a border goes.
+fn merge(b: &mut Board, r: usize, from: u32) -> bool {
+    let a = b.rects[r];
+    let beside = b.around(a, 1).map(|c| b.room[c] as usize).find(|&q| {
+        let o = b.rects[q];
+        q != r
+            && b.tile[q] >= from
+            && ((o.x == a.x && o.w == a.w && (o.y + o.h == a.y || a.y + a.h == o.y) && o.h + a.h <= ROOM_SIDE as u32)
+                || (o.y == a.y
+                    && o.h == a.h
+                    && (o.x + o.w == a.x || a.x + a.w == o.x)
+                    && o.w + a.w <= ROOM_SIDE as u32))
+    });
+    let Some(q) = beside else { return false };
+    let (o, keep, gone) = (b.rects[q], r.min(q), r.max(q));
+    let (x, y) = (a.x.min(o.x), a.y.min(o.y));
+    let joined = Rect { x, y, w: (a.x + a.w).max(o.x + o.w) - x, h: (a.y + a.h).max(o.y + o.h) - y };
+    b.rects[keep] = joined;
+    b.tile[keep] = b.tile[keep].max(b.tile[gone]);
+    b.tile.swap_remove(gone);
+    b.rects.swap_remove(gone);
+    b.num.swap_remove(gone);
+    b.used.swap_remove(gone);
+    for c in joined.cells(b.w) {
+        b.room[c] = keep as u32;
+    }
+    if let Some(&moved) = b.rects.get(gone) {
+        for c in moved.cells(b.w) {
+            b.room[c] = gone as u32;
+        }
+    }
+    true
+}
+
+/// Cut room `r` anywhere, then find a shading for the cells near it that
+/// keeps every rule. False, with nothing changed, when none was found.
+fn cut_anew(b: &mut Board, sol: &mut [bool], st: &[u8], r: usize, rng: &mut Rng) -> bool {
+    let w = b.w;
+    let rect = b.rects[r];
+    let mut cuts: Vec<(bool, u32)> = (1..rect.w).map(|c| (true, c)).chain((1..rect.h).map(|c| (false, c))).collect();
+    rng.shuffle(&mut cuts);
+    for (vertical, cut) in cuts.into_iter().take(3) {
+        let (first, second) = if vertical {
+            (Rect { w: cut, ..rect }, Rect { x: rect.x + cut, w: rect.w - cut, ..rect })
+        } else {
+            (Rect { h: cut, ..rect }, Rect { y: rect.y + cut, h: rect.h - cut, ..rect })
+        };
+        let id = b.rects.len() as u32;
+        for i in second.cells(w) {
+            b.room[i] = id;
+        }
+        b.rects[r] = first;
+        b.rects.push(second);
+        if shade_anew(b, sol, st, rect, rng) {
+            b.cut(sol, r);
+            return true;
+        }
+        b.rects.pop();
+        b.rects[r] = rect;
+        for i in second.cells(w) {
+            b.room[i] = r as u32;
+        }
+    }
+    false
+}
+
+/// Change the shading near `rect` by small steps: turn a cell over and repair
+/// the lines around it. Every rule holds after each step.
+fn stir(b: &Board, sol: &mut [bool], st: &[u8], rect: Rect, by: usize, rng: &mut Rng) {
+    let area: Vec<usize> = b.around(rect, by).filter(|&i| st[i] == UNK).collect();
+    if area.is_empty() {
+        return;
+    }
+    for _ in 0..area.len() / 4 + 1 {
+        let c = area[rng.below(area.len())];
+        let cell = Rect { x: (c % b.w) as u32, y: (c / b.w) as u32, w: 1, h: 1 };
+        let near: Vec<usize> = b.around(cell, 4).filter(|&i| st[i] == UNK).collect();
+        let was: Vec<bool> = near.iter().map(|&i| sol[i]).collect();
+        let turned = if sol[c] {
+            sol[c] = false;
+            true
+        } else {
+            for j in neighbours(c, b.w, b.h).filter(|&j| st[j] == UNK) {
+                sol[j] = false;
+            }
+            sol[c] = may_shade(b, sol, c);
+            sol[c]
+        };
+        let mut nodes = RESHADE_NODES / 8;
+        if !(turned && cover(b, sol, &near, &near, if sol[c] { usize::MAX } else { c }, &mut nodes, rng)) {
+            for (&i, &v) in near.iter().zip(&was) {
+                sol[i] = v;
+            }
+        }
+    }
+}
+
+/// Shade the open cells at most 2 from `rect` anew, keeping every rule. False,
+/// with nothing changed, when the search found no way.
+fn shade_anew(b: &Board, sol: &mut [bool], st: &[u8], rect: Rect, rng: &mut Rng) -> bool {
+    let area: Vec<usize> = b.around(rect, 2).filter(|&i| st[i] == UNK).collect();
+    let was: Vec<bool> = area.iter().map(|&i| sol[i]).collect();
+    for &i in &area {
+        sol[i] = false;
+    }
+    let mut nodes = RESHADE_NODES;
+    // Lines a new border made may hold no cell that can change.
+    let look: Vec<usize> = b.around(rect, 2).collect();
+    if cover(b, sol, &look, &area, usize::MAX, &mut nodes, rng) {
+        let mut order: Vec<u32> = area.iter().map(|&i| i as u32).collect();
+        rng.shuffle(&mut order);
+        // More shading breaks no line.
+        for c in order {
+            let c = c as usize;
+            if may_shade(b, sol, c) {
+                sol[c] = true;
+            }
+        }
+        return true;
+    }
+    for (&i, &v) in area.iter().zip(&was) {
+        sol[i] = v;
+    }
+    false
+}
+
+/// Whether `c` may be shaded: no shaded neighbour, and the cells beside it
+/// still reach each other within [`DETOUR`] cells of it, so no unshaded cell
+/// is cut off. (Sufficient, not necessary.)
+fn may_shade(b: &Board, sol: &[bool], c: usize) -> bool {
+    let (w, h) = (b.w, b.h);
+    if sol[c] || neighbours(c, w, h).any(|j| sol[j]) {
+        return false;
+    }
+    if keeps_connected(sol, c, w, h) {
+        return true;
+    }
+    const SIDE: usize = 2 * DETOUR + 1;
+    let (x0, y0) = ((c % w).saturating_sub(DETOUR), (c / w).saturating_sub(DETOUR));
+    let local = |i: usize| {
+        let (x, y) = ((i % w).checked_sub(x0)?, (i / w).checked_sub(y0)?);
+        (x < SIDE && y < SIDE).then(|| y * SIDE + x)
+    };
+    let mut seen = [false; SIDE * SIDE];
+    let mut stack = [0usize; SIDE * SIDE];
+    let mut len = 0;
+    if let Some(start) = neighbours(c, w, h).next() {
+        seen[local(start).expect("beside c")] = true;
+        stack[0] = start;
+        len = 1;
+    }
+    while len > 0 {
+        len -= 1;
+        for j in neighbours(stack[len], w, h) {
+            if j != c
+                && !sol[j]
+                && let Some(k) = local(j).filter(|&k| !seen[k])
+            {
+                seen[k] = true;
+                stack[len] = j;
+                len += 1;
+            }
+        }
+    }
+    neighbours(c, w, h).all(|j| seen[local(j).expect("beside c")])
+}
+
+/// A line window through a cell of `area` with no shaded cell, as its first
+/// cell, length and step.
+fn bare_window(b: &Board, sol: &[bool], area: &[usize]) -> Option<(usize, usize, usize)> {
+    for &i in area {
+        let (x, y) = (i % b.w, i / b.w);
+        for (step, pos, len) in [(1, x, b.w), (b.w, y, b.h)] {
+            let first = i - pos * step;
+            let across = |a: usize| {
+                let r = b.rects[b.room[first + a * step] as usize];
+                if step == 1 { (r.x as usize, r.w as usize) } else { (r.y as usize, r.h as usize) }
+            };
+            for a in [Some(pos), pos.checked_sub(1), (pos + 1 < len).then_some(pos + 1)].into_iter().flatten() {
+                let (start, size) = across(a);
+                if start == 0 || start + size >= len || pos + 1 < start || pos > start + size {
+                    continue;
+                }
+                if !(start - 1..=start + size).any(|c| sol[first + c * step]) {
+                    return Some((first + (start - 1) * step, size + 2, step));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Shade cells of `area` until every line window through it holds one, by a
+/// randomized search of at most `nodes` steps. Shaded cells never touch and
+/// the rest stay connected.
+fn cover(
+    b: &Board,
+    sol: &mut [bool],
+    look: &[usize],
+    area: &[usize],
+    not: usize,
+    nodes: &mut usize,
+    rng: &mut Rng,
+) -> bool {
+    let Some((start, len, step)) = bare_window(b, sol, look) else { return true };
+    let mut cells: Vec<usize> = (0..len).map(|k| start + k * step).filter(|c| area.contains(c)).collect();
+    rng.shuffle(&mut cells);
+    for c in cells {
+        if *nodes == 0 {
+            return false;
+        }
+        if c == not || !may_shade(b, sol, c) {
+            continue;
+        }
+        *nodes -= 1;
+        sol[c] = true;
+        if cover(b, sol, look, area, not, nodes, rng) {
+            return true;
+        }
+        sol[c] = false;
+    }
+    false
+}
+
 const UNK: u8 = 0;
 const WHITE: u8 = 1;
 const BLACK: u8 = 2;
@@ -754,60 +1588,7 @@ impl<'a> Solver<'a> {
     }
 
     fn room_check(&self, r: usize, st: &mut [u8], q: &mut Vec<u32>) -> bool {
-        let k = self.num[r];
-        let rect = self.rects[r];
-        if k < 0 || rect.w * rect.h > 16 {
-            return true;
-        }
-        let (w, h) = (self.w, self.h);
-        let mut unk = [0usize; 16];
-        let (mut nu, mut blacks) = (0, 0);
-        for i in rect.cells(w) {
-            match st[i] {
-                BLACK => blacks += 1,
-                // Undecided, so this cannot fail.
-                UNK if neighbours(i, w, h).any(|j| st[j] == BLACK) => _ = set(st, q, i, WHITE),
-                UNK => {
-                    unk[nu] = i;
-                    nu += 1;
-                }
-                _ => {}
-            }
-        }
-        let need = k - blacks;
-        if need < 0 || need as usize > nu {
-            return false;
-        }
-        if nu == 0 {
-            return true;
-        }
-        let mut adj = [0u32; 16];
-        for a in 0..nu {
-            for b in 0..nu {
-                let (p, q) = (unk[a], unk[b]);
-                if p + 1 == q && q % w != 0 || q + 1 == p && p % w != 0 || p + w == q || q + w == p {
-                    adj[a] |= 1 << b;
-                }
-            }
-        }
-        let mut acc = (u32::MAX, 0u32, false);
-        choose(0, need as usize, 0, nu, &adj, &mut acc);
-        if !acc.2 {
-            return false;
-        }
-        for (a, &i) in unk[..nu].iter().enumerate() {
-            let ok = if acc.0 >> a & 1 == 1 {
-                set(st, q, i, BLACK)
-            } else if acc.1 >> a & 1 == 0 {
-                set(st, q, i, WHITE)
-            } else {
-                true
-            };
-            if !ok {
-                return false;
-            }
-        }
-        true
+        room_forced(self.w, self.h, self.rects[r], self.num[r], st, q)
     }
 
     fn win_check(&self, k: usize, st: &mut [u8], q: &mut Vec<u32>) -> bool {
@@ -1558,6 +2339,72 @@ mod tests {
         game.input(&Input::Down { x, y, button: Button::Left });
         game.input(&Input::Up { x, y, button: Button::Left });
         assert!(!game.solved());
+    }
+
+    /// Hashes of boards from before the setting `unique` came.
+    const BEFORE: [(&str, &str, u32); 10] = [
+        ("", "s1", 0xB02D_A569),
+        ("", "s2", 0xCC0D_9CFE),
+        ("w=25,h=20", "s1", 0x0C30_572E),
+        ("w=25,h=20", "s2", 0xD705_8DE3),
+        ("w=40,h=40", "s1", 0x5D48_D94C),
+        ("w=40,h=40", "s2", 0x4A9C_BAD5),
+        ("w=41,h=40", "s1", 0x651C_DE47),
+        ("w=41,h=40", "s2", 0x8E01_1152),
+        ("w=100,h=70", "s1", 0xB42F_0139),
+        ("w=100,h=70", "s2", 0x27A2_370A),
+    ];
+
+    #[test]
+    fn unique_off_is_unchanged() {
+        for (params, seed, before) in BEFORE {
+            for params in [params.to_string(), format!("{params},unique=off")] {
+                let d = crate::generate("heyawake", &params, seed).unwrap();
+                let hash = d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+                assert_eq!(hash, before, "{params} {seed}");
+            }
+        }
+    }
+
+    /// Whether the large boards' prover finishes from the shown numbers.
+    fn proved(w: usize, h: usize, rects: Vec<Rect>, room: Vec<u32>, sol: &[bool], shown: &[bool]) -> bool {
+        let num = counts(&rects, sol, w).iter().zip(shown).map(|(&k, &s)| if s { k } else { -1 }).collect();
+        let mut b = Board::new(w, h, rects, room, num);
+        let mut p = Prover::new(&b);
+        p.start(&mut b, 0) && p.run(&mut b) && p.st.iter().zip(sol).all(|(&s, &on)| s == if on { BLACK } else { WHITE })
+    }
+
+    /// The small boards of the large boards' generator, counted by brute force.
+    #[test]
+    fn the_tiled_proof_leaves_one_answer() {
+        for (w, h) in [(4, 4), (5, 5), (6, 5), (4, 7)] {
+            for seed in 0..12 {
+                let (rects, sol, shown) = make_large(w, h, &mut Rng::from_text(&format!("t{seed}"))).unwrap();
+                let mut room = vec![0; w * h];
+                for (r, rect) in rects.iter().enumerate() {
+                    rect.cells(w).for_each(|i| room[i] = r as u32);
+                }
+                let d = Decoded { w, h, rects, room, sol, shown };
+                assert!(valid(&d, &d.sol), "{w}x{h} t{seed}");
+                assert_eq!(count_answers(&d, 2), 1, "{w}x{h} t{seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn unique_boards_above_the_limit_are_proved() {
+        for (w, h) in [(41, 40), (100, 70), (4, 500)] {
+            let desc = crate::generate("heyawake", &format!("w={w},h={h},unique=on"), "p").unwrap();
+            let d = decode(&desc).unwrap();
+            assert!(valid(&d, &d.sol), "{w}x{h}");
+            assert!(proved(w, h, d.rects, d.room, &d.sol, &d.shown), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn unique_is_switched_off_above_its_limit() {
+        let off = crate::normalize("heyawake", "w=600,h=400,unique=on").unwrap();
+        assert!(off.contains("unique=off"), "{off}");
     }
 
     #[test]
