@@ -30,11 +30,15 @@
 //! Everything but the drawing sees only tiles and their shared edges.
 //!
 //! The parameter is the number of colours on offer: the map can always be
-//! coloured with them, but need not use or require them all.
+//! coloured with them. A flat map need not use or require them all; none needs
+//! more than four. On a surface with holes ([`map_surface`]), offered from 5
+//! colours up, as many regions as there are colours touch each other. There a
+//! region may be seen in several pieces, joined where nobody sees them.
 
 use crate::cursor::frame;
 use crate::draw::{colour as colour_of, tint};
 use crate::game::cell_at;
+use crate::puzzles::map_surface::{self, HOLE, Piece};
 use crate::save::{NEW_DRAGS, NEW_TARGET, OLD_DRAGS};
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
@@ -73,13 +77,16 @@ const GIVEN_DOT: u32 = 0x1B1C1F;
 /// With 5 or more colours, the largest share of regions that may be given.
 const GIVEN_PERCENT: usize = 30;
 
-static SPEC: [ParamSpec; 5] = [
+static SPEC: [ParamSpec; 6] = [
     ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 30),
     ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 20),
     ParamSpec::int("n", "Regions", 2, (MAX_SIDE * MAX_SIDE / 2) as i64, 40),
     ParamSpec::int("c", "Colours", 3, MAX_COLOURS as i64, 4),
     // Was the directions in 90 degrees: 1 square, 2 diagonal too.
     ParamSpec::int("s", "Border slopes x, 1/x up to", 0, MAX_SLOPE as i64, 0).added().was("m", 1),
+    ParamSpec::choice("surface", "Surface (with holes: from 5 colours, slopes 0)", &["flat", "holes"], 0)
+        .added()
+        .unsaid(),
 ];
 
 impl Puzzle for Map {
@@ -106,6 +113,12 @@ impl Puzzle for Map {
          are not neighbours. \
          With 3 or 4 colours there is exactly one solution; with more, any proper colouring wins. \
          The map can always be coloured with the colours offered, but need not use them all. \
+         On a surface with holes as many regions touch each other as there are colours, so all of them are needed. \
+         The board is then the top of a slab: at its edges and round its holes regions go on to the underside, and \
+         one may come up again somewhere else, its pieces being one region, coloured together. \
+         Nothing is hidden there: regions that touch underneath also touch on top. \
+         Pieces of one region are framed together under the pointer, and have the same letter while they have no colour. \
+         Borders on such a surface are level and upright, and there is at most one region for every four cells. \
          With more than 12 colours a coloured region also shows its colour's number, if you zoom in enough. \
          Keys: the arrows move the cursor to the next region that way (or to the board's edge), and W, A, S, D \
          move it one cell (or one triangle, where borders slant); the region under it is outlined. Enter clicks that region, X or Backspace clears it. \
@@ -119,19 +132,47 @@ impl Puzzle for Map {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("Small, 4 colours", "w=20,h=15,n=30,c=4,s=0"),
-            ("Medium, 4 colours", "w=30,h=20,n=60,c=4,s=0"),
-            ("Tight, 3 colours", "w=30,h=20,n=60,c=3,s=0"),
-            ("Diagonal borders, 4 colours", "w=30,h=20,n=60,c=4,s=1"),
-            ("Slanting borders, 4 colours", "w=30,h=20,n=60,c=4,s=3"),
-            ("Large, 5 colours", "w=60,h=40,n=300,c=5,s=0"),
-            ("Huge, 6 colours", "w=200,h=140,n=4000,c=6,s=0"),
-            ("Continental, 8 colours", "w=1000,h=700,n=100000,c=8,s=0"),
+            ("Small, 4 colours", "w=20,h=15,n=30,c=4,s=0,surface=flat"),
+            ("Medium, 4 colours", "w=30,h=20,n=60,c=4,s=0,surface=flat"),
+            ("Tight, 3 colours", "w=30,h=20,n=60,c=3,s=0,surface=flat"),
+            ("Diagonal borders, 4 colours", "w=30,h=20,n=60,c=4,s=1,surface=flat"),
+            ("Slanting borders, 4 colours", "w=30,h=20,n=60,c=4,s=3,surface=flat"),
+            ("One hole, 5 colours", "w=30,h=20,n=50,c=5,s=0,surface=holes"),
+            ("One hole, 7 colours", "w=40,h=30,n=90,c=7,s=0,surface=holes"),
+            ("Two holes, 8 colours", "w=60,h=40,n=240,c=8,s=0,surface=holes"),
+            ("Large, 5 colours, flat", "w=60,h=40,n=300,c=5,s=0,surface=flat"),
+            ("Huge, 6 colours", "w=200,h=140,n=4000,c=6,s=0,surface=holes"),
+            ("Continental, 8 colours", "w=1000,h=700,n=100000,c=8,s=0,surface=holes"),
         ]
     }
 
     fn adjust(&self, p: &mut Params) {
+        let c = p.usize("c");
+        if holes(p) {
+            p.set("s", 0);
+            let (long, short) = map_surface::least_sides(c);
+            let (w, h) = (p.usize("w"), p.usize("h"));
+            let (w, h) = if w >= h { (w.max(long), h.max(short)) } else { (w.max(short), h.max(long)) };
+            p.set("w", w as i64);
+            p.set("h", h as i64);
+            p.set("n", p.usize("n").clamp(c, map_surface::most_regions(w, h)) as i64);
+            return;
+        }
+        p.set("surface", 0);
         p.set("n", p.get("n").min(most_regions(p.usize("w"), p.usize("h"), p.usize("s")) as i64));
+    }
+
+    fn actual(&self, desc: &[u8], params: &Params) -> Params {
+        let mut p = params.clone();
+        // On a surface room can be short for the last few regions.
+        if holes(params) {
+            let mut r = Reader::new(desc);
+            let mut header = [0; 6];
+            if header.iter_mut().all(|v| r.var().map(|read| *v = read).is_ok()) {
+                p.set("n", header[5] as i64);
+            }
+        }
+        p
     }
 
     fn right_drags(&self) -> bool {
@@ -139,6 +180,11 @@ impl Puzzle for Map {
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
+        if holes(p) {
+            let mut p = p.clone();
+            self.adjust(&mut p);
+            return Ok(with_holes(p.usize("w"), p.usize("h"), p.usize("n"), p.usize("c"), rng));
+        }
         let (w, h, c, s) = (p.usize("w"), p.usize("h"), p.usize("c"), p.usize("s"));
         let n = p.usize("n").clamp(2, most_regions(w, h, s));
         let (grid, paving, cells, sol) = loop {
@@ -150,7 +196,8 @@ impl Puzzle for Map {
                 1 => smooth(&grid, &mut cells),
                 _ => smooth_triangles(&grid, &mut cells),
             }
-            let (mut cells, mut sol) = colour(&grid, cells, n, c, rng);
+            let start = rng.below(n) as u32;
+            let (mut cells, mut sol) = colour(&grid, cells, n, c, vec![start], rng);
             // Colouring may have merged regions: the map gets its count back,
             // or is grown anew.
             if split(&grid, &mut cells, &mut sol, n, c, rng) {
@@ -176,19 +223,8 @@ impl Puzzle for Map {
         // Region ids, run-length encoded in row-major order; of the parts a
         // tile has in several squares, the first stands for all.
         let cells: Vec<u32> = (0..cells.len()).filter(|&t| grid.anchor(t) == t).map(|t| cells[t]).collect();
-        let mut i = 0;
-        while i < cells.len() {
-            let mut j = i + 1;
-            while j < cells.len() && cells[j] == cells[i] {
-                j += 1;
-            }
-            out.var(cells[i] as u64);
-            out.var((j - i) as u64);
-            i = j;
-        }
-        for (s, given) in sol.iter().zip(&clue) {
-            out.u8(*s | if *given { 0x80 } else { 0 });
-        }
+        write_cells(&cells, &mut out);
+        write_colours(&sol, &clue, &mut out);
         Ok(out.0)
     }
 
@@ -197,11 +233,65 @@ impl Puzzle for Map {
     }
 }
 
+/// Whether the map is asked for on a surface with holes, and can be.
+fn holes(p: &Params) -> bool {
+    p.get("surface") == 1 && p.usize("c") >= map_surface::LEAST_COLOURS
+}
+
+/// Region ids, run-length encoded; of a hole the number of regions.
+fn write_cells(cells: &[u32], out: &mut Writer) {
+    let mut i = 0;
+    while i < cells.len() {
+        let mut j = i + 1;
+        while j < cells.len() && cells[j] == cells[i] {
+            j += 1;
+        }
+        out.var(cells[i] as u64);
+        out.var((j - i) as u64);
+        i = j;
+    }
+}
+
+fn write_colours(sol: &[u8], clue: &[bool], out: &mut Writer) {
+    for (s, given) in sol.iter().zip(clue) {
+        out.u8(*s | if *given { 0x80 } else { 0 });
+    }
+}
+
+/// The description of a map on a surface with holes: marked 0, 1, then as a
+/// map of squares, and last the cells of the underside, which play does not
+/// need: they show that the surface is there.
+fn with_holes(w: usize, h: usize, n: usize, c: usize, rng: &mut Rng) -> Vec<u8> {
+    let grid = Lattice::new(w, h, 0, 0);
+    let (cells, count) = map_surface::grown(w, h, n, c, rng);
+    // The regions that all touch each other get their colours first: they need
+    // them all, and whatever is merged later, these stay apart.
+    let mut first: Vec<u32> = (0..c as u32).collect();
+    rng.shuffle(&mut first);
+    let (mut cells, mut sol) = colour(&grid, cells, count, c, first, rng);
+    split(&grid, &mut cells, &mut sol, n, c, rng);
+    let clue = clues(&Adj::build(&grid, &cells, sol.len()), &sol, c, rng);
+    for cell in cells.iter_mut().filter(|c| **c == HOLE) {
+        *cell = sol.len() as u32;
+    }
+    let mut out = Writer::new();
+    for v in [0, 1, w, h, c, sol.len()] {
+        out.var(v as u64);
+    }
+    let (top, under) = cells.split_at(grid.tiles());
+    write_cells(top, &mut out);
+    write_colours(&sol, &clue, &mut out);
+    write_cells(under, &mut out);
+    out.0
+}
+
 fn parse(desc: &[u8]) -> Result<MapGame, String> {
     let mut r = Reader::new(desc);
     let (mut w, mut s, mut paving) = (r.range(0, MAX_SIDE)?, 0, 0);
+    let mut surface = false;
     if w == 0 {
-        s = r.range(2, MAX_SLOPE + 1)? - 1;
+        s = r.range(1, MAX_SLOPE + 1)? - 1;
+        surface = s == 0;
         if s > 1 {
             paving = r.var()?;
         }
@@ -216,9 +306,9 @@ fn parse(desc: &[u8]) -> Result<MapGame, String> {
     let n = r.range(1, tiles)?;
     let mut cells = Vec::with_capacity(grid.tiles());
     while cells.len() < tiles {
-        let id = r.range(0, n - 1)? as u32;
+        let id = r.range(0, if surface { n } else { n - 1 })?;
         let run = r.range(1, tiles - cells.len())?;
-        cells.resize(cells.len() + run, id);
+        cells.resize(cells.len() + run, if id == n { HOLE } else { id as u32 });
     }
     if s > 1 {
         let mut ids = cells.into_iter();
@@ -238,9 +328,26 @@ fn parse(desc: &[u8]) -> Result<MapGame, String> {
         sol.push(s);
         clue.push(b & 0x80 != 0);
     }
+    if surface {
+        // The underside: only that it has the same shape.
+        let mut at = 0;
+        while at < tiles {
+            let id = r.range(0, n)?;
+            let run = r.range(1, tiles - at)?;
+            if cells[at..at + run].iter().any(|&top| (top == HOLE) != (id == n)) {
+                return Err("puzzle description is corrupt".into());
+            }
+            at += run;
+        }
+    }
+    let pieces = surface.then(|| map_surface::pieces(&cells, w, h, n));
+    let mut wraps = vec![false; if surface { n } else { 0 }];
+    for piece in pieces.iter().flatten().filter(|p| p.name > 0) {
+        wraps[piece.region as usize] = true;
+    }
     let adj = Adj::build(&grid, &cells, n);
     let mut rep = vec![u32::MAX; n];
-    for (i, &id) in cells.iter().enumerate() {
+    for (i, &id) in cells.iter().enumerate().filter(|c| *c.1 != HOLE) {
         let first = &mut rep[id as usize];
         // The first tile; better, the first whole square.
         let whole = |i: usize| s == 0 || (i.is_multiple_of(2) && cells[i + 1] == id);
@@ -269,6 +376,9 @@ fn parse(desc: &[u8]) -> Result<MapGame, String> {
         sol,
         col,
         rep,
+        pieces,
+        wraps,
+        over: None,
         conflicts: 0,
         blank: 0,
         tool: 0,
@@ -797,20 +907,32 @@ fn smooth(grid: &Lattice, cells: &mut [u32]) {
     }
 }
 
+/// The tiles of the board with their regions, without holes and underside.
+fn top_cells<'a>(grid: &Lattice, cells: &'a [u32]) -> impl Iterator<Item = (usize, &'a u32)> {
+    cells[..grid.tiles()].iter().enumerate().filter(|c| *c.1 != HOLE)
+}
+
 /// Cut regions in two until there are `n`, keeping each in one
 /// piece and the colouring proper; false if no region can be cut any more.
 ///
 /// The part cut off is a branch of a spanning tree of its region, so both it
 /// and the rest are whole; it takes a colour that none of its neighbours has.
+///
+/// On a surface with holes, where the cells of the underside follow those of
+/// the top, only regions are cut that are not on the underside too.
 fn split(grid: &Lattice, cells: &mut [u32], sol: &mut Vec<u8>, n: usize, c: usize, rng: &mut Rng) -> bool {
     // Buffers for all regions: the tiles a tree has, the tree and its sums.
     let mut seen = vec![false; cells.len()];
     let (mut tree, mut taken, mut weight) = (Vec::new(), Vec::new(), Vec::new());
     while sol.len() < n {
         let before = sol.len();
+        let mut below = vec![false; before];
+        for &r in cells[grid.tiles()..].iter().filter(|r| **r != HOLE) {
+            below[r as usize] = true;
+        }
         // The tiles of region r are tiles[off[r]..off[r + 1]].
         let mut off = vec![0usize; before + 1];
-        for (_, &r) in cells.iter().enumerate().filter(|&(t, _)| grid.anchor(t) == t) {
+        for (_, &r) in top_cells(grid, cells).filter(|&(t, _)| grid.anchor(t) == t) {
             off[r as usize + 1] += 1;
         }
         for r in 0..before {
@@ -818,7 +940,7 @@ fn split(grid: &Lattice, cells: &mut [u32], sol: &mut Vec<u8>, n: usize, c: usiz
         }
         let mut next = off.clone();
         let mut tiles = vec![0u32; cells.len()];
-        for (t, &r) in cells.iter().enumerate().filter(|&(t, _)| grid.anchor(t) == t) {
+        for (t, &r) in top_cells(grid, cells).filter(|&(t, _)| grid.anchor(t) == t) {
             tiles[next[r as usize]] = t as u32;
             next[r as usize] += 1;
         }
@@ -843,6 +965,9 @@ fn split(grid: &Lattice, cells: &mut [u32], sol: &mut Vec<u8>, n: usize, c: usiz
             if sol.len() == n || size < 2 {
                 break;
             }
+            if below[r] {
+                continue;
+            }
             // The tree, breadth first: each tile with its parent's place.
             tree.clear();
             tree.push((tiles[off[r] + rng.below(size)] as usize, 0));
@@ -854,6 +979,9 @@ fn split(grid: &Lattice, cells: &mut [u32], sol: &mut Vec<u8>, n: usize, c: usiz
             while head < tree.len() {
                 grid.near(tree[head].0, |t, _| {
                     let other = cells[t] as usize;
+                    if cells[t] == HOLE {
+                        return;
+                    }
                     if other != r {
                         taken[head] |= 1 << (sol[other] - 1);
                     } else if !std::mem::replace(&mut seen[t], true) {
@@ -929,10 +1057,17 @@ impl Adj {
         for y in (0..grid.h).filter(|_| grid.slopes < 2) {
             for x in 0..row {
                 let i = y * row + x;
-                if x + 1 < row && cells[i] != cells[i + 1] {
+                if cells[i] == HOLE {
+                    continue;
+                }
+                if x + 1 < row && cells[i] != cells[i + 1] && cells[i + 1] != HOLE {
                     push(cells[i], cells[i + 1], 0, &mut pairs);
                 }
-                if y + 1 < grid.h && cells[i] != cells[i + row] && (grid.m == 1 || grid.low(i)) {
+                if y + 1 < grid.h
+                    && cells[i] != cells[i + row]
+                    && cells[i + row] != HOLE
+                    && (grid.m == 1 || grid.low(i))
+                {
                     push(cells[i], cells[i + row], 1, &mut pairs);
                 }
             }
@@ -989,7 +1124,7 @@ fn sort_pairs(pairs: &mut Vec<u64>, n: usize) {
     *pairs = sorted;
 }
 
-fn find(parent: &mut [u32], mut r: u32) -> u32 {
+pub(super) fn find(parent: &mut [u32], mut r: u32) -> u32 {
     while parent[r as usize] != r {
         let up = parent[parent[r as usize] as usize];
         parent[r as usize] = up;
@@ -1005,7 +1140,15 @@ fn all(c: usize) -> u64 {
 
 /// Colour the regions with `c` colours, merging regions where that is the
 /// only way. Returns the relabelled cells and each region's colour (1..=c).
-fn colour(grid: &Lattice, mut cells: Vec<u32>, n: usize, c: usize, rng: &mut Rng) -> (Vec<u32>, Vec<u8>) {
+/// It begins with the regions `first`; `cells` may go on after the grid's.
+fn colour(
+    grid: &Lattice,
+    mut cells: Vec<u32>,
+    n: usize,
+    c: usize,
+    first: Vec<u32>,
+    rng: &mut Rng,
+) -> (Vec<u32>, Vec<u8>) {
     let adj = Adj::build(grid, &cells, n);
     let full = all(c);
     let mut parent: Vec<u32> = (0..n as u32).collect();
@@ -1014,11 +1157,12 @@ fn colour(grid: &Lattice, mut cells: Vec<u32>, n: usize, c: usize, rng: &mut Rng
     let mut merged: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
 
     // Breadth-first order keeps the number of coloured neighbours low.
-    let mut order = Vec::with_capacity(n);
+    let mut order = first;
+    order.reserve(n);
     let mut seen = vec![false; n];
-    let start = rng.below(n);
-    seen[start] = true;
-    order.push(start as u32);
+    for &r in &order {
+        seen[r as usize] = true;
+    }
     let mut head = 0;
     while head < order.len() {
         let r = order[head] as usize;
@@ -1104,7 +1248,7 @@ fn colour(grid: &Lattice, mut cells: Vec<u32>, n: usize, c: usize, rng: &mut Rng
     // Relabel the surviving regions 0.. in order of first appearance.
     let mut label = vec![u32::MAX; n];
     let mut out = Vec::new();
-    for cell in cells.iter_mut() {
+    for cell in cells.iter_mut().filter(|c| **c != HOLE) {
         let root = find(&mut parent, *cell) as usize;
         if label[root] == u32::MAX {
             label[root] = out.len() as u32;
@@ -1191,7 +1335,7 @@ struct MapGame {
     h: usize,
     grid: Lattice,
     c: usize,
-    /// The region of each tile of `grid`.
+    /// The region of each tile of `grid`, or [`HOLE`].
     cells: Vec<u32>,
     adj: Adj,
     clue: Vec<bool>,
@@ -1201,6 +1345,12 @@ struct MapGame {
     /// One tile of each region, where its clue dot is drawn: the left half
     /// of a whole square if it has one.
     rep: Vec<u32>,
+    /// On a surface with holes: the pieces regions are seen in, and by region
+    /// whether there are several.
+    pieces: Option<Vec<Piece>>,
+    wraps: Vec<bool>,
+    /// The region under the pointer, if it is in several pieces.
+    over: Option<u32>,
     /// Number of adjacent region pairs sharing a colour.
     conflicts: usize,
     blank: usize,
@@ -1271,7 +1421,12 @@ impl MapGame {
     }
 
     fn region_at(&self, x: f32, y: f32) -> Option<u32> {
-        self.grid.tile_at(x, y).map(|i| self.cells[i])
+        self.tile_at(x, y).map(|i| self.cells[i])
+    }
+
+    /// The tile at a point, none in a hole.
+    fn tile_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.grid.tile_at(x, y).filter(|&i| self.cells[i] != HOLE)
     }
 
     fn takes(&self, r: u32, colour: u8) -> bool {
@@ -1328,7 +1483,7 @@ impl MapGame {
                 for t in [first, last].into_iter().take(1 + (first != last) as usize) {
                     let r = self.cells[t];
                     p.stayed &= r == p.region;
-                    if carries || !self.takes(r, p.colour) {
+                    if carries || r == HOLE || !self.takes(r, p.colour) {
                         continue;
                     }
                     if !self.at_once {
@@ -1404,7 +1559,7 @@ impl MapGame {
         let mut to = from;
         while let Some(next) = self.grid.beside(to, code) {
             to = next;
-            if self.cells[to] != self.cells[from] {
+            if self.cells[to] != self.cells[from] && self.cells[to] != HOLE {
                 break;
             }
         }
@@ -1429,7 +1584,12 @@ impl MapGame {
             _ => None,
         };
         if let (Some(code), Some(i)) = (step, self.cursor.cell()) {
-            return self.go(i, self.grid.step(i, code));
+            let mut to = self.grid.step(i, code);
+            // Over a hole; none is at the board's edge.
+            while self.cells[to] == HOLE {
+                to = self.grid.step(to, code);
+            }
+            return self.go(i, to);
         }
         if let Some(code) = step {
             return if self.cursor.key(code) == Keyed::Moved { Act::Redraw } else { Act::None };
@@ -1673,6 +1833,67 @@ impl MapGame {
         own(now)
     }
 
+    /// What shows that the board bends down at its edges and holes: the line's
+    /// colour creeps into cells there, and borders go on over the edge.
+    fn draw_rims(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
+        const BANDS: [(f32, u32); 3] = [(0.36, 1), (0.22, 2), (0.1, 3)];
+        const BEYOND: f32 = 0.2;
+        let (x0, y0, x1, y1, _) = v.cells(self.w, self.h);
+        let at = |x: usize, y: usize| -> Option<u32> {
+            let inside = x < self.w && y < self.h;
+            inside.then(|| self.cells[y * self.w + x]).filter(|&r| r != HOLE)
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let Some(r) = at(x, y) else { continue };
+                let (fx, fy) = (x as f32, y as f32);
+                let open = [
+                    at(x.wrapping_sub(1), y).is_none(),
+                    at(x + 1, y).is_none(),
+                    at(x, y.wrapping_sub(1)).is_none(),
+                    at(x, y + 1).is_none(),
+                ];
+                if open == [false; 4] {
+                    continue;
+                }
+                let fill = self.fill(r, t, left);
+                for (d, part) in BANDS {
+                    let colour = tint(t.grid_bold, fill, part, 8);
+                    if open[0] {
+                        c.rect(fx, fy, d, 1.0, colour);
+                    }
+                    if open[1] {
+                        c.rect(fx + 1.0 - d, fy, d, 1.0, colour);
+                    }
+                    if open[2] {
+                        c.rect(fx, fy, 1.0, d, colour);
+                    }
+                    if open[3] {
+                        c.rect(fx, fy + 1.0 - d, 1.0, d, colour);
+                    }
+                }
+                // Of two cells side by side at the same edge the second draws.
+                let border = |o: Option<u32>| o.is_some_and(|o| o != r);
+                if x > 0 && border(at(x - 1, y)) {
+                    if open[2] && at(x - 1, y.wrapping_sub(1)).is_none() {
+                        c.line(fx, fy, fx, fy - BEYOND, 0.06, t.grid_bold);
+                    }
+                    if open[3] && at(x - 1, y + 1).is_none() {
+                        c.line(fx, fy + 1.0, fx, fy + 1.0 + BEYOND, 0.06, t.grid_bold);
+                    }
+                }
+                if y > 0 && border(at(x, y - 1)) {
+                    if open[0] && at(x.wrapping_sub(1), y - 1).is_none() {
+                        c.line(fx, fy, fx - BEYOND, fy, 0.06, t.grid_bold);
+                    }
+                    if open[1] && at(x + 1, y - 1).is_none() {
+                        c.line(fx + 1.0, fy, fx + 1.0 + BEYOND, fy, 0.06, t.grid_bold);
+                    }
+                }
+            }
+        }
+    }
+
     /// Stripes over the regions a drag holds: what they show is not yet set.
     fn stripes(&self, v: &View, t: &Theme, c: &mut Canvas) {
         let Some(p) = self.press.as_ref().filter(|p| !p.held.is_empty()) else { return };
@@ -1712,6 +1933,12 @@ impl Rules for MapGame {
         self.region_rect()
     }
 
+    fn hover(&mut self, at: Option<(f32, f32)>) -> bool {
+        let over = at.filter(|_| self.pieces.is_some()).and_then(|(x, y)| self.region_at(x, y));
+        let over = over.filter(|&r| self.wraps[r as usize]);
+        std::mem::replace(&mut self.over, over) != over
+    }
+
     fn input(&mut self, input: &Input) -> Act<MapMove> {
         match *input {
             Input::Key(NEW_DRAGS) => {
@@ -1729,7 +1956,7 @@ impl Rules for MapGame {
             }
             Input::Down { x, y, button } => {
                 self.press = None;
-                let hidden = self.cursor.pointer(self.grid.tile_at(x, y));
+                let hidden = self.cursor.pointer(self.tile_at(x, y));
                 let Some(r) = self.region_at(x, y) else { return Act::None.or_redraw(hidden) };
                 if button == Button::Middle {
                     return Act::None.or_redraw(hidden);
@@ -1868,7 +2095,10 @@ impl MapGame {
         // Fills: one rectangle per horizontal run of equal colour.
         for y in (y0..y1).step_by(s) {
             let row = &self.cells[self.grid.first(0, y)..self.grid.first(w, y)];
-            let shade = |x: usize| self.fill(row[x * self.grid.m], t, left);
+            let shade = |x: usize| match row[x * self.grid.m] {
+                HOLE => t.bg,
+                r => self.fill(r, t, left),
+            };
             let mut x = x0;
             while x < x1 {
                 let colour = shade(x);
@@ -1899,17 +2129,27 @@ impl MapGame {
         }
         if s == 1 && v.scale >= 4.0 {
             self.stripes(v, t, c);
-            // Borders, merged into runs. kind 1: plain, 2: two equal colours meet.
+            if self.pieces.is_some() {
+                self.draw_rims(v, t, c, left);
+            }
+            // Borders, merged into runs. kind 1: plain, 2: two equal colours meet,
+            // 3: a hole's outline.
             let kind = |a: u32, b: u32| -> u8 {
                 if a == b {
                     0
+                } else if a == HOLE || b == HOLE {
+                    3
                 } else if self.col[a as usize] != 0 && self.col[a as usize] == self.col[b as usize] {
                     2
                 } else {
                     1
                 }
             };
-            let style = |k: u8| if k == 2 { (0.22, t.err) } else { (0.06, t.grid_bold) };
+            let style = |k: u8| match k {
+                2 => (0.22, t.err),
+                3 => (0.07, t.grid_bold),
+                _ => (0.06, t.grid_bold),
+            };
             let at = |a: usize, b: usize| kind(self.cells[a], self.cells[b]);
             let side = |x: usize, y: usize, arrow: u32| self.grid.across(x, y, arrow).map_or(0, |(a, b)| at(a, b));
             let level = |x: usize, y: usize| side(x, y - 1, key::DOWN);
@@ -1974,10 +2214,21 @@ impl MapGame {
             // Numbers, in the tile that also holds a given region's dot.
             let shown = c.shown.max(v.scale);
             for y in y0..y1 {
-                for i in self.grid.first(x0, y)..self.grid.first(x1, y) {
+                let row = self.grid.first(x0, y)..self.grid.first(x1, y);
+                let first = self.pieces.as_ref().map(|p| p.partition_point(|p| (p.cell as usize) < row.start));
+                let mut marked = self.pieces.iter().flatten().skip(first.unwrap_or(0)).peekable();
+                for i in row {
                     let r = self.cells[i] as usize;
-                    if self.rep[r] != i as u32 {
+                    // On a surface with holes each piece has its marks.
+                    let piece = marked.next_if(|p| p.cell == i as u32);
+                    if piece.is_none() && (self.pieces.is_some() || self.rep[r] != i as u32) {
                         continue;
+                    }
+                    if let Some(p) = piece.filter(|p| p.name > 0 && self.col[r] == 0) {
+                        let (x, _) = self.grid.square(i);
+                        let name = map_surface::letters(p.name);
+                        let size = [0.66, 0.54, 0.42][name.len().min(3) - 1];
+                        c.text(x as f32 + 0.5, y as f32 + 0.54, size, t.ink, &name);
                     }
                     let (x, _) = self.grid.square(i);
                     let (fx, fy) = (x as f32, y as f32);
@@ -2010,6 +2261,8 @@ impl MapGame {
         }
         if let Some(at) = self.cursor.cell() {
             self.outline(self.cells[at], v, t, c);
+        } else if let Some(r) = self.over.filter(|_| self.press.as_ref().is_none_or(|p| p.stayed)) {
+            self.outline(r, v, t, c);
         }
         self.draw_cursor(v, t, c);
     }
@@ -2024,7 +2277,8 @@ mod tests {
         let mut rng = Rng::new(seed);
         let grid = Lattice::new(w, h, 0, 0);
         let cells = grow(&grid, n, &mut rng);
-        let (cells, sol) = colour(&grid, cells, n, c, &mut rng);
+        let start = rng.below(n) as u32;
+        let (cells, sol) = colour(&grid, cells, n, c, vec![start], &mut rng);
         let adj = Adj::build(&grid, &cells, sol.len());
         let clue = clues(&adj, &sol, c, &mut rng);
         (adj, sol, clue, n)
@@ -2047,9 +2301,9 @@ mod tests {
             assert_eq!(crate::normalize("map", &shown).unwrap(), shown);
         }
         let n = |p: &str| crate::normalize("map", p).unwrap();
-        assert_eq!(n("w=10,h=10,n=500"), "w=10,h=10,n=50,c=4,s=0");
-        assert_eq!(n("w=5,h=5"), "w=5,h=5,n=12,c=4,s=0");
-        assert_eq!(n("w=10,h=10,n=30"), "w=10,h=10,n=30,c=4,s=0");
+        assert_eq!(n("w=10,h=10,n=500"), "w=10,h=10,n=50,c=4,s=0,surface=flat");
+        assert_eq!(n("w=5,h=5"), "w=5,h=5,n=12,c=4,s=0,surface=flat");
+        assert_eq!(n("w=10,h=10,n=30"), "w=10,h=10,n=30,c=4,s=0,surface=flat");
     }
 
     #[test]
@@ -2258,7 +2512,7 @@ mod tests {
             assert_eq!(crate::normalize("map", old), crate::normalize("map", new));
         }
         let params = Params::parse(&SPEC, "w=9,h=9,m=2").unwrap();
-        assert_eq!(params.encode(), "w=9,h=9,n=40,c=4,s=1");
+        assert_eq!(params.encode(), "w=9,h=9,n=40,c=4,s=1,surface=flat");
         assert_eq!(params.stable(), "w=9,h=9,n=40,c=4,m=2");
         assert_eq!(params.kept(), "w=9,h=9,n=40,c=4,m=2");
         assert_eq!(Params::parse(&SPEC, "w=9,h=9,m=1").unwrap().stable(), "w=9,h=9,n=40,c=4");
@@ -3158,5 +3412,183 @@ mod tests {
         assert!(press(game.as_mut(), key::RIGHT));
         assert!(press(game.as_mut(), key::BACKSPACE));
         assert_eq!(game.status(), "0 of 2 regions coloured");
+    }
+
+    /// Do what an input does.
+    fn act(game: &mut MapGame, input: Input) -> bool {
+        match game.input(&input) {
+            Act::None => false,
+            Act::Redraw => true,
+            Act::Move(mv) => {
+                game.apply(mv);
+                true
+            }
+        }
+    }
+
+    fn middle_of(w: usize, cell: u32) -> (f32, f32) {
+        ((cell as usize % w) as f32 + 0.5, (cell as usize / w) as f32 + 0.5)
+    }
+
+    fn picture(game: &MapGame) -> Canvas {
+        let mut c = Canvas::default();
+        let (x1, y1) = game.size();
+        game.draw(&View { x0: 0.0, y0: 0.0, x1, y1, scale: 20.0 }, &Theme::LIGHT, &mut c);
+        c
+    }
+
+    /// Clicks, drags, the right button, keys and the pointer's frame take all
+    /// pieces of a region for one, and holes for nothing.
+    #[test]
+    fn on_a_surface_all_pieces_are_one_region() {
+        let desc = crate::generate("map", "w=60,h=40,n=200,c=8,surface=holes", "play").unwrap();
+        let mut game = parse(&desc).unwrap();
+        let w = game.w;
+        let mut of: Vec<Vec<u32>> = vec![Vec::new(); game.col.len()];
+        for p in game.pieces.as_ref().unwrap() {
+            of[p.region as usize].push(p.cell);
+        }
+        let mut free = (0..of.len()).filter(|&r| of[r].len() > 1 && !game.clue[r]);
+        let (one, two) = (free.next().unwrap(), free.next().unwrap());
+        let at = |r: usize, last: bool| middle_of(w, if last { *of[r].last().unwrap() } else { of[r][0] });
+        let down = |(x, y): (f32, f32), button| Input::Down { x, y, button };
+        let up = |(x, y): (f32, f32), button| Input::Up { x, y, button };
+
+        // Before: a letter on each piece, and a frame round all of them.
+        let start = picture(&game);
+        assert!(game.hover(Some(at(one, false))) && !game.hover(Some(at(one, true))));
+        let framed = picture(&game);
+        let edges = |r: usize| {
+            let own = |i: usize| game.cells[i] == r as u32;
+            let sides = |i: usize| {
+                let over = [key::LEFT, key::RIGHT, key::UP, key::DOWN].map(|a| game.grid.beside(i, a));
+                over.into_iter().filter(|o| !o.is_some_and(own)).count()
+            };
+            (0..game.cells.len()).filter(|&i| own(i)).map(sides).sum::<usize>()
+        };
+        assert_eq!(framed.boxes().count(), start.boxes().count() + 2 * edges(one), "two lines at each side");
+        assert!(game.hover(None));
+        assert_eq!(picture(&game).cmds, start.cmds);
+
+        // A click on one piece colours all of them: each loses its letter.
+        let letters = |game: &MapGame| {
+            let blank = |p: &&Piece| p.name > 0 && game.col[p.region as usize] == 0;
+            game.pieces.iter().flatten().filter(blank).count()
+        };
+        let before = letters(&game);
+        act(&mut game, down(at(one, true), Button::Left));
+        act(&mut game, up(at(one, true), Button::Left));
+        assert_eq!((game.col[one], letters(&game)), (1, before - of[one].len()));
+        assert!(picture(&game).text.len() < start.text.len());
+        assert_eq!(game.region_at(at(one, false).0, at(one, false).1), Some(one as u32));
+
+        // A drag from any piece to any piece.
+        act(&mut game, down(at(one, false), Button::Left));
+        let (x, y) = at(two, true);
+        act(&mut game, Input::Drag { x, y, button: Button::Left });
+        assert!(game.press.as_ref().unwrap().seen.contains(&(two as u32)));
+        act(&mut game, up((x, y), Button::Left));
+        assert_eq!(game.col[two], 1);
+        act(&mut game, down(at(two, false), Button::Right));
+        act(&mut game, up(at(two, false), Button::Right));
+        assert_eq!((game.col[one], game.col[two]), (1, 0));
+
+        // Nothing happens in a hole, and the cursor steps over it.
+        let hole = game.cells.iter().position(|&r| r == HOLE).unwrap();
+        let inside = middle_of(w, hole as u32);
+        let cols = game.col.clone();
+        for button in [Button::Left, Button::Right] {
+            assert!(!act(&mut game, down(inside, button)) && !act(&mut game, up(inside, button)));
+        }
+        assert!(!game.hover(Some(inside)));
+        for code in ['s', 'w'] {
+            let mut from = (0..game.h).map(|y| y * game.w + hole % game.w).filter(|&i| game.cells[i] != HOLE);
+            let from = if code == 's' { from.take_while(|&i| i < hole).last() } else { from.next_back() }.unwrap();
+            let (x, y) = middle_of(w, from as u32);
+            act(&mut game, down((x, y), Button::Middle));
+            act(&mut game, Input::Key(key::DOWN));
+            while game.cells[game.cursor.cell().unwrap()] != HOLE && act(&mut game, Input::Key(code as u32)) {}
+            let end = game.cursor.cell().unwrap() / game.w;
+            assert_eq!(end, if code == 's' { game.h - 1 } else { 0 });
+        }
+        assert_eq!(game.col, cols);
+    }
+
+    /// Two regions with the same colour are marked wherever they touch.
+    #[test]
+    fn on_a_surface_clashes_are_marked_at_every_contact() {
+        let desc = crate::generate("map", "w=40,h=30,n=40,c=7,surface=holes", "clash").unwrap();
+        let mut game = parse(&desc).unwrap();
+        game.col.fill(0);
+        game.recount();
+        // The two that touch in the most places: pairs of cells.
+        let mut touch = std::collections::BTreeMap::new();
+        for i in 0..game.cells.len() {
+            for j in [key::RIGHT, key::DOWN].into_iter().filter_map(|a| game.grid.beside(i, a)) {
+                let (a, b) = (game.cells[i].min(game.cells[j]), game.cells[i].max(game.cells[j]));
+                if a != b && b != HOLE {
+                    *touch.entry((a, b)).or_insert(0) += 1;
+                }
+            }
+        }
+        let (&(a, b), &sides) = touch.iter().max_by_key(|t| *t.1).unwrap();
+        game.recolour(a, 3);
+        game.recolour(b, 3);
+        assert_eq!(game.conflicts, 1);
+        let marked: f32 = picture(&game)
+            .boxes()
+            .filter(|b| b.0 == Theme::LIGHT.err)
+            // A line's box has half its width round it.
+            .map(|(_, [x0, y0, x1, y1])| (x1 - x0).max(y1 - y0) - 0.22)
+            .sum();
+        assert!((marked - sides as f32).abs() < 0.1, "{marked} of {sides} sides marked");
+    }
+
+    /// The surface is an added setting: what it needs is shown, few colours are
+    /// flat, and flat boards are named and made as before.
+    #[test]
+    fn the_surface_is_asked_for_and_needs_room() {
+        let n = |p: &str| crate::normalize("map", p).unwrap();
+        for (asked, shown) in [
+            ("w=9,h=9,c=4,s=2,surface=holes", "w=9,h=9,n=20,c=4,s=2,surface=flat"),
+            ("w=9,h=9,c=5,s=2,surface=holes", "w=27,h=18,n=40,c=5,s=0,surface=holes"),
+            ("w=9,h=12,n=2,c=5,surface=holes", "w=18,h=27,n=5,c=5,s=0,surface=holes"),
+            ("w=9,h=9,c=8", "w=9,h=9,n=40,c=8,s=0,surface=flat"),
+        ] {
+            assert_eq!(n(asked), shown);
+            assert_eq!(n(shown), shown);
+            let desc = crate::generate("map", asked, "x").unwrap();
+            let game = parse(&desc).unwrap();
+            assert_eq!(format!("w={},h={},n={}", game.w, game.h, game.col.len()), shown[..shown.find(",c").unwrap()]);
+            assert_eq!(game.pieces.is_some(), shown.ends_with("holes"));
+        }
+        let flat = Params::parse(&SPEC, "w=20,h=20,c=8,surface=flat").unwrap();
+        assert_eq!((flat.stable(), flat.kept()), ("w=20,h=20,n=40,c=8".into(), "w=20,h=20,n=40,c=8,m=1".into()));
+    }
+
+    /// Every piece is drawn, and a save of play on a surface resumes.
+    #[test]
+    fn a_map_on_a_surface_is_won_by_clicks_and_replayed() {
+        let params = "w=64,h=50,n=200,c=12,surface=holes";
+        let desc = crate::generate("map", params, "won").unwrap();
+        let game = parse(&desc).unwrap();
+        let w = game.w;
+        let mut play = Play::new("map", params, "won", &desc).unwrap();
+        for p in game.pieces.iter().flatten().rev() {
+            let (x, y) = middle_of(w, p.cell);
+            let r = p.region as usize;
+            play.set_tool(game.sol[r] as usize - 1);
+            // Its pieces come up again: a click on a region that has the colour would clear it.
+            if !game.clue[r]
+                && game.pieces.iter().flatten().filter(|o| o.region == p.region).map(|o| o.cell).max() == Some(p.cell)
+            {
+                play.input(&Input::Down { x, y, button: Button::Left });
+                play.hover(Some((x, y)));
+                play.input(&Input::Up { x, y, button: Button::Left });
+            }
+        }
+        assert!(play.game().solved());
+        let save = play.save();
+        assert!(Saved::parse(&save).unwrap().resume(&desc).unwrap().game().solved());
     }
 }

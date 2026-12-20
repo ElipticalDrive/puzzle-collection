@@ -18,22 +18,31 @@ pub struct ParamSpec {
     pub default: i64,
     /// Added after the puzzle's seeds and saves existed: see [`Params::stable`].
     pub added: bool,
+    /// Added after saves had [`Params::kept`]: see [`ParamSpec::unsaid`].
+    pub unsaid: bool,
     /// The key this went by before, and what was added to its value there: see [`ParamSpec::was`].
     pub was: Option<(&'static str, i64)>,
 }
 
 impl ParamSpec {
     pub const fn int(key: &'static str, label: &'static str, min: i64, max: i64, default: i64) -> Self {
-        ParamSpec { key, label, kind: Kind::Int { min, max }, default, added: false, was: None }
+        ParamSpec { key, label, kind: Kind::Int { min, max }, default, added: false, unsaid: false, was: None }
     }
 
     pub const fn choice(key: &'static str, label: &'static str, names: &'static [&'static str], default: i64) -> Self {
-        ParamSpec { key, label, kind: Kind::Choice(names), default, added: false, was: None }
+        ParamSpec { key, label, kind: Kind::Choice(names), default, added: false, unsaid: false, was: None }
     }
 
     /// Mark a parameter that came after the puzzle did.
     pub const fn added(mut self) -> Self {
         self.added = true;
+        self
+    }
+
+    /// Mark an added parameter that saved games do not name either while it has
+    /// its default, so that they stay what they were to the byte.
+    pub const fn unsaid(mut self) -> Self {
+        self.unsaid = true;
         self
     }
 
@@ -115,7 +124,7 @@ impl Params {
     fn text(&self, old_keys: bool, sparse: bool) -> String {
         let mut out = String::new();
         for (s, v) in self.spec.iter().zip(&self.vals) {
-            if sparse && s.added && *v == s.default {
+            if (sparse && s.added || old_keys && s.unsaid) && *v == s.default {
                 continue;
             }
             if !out.is_empty() {

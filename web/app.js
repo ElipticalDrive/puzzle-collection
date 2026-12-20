@@ -1378,7 +1378,10 @@ canvas.addEventListener('pointerdown', (e) => {
 
 canvas.addEventListener('pointermove', (e) => {
   const p = pointers.get(e.pointerId);
-  if (!p) return;
+  if (!p) {
+    if (current && e.pointerType === 'mouse' && engine.hover(...worldAt(e.clientX, e.clientY))) requestRender();
+    return;
+  }
   p.x = e.clientX;
   p.y = e.clientY;
 
@@ -1469,6 +1472,9 @@ function pointerEnd(e) {
 
 canvas.addEventListener('pointerup', pointerEnd);
 canvas.addEventListener('pointercancel', pointerEnd);
+canvas.addEventListener('pointerleave', () => {
+  if (current && engine.hover()) requestRender();
+});
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('auxclick', (e) => e.preventDefault());
 canvas.addEventListener('mousedown', (e) => {

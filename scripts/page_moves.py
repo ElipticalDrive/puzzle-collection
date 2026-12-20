@@ -235,6 +235,30 @@ async def map_drag(board):
     return "a Map Coloring drag colours the one region it is released on, one Undo restores it"
 
 
+async def surface(board):
+    """Map Coloring on a surface with holes: the pointer frames all pieces of a region, the board stays as it is."""
+    await board.open("map", "w=40,h=30,n=90,c=7,s=0,surface=holes", "demo")
+    await board.fitted(40, 30)
+    await board.mouse("mouseMoved", await board.at(-0.9, -0.9))
+    blank, start = await board.picture(), await board.status()
+    framed = {}
+    for x, y in [(x + 0.5, y + 0.5) for y in (0, 29) for x in range(0, 40, 2)]:
+        await board.mouse("mouseMoved", await board.at(x, y))
+        framed.setdefault(await board.picture(), (x, y))
+    framed.pop(blank, None)
+    check(len(framed) >= 2, "no region in several pieces is framed under the pointer")
+    check(await board.status() == start, "the pointer alone changed the board")
+    await board.mouse("mouseMoved", await board.at(*next(iter(framed.values()))))
+    for theme in ("light", "dark"):
+        await board.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": theme}])
+        await board.picture()
+        await board.shot(f"map-surface-{theme}")
+    await board.page.call("Emulation.setEmulatedMedia", features=[])
+    await board.mouse("mouseMoved", [5, 5])
+    check(await board.picture() == blank, "the frame stayed when the pointer left")
+    return f"{len(framed)} regions framed under the pointer, gone when it leaves"
+
+
 async def greys(board):
     await board.open("map", "w=8,h=8,n=10,c=4", "greys")
     start = await board.picture()
@@ -1561,7 +1585,7 @@ async def records(board):
 
 async def renamed_setting(board):
     """Map Coloring's slopes were the setting m, one more than s: a game begun then keeps its clock,
-    and a best time of then is shown."""
+    and a best time of then is shown. So does one begun before there was the setting `surface`."""
     page, params = board.page, "w=8,h=8,n=10,c=4"
     await board.open("map", f"{params},s=0", "clock")
     await board.fitted(8, 8)
@@ -1577,29 +1601,30 @@ async def renamed_setting(board):
     cells = [(x, y) for y in range(8) for x in range(8)]
     await move(cells)
     await board.open("lights", "w=3,h=3", "elsewhere")
-    check(await page.js("JSON.parse(localStorage['efpc.play.map']).key") == f"{params},s=0/clock", "the clock's note")
-    # Both as the page wrote them before the setting was renamed.
-    await page.js(f"""(() => {{
-        const note = JSON.parse(localStorage['efpc.play.map']);
-        localStorage['efpc.play.map'] = JSON.stringify({{ ...note, key: '{params},m=1/clock', ms: 600000, flushed: 600000 }});
-        return new Promise((done) => {{ indexedDB.open('efpc-records').onsuccess = (e) => {{
-            const change = e.target.result.transaction('puzzles', 'readwrite'), all = change.objectStore('puzzles');
-            all.get('map').onsuccess = (got) => all.put({{ ...got.target.result, params: '{params},m=1',
-                fastest: {{ '{params},m=1': {{ params: '{params},m=1', at: 1, ms: 61000 }} }} }});
-            change.oncomplete = () => done(true);
-        }}; }});
-    }})()""")
-    await board.open("map", f"{params},m=1", "clock")
-    await board.fitted(8, 8)
-    await move(reversed(cells))
-    await board.button("records-button")
-    await page.until("document.querySelector('#records-list a[data-id=map]')?.textContent.includes('1:01')",
-                     "the best time from before the setting was renamed")
-    await page.call("Input.dispatchKeyEvent", type="keyDown", key="Escape", code="Escape", windowsVirtualKeyCode=27)
-    await board.open("lights", "w=3,h=3", "elsewhere")
-    note = json.loads(await page.js("localStorage['efpc.play.map']"))
-    check(note["key"] == f"{params},s=0/clock" and note["ms"] > 600000 and note["known"],
-          f"a game begun before the setting was renamed lost its clock: {note}")
+    check(await page.js("JSON.parse(localStorage['efpc.play.map']).key") == f"{params},s=0,surface=flat/clock", "the clock's note")
+    # Both as the page wrote them before the setting was renamed, and since.
+    for old, order in (("m=1", reversed(cells)), ("s=0", cells)):
+        await page.js(f"""(() => {{
+            const note = JSON.parse(localStorage['efpc.play.map']);
+            localStorage['efpc.play.map'] = JSON.stringify({{ ...note, key: '{params},{old}/clock', ms: 600000, flushed: 600000 }});
+            return new Promise((done) => {{ indexedDB.open('efpc-records').onsuccess = (e) => {{
+                const change = e.target.result.transaction('puzzles', 'readwrite'), all = change.objectStore('puzzles');
+                all.get('map').onsuccess = (got) => all.put({{ ...got.target.result, params: '{params},{old}',
+                    fastest: {{ '{params},{old}': {{ params: '{params},{old}', at: 1, ms: 61000 }} }} }});
+                change.oncomplete = () => done(true);
+            }}; }});
+        }})()""")
+        await board.open("map", f"{params},{old}", "clock")
+        await board.fitted(8, 8)
+        await move(order)
+        await board.button("records-button")
+        await page.until("document.querySelector('#records-list a[data-id=map]')?.textContent.includes('1:01')",
+                         f"the best time from under {old}")
+        await page.call("Input.dispatchKeyEvent", type="keyDown", key="Escape", code="Escape", windowsVirtualKeyCode=27)
+        await board.open("lights", "w=3,h=3", "elsewhere")
+        note = json.loads(await page.js("localStorage['efpc.play.map']"))
+        check(note["key"] == f"{params},s=0,surface=flat/clock" and note["ms"] > 600000 and note["known"],
+              f"a game begun under {old} lost its clock: {note}")
     return "a Map Coloring game begun before its setting was renamed keeps its clock, and the best time of then is shown"
 
 
@@ -1630,7 +1655,7 @@ async def true_chips(board):
 
 
 PARTS = [("true chips", true_chips), ("records", records), ("renamed setting", renamed_setting), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("right drag by touch", right_drag_by_touch), ("narrow screens", narrow_screens),
-         ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("mistakes", mistakes), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
+         ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("mistakes", mistakes), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("surface", surface), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),
          ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),

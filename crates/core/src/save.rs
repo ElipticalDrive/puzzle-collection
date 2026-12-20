@@ -189,6 +189,11 @@ impl Play {
         &*self.game
     }
 
+    /// See [`crate::Rules::hover`].
+    pub fn hover(&mut self, at: Option<(f32, f32)>) -> bool {
+        self.game.hover(at)
+    }
+
     /// Grows with everything the player does.
     pub fn journal_len(&self) -> usize {
         self.journal.0.len()

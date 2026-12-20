@@ -102,6 +102,9 @@ Pipes for an example.
   (`Puzzle::marks_mistakes` is then `false`). `tests/mistakes.rs` plays to see.
 - The undo tree lists moves as "Move 17", unless `Rules::label` says in a few
   words what a move changes (see `sudoku.rs`: "r3c4 = 5").
+- `Rules::hover` is told where the pointer is while no button is held. Use it
+  only to frame what lies under it, for what is hard to see otherwise (the
+  pieces of one region in Map Coloring): touch has no such thing, and no save.
 - The middle button never reaches a puzzle (the page pans with it).
 - If the player chooses among values (colours, digits), offer them as
   `tools` so they work by mouse and touch, and accept digit keys too.

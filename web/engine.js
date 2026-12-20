@@ -157,6 +157,11 @@ export class Engine {
     return this.#x.efpc_input(kind, button, x, y) !== 0;
   }
 
+  /** The pointer is at (x, y) with no button held, or has left the board. True if the display changed. */
+  hover(x = NaN, y = NaN) {
+    return this.#x.efpc_hover(x, y) !== 0;
+  }
+
   key(code) {
     return this.#x.efpc_input(3, code, 0, 0) !== 0;
   }

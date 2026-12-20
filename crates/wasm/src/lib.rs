@@ -341,6 +341,14 @@ pub extern "C" fn efpc_input(kind: u32, button: u32, x: f32, y: f32) -> u32 {
     state().play.as_mut().is_some_and(|p| p.input(&input)) as u32
 }
 
+/// The pointer is at (`x`, `y`) with no button held; NaN: it has left the
+/// board. Returns 1 if the display changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_hover(x: f32, y: f32) -> u32 {
+    let at = (!x.is_nan() && !y.is_nan()).then_some((x, y));
+    state().play.as_mut().is_some_and(|p| p.hover(at)) as u32
+}
+
 /// `cmd`: 0 undo, 1 redo, 2 restart, 3 solve. Returns 1 if anything changed.
 #[unsafe(no_mangle)]
 pub extern "C" fn efpc_command(cmd: u32) -> u32 {
@@ -611,7 +619,7 @@ mod tests {
         let (seed, seed_len) = give(b"abi");
         unsafe {
             assert_eq!(efpc_normalize(id, id_len, params, params_len), 0);
-            assert_eq!(out(), b"w=12,h=9,n=14,c=4,s=0");
+            assert_eq!(out(), b"w=12,h=9,n=14,c=4,s=0,surface=flat");
             assert_eq!(efpc_generate(id, id_len, params, params_len, seed, seed_len), 0);
             let desc = out();
             let (d, d_len) = give(&desc);
@@ -772,7 +780,13 @@ mod tests {
         let save = out();
         assert_eq!(
             info(&save),
-            (0, format!("map\nw=12,h=9,n=14,c=4,s=0\nw=12,h=9,n=14,c=4,s=0\n0\n{}\na seed\nof two lines", before.4))
+            (
+                0,
+                format!(
+                    "map\nw=12,h=9,n=14,c=4,s=0,surface=flat\nw=12,h=9,n=14,c=4,s=0,surface=flat\n0\n{}\na seed\nof two lines",
+                    before.4
+                )
+            )
         );
 
         *state() = State {

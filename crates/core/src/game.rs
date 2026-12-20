@@ -143,6 +143,12 @@ pub trait Rules: 'static {
     fn extent(&self) -> Option<[f32; 4]> {
         None
     }
+    /// The pointer is at a point of the board with no button held, or has left
+    /// it: to frame what is under it. Returns whether the display changed. It
+    /// must change nothing else: it is in no save.
+    fn hover(&mut self, _at: Option<(f32, f32)>) -> bool {
+        false
+    }
     /// The rectangle (x0, y0, x1, y1) on the board of what the keyboard cursor
     /// is on, while it is shown: the client moves the view to keep it in
     /// sight. `None`: there is no cursor to follow.
@@ -172,6 +178,8 @@ pub trait Game {
     fn size(&self) -> (f32, f32);
     /// See [`Rules::extent`].
     fn extent(&self) -> Option<[f32; 4]>;
+    /// See [`Rules::hover`].
+    fn hover(&mut self, at: Option<(f32, f32)>) -> bool;
     /// See [`Rules::cursor_rect`].
     fn cursor_rect(&self) -> Option<[f32; 4]>;
     /// The next mistake the board marks, after the one that begins `after` in
@@ -428,6 +436,10 @@ impl<R: Rules> Game for Session<R> {
 
     fn extent(&self) -> Option<[f32; 4]> {
         self.rules.extent()
+    }
+
+    fn hover(&mut self, at: Option<(f32, f32)>) -> bool {
+        self.rules.hover(at)
     }
 
     fn cursor_rect(&self) -> Option<[f32; 4]> {

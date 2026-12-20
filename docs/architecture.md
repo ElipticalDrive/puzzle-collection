@@ -306,7 +306,8 @@ under Linux. Loading the engine is not counted.
 | Tapa | 100x100, easy | 0.30 s | 0.21 s | 1.39 |
 | Tapa | 300x300, easy | 0.29 s | 0.22 s | 1.33 |
 | Slitherlink | 700x500 (largest preset) | 0.12 s | 0.06 s | 2.02 |
-| Map Coloring | 1000x700 (largest preset) | 0.11 s | 0.05 s | 1.98 |
+| Map Coloring | 1000x700, 8 colours, with holes (largest preset) | 0.51 s | 0.26 s | 1.98 |
+| Map Coloring | the same, flat | 0.10 s | 0.05 s | 2.02 |
 | Sudoku | 25x25, easy (largest preset) | 3 ms | 1 ms | 3.2 |
 | Hashiwokakero | 45x45 | under 1 ms | under 1 ms | |
 
@@ -332,3 +333,23 @@ capped. Panned frames of the 2000x2000 boards above, the whole frame in the page
 | 1 | 10.5 ms | 1.0 ms | 1.4 ms | 2.9 ms | 0.04 ms |
 | 2 | 7.8 ms | 0.7 ms | 1.4 ms | 3.4 ms | 0.03 ms |
 | 8 | 8.0 ms | 0.8 ms | 1.6 ms | 3.7 ms | 0.03 ms |
+
+From 5 colours up a map can lie on a surface with holes (`surface=holes`,
+`map_surface.rs`; borders level and upright only), where as many regions as
+there are colours all touch each other. A surface needs at least
+⌈(c-3)(c-4)/12⌉ holes for that. Boards have so many up to 8 colours; from 9 up,
+with k = ⌈(c-2)/2⌉ pairs of regions, they have k(k-1)/2. `Puzzle::adjust`
+raises a board to the least size its pattern fits in; no number of colours is
+capped. Measured on 2026-12-20 (seed `time`), one region for about 8 cells on
+the least boards and 100,000 on the large ones:
+
+| Colours | Holes (least there can be) | Least board | Native | 1000x700, native | 1000x700, WebAssembly |
+|---|---|---|---|---|---|
+| 5 | 1 (1) | 27x18 | 0.14 ms | 0.14 s | 0.32 s |
+| 7 | 1 (1) | 27x24 | 0.14 ms | 0.14 s | 0.31 s |
+| 8 | 2 (2) | 36x27 | 0.18 ms | 0.26 s | 0.51 s |
+| 12 | 10 (6) | 63x48 | 0.42 ms | 0.22 s | 0.43 s |
+| 64 | 465 (305) | 375x282 | 12 ms | 0.14 s | |
+
+3000x3000 with 2,250,000 regions and 8 colours takes 5.3 s (8.8 s in
+WebAssembly).
