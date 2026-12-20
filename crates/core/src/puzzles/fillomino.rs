@@ -17,6 +17,12 @@
 //!    number, merging may not overshoot) and, up to [`SEARCH_LIMIT`] cells,
 //!    a bounded search. So those boards have exactly one solution. Above
 //!    the limit about half the numbers are shown and any valid filling wins.
+//!
+//! With `unique` on, boards above [`PRUNE_LIMIT`] are pruned by
+//! [`prune_local`] instead: it starts from all numbers shown and takes one
+//! away only when the deductions, run in a window round that cell, still
+//! write it. So the shown numbers determine the whole board by deduction
+//! alone. Smaller boards are the same with `unique` on or off.
 
 use crate::game::cell_at;
 use crate::{
@@ -36,8 +42,16 @@ const SEARCH_NODES: usize = 3000;
 const MAX_NUM: usize = 9;
 const NONE: u32 = u32::MAX;
 
-static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7)];
+/// Side of the window a unique board is pruned in is `2 * WINDOW + 1`.
+const WINDOW: usize = 4;
+
+static UNIQUE: [&str; 2] = ["off", "on"];
+
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7),
+    ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
+];
 
 impl Puzzle for Fillomino {
     fn id(&self) -> &'static str {
@@ -52,21 +66,22 @@ impl Puzzle for Fillomino {
     fn help(&self) -> &'static str {
         "Pick a number from the toolbar (or press 1-9; 0 is the eraser), then click or drag across cells to write it. \
          Click a cell holding that number again, or right-click it, to clear it. Shaded numbers are given. Heavy \
-         lines separate different numbers; a group that has grown too big turns red. Up to 400 cells there is \
-         exactly one solution; on larger boards about half the numbers are given and any valid filling wins."
+         lines separate different numbers; a group that has grown too big turns red. With unique solution on there is \
+         exactly one solution at every size. With it off there is exactly one \
+         solution up to 400 cells; on larger boards about half the numbers are given and any valid filling wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5x5", "w=5,h=5"),
-            ("7x7", "w=7,h=7"),
-            ("9x9", "w=9,h=9"),
-            ("13x13", "w=13,h=13"),
-            ("20x15", "w=20,h=15"),
-            ("100x70", "w=100,h=70"),
-            ("700x500", "w=700,h=500"),
+            ("5x5", "w=5,h=5,unique=on"),
+            ("7x7", "w=7,h=7,unique=on"),
+            ("9x9", "w=9,h=9,unique=on"),
+            ("13x13", "w=13,h=13,unique=on"),
+            ("20x15", "w=20,h=15,unique=on"),
+            ("100x70", "w=100,h=70,unique=on"),
+            ("700x500", "w=700,h=500,unique=on"),
         ]
     }
 
@@ -77,10 +92,16 @@ impl Puzzle for Fillomino {
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let n = w * h;
+        let unique = p.get("unique") == 1;
         for _ in 0..40 {
             let Some(sol) = make_solution(w, h, rng) else { continue };
-            let shown =
-                if n <= PRUNE_LIMIT { prune(w, h, &sol, rng) } else { (0..n).map(|_| rng.below(2) == 0).collect() };
+            let shown = if n <= PRUNE_LIMIT {
+                prune(w, h, &sol, rng)
+            } else if unique {
+                prune_local(w, h, &sol, rng)
+            } else {
+                (0..n).map(|_| rng.below(2) == 0).collect()
+            };
             if shown.iter().all(|&s| s) {
                 continue;
             }
@@ -662,6 +683,170 @@ fn prune(w: usize, h: usize, sol: &[u8], rng: &mut Rng) -> Vec<bool> {
     given.iter().map(|&v| v != 0).collect()
 }
 
+// ------------------------------------------------------------ local solver
+
+/// A rectangle of at most 128 cells cut out of the board, its cells the bits
+/// of a `u128`. What lies outside it is taken as unknown.
+struct Window {
+    ww: usize,
+    all: u128,
+    first_col: u128,
+    last_col: u128,
+    /// Cells with a neighbour on the board but outside the window.
+    open: u128,
+}
+
+impl Window {
+    fn new(ww: usize, wh: usize, left: bool, right: bool, up: bool, down: bool) -> Window {
+        let all = u128::MAX >> (128 - ww * wh);
+        let first_col = (0..wh).fold(0u128, |m, y| m | 1 << (y * ww));
+        let last_col = first_col << (ww - 1);
+        let row = u128::MAX >> (128 - ww);
+        let mut open = 0;
+        if left {
+            open |= first_col;
+        }
+        if right {
+            open |= last_col;
+        }
+        if up {
+            open |= row;
+        }
+        if down {
+            open |= row << (ww * (wh - 1));
+        }
+        Window { ww, all, first_col, last_col, open }
+    }
+
+    /// `m` and its neighbours.
+    fn expand(&self, m: u128) -> u128 {
+        (m | (m & !self.last_col) << 1 | (m & !self.first_col) >> 1 | m << self.ww | m >> self.ww) & self.all
+    }
+
+    /// The part of `within` connected to `seed`, or some of it with more
+    /// than `enough` cells.
+    fn flood(&self, seed: u128, within: u128, enough: u32) -> u128 {
+        let mut m = seed;
+        loop {
+            let next = self.expand(m) & within | seed;
+            if next == m || next.count_ones() > enough {
+                return next;
+            }
+            m = next;
+        }
+    }
+
+    /// Deduce from the numbers in `cand` (one bit per cell and number) and
+    /// `known` until cell `goal` is written; false if it never is. The same
+    /// rules as [`propagate`], on consistent numbers only.
+    fn finds(&self, cand: &mut [u128; MAX_NUM + 1], mut known: u128, goal: u128) -> bool {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for v in 1..=MAX_NUM {
+                let size = v as u32;
+                // Groups: finished ones close their neighbours; one with one way out takes it.
+                let mut rest = cand[v] & known;
+                while rest != 0 {
+                    let g = self.flood(rest & rest.wrapping_neg(), cand[v] & known, 128);
+                    rest &= !g;
+                    let libs = self.expand(g) & !g & cand[v] & !known;
+                    if g.count_ones() == size {
+                        if libs != 0 {
+                            cand[v] &= !libs;
+                            changed = true;
+                        }
+                    } else if g & self.open == 0 && libs.count_ones() == 1 {
+                        for (u, c) in cand.iter_mut().enumerate() {
+                            if u != v {
+                                *c &= !libs;
+                            }
+                        }
+                        known |= libs;
+                        changed = true;
+                    }
+                }
+                // No room: an area smaller than the number.
+                let mut rest = cand[v];
+                while rest != 0 {
+                    let a = self.flood(rest & rest.wrapping_neg(), cand[v], 128);
+                    rest &= !a;
+                    if a.count_ones() < size && a & self.open == 0 && a & !known != 0 {
+                        cand[v] &= !(a & !known);
+                        changed = true;
+                    }
+                }
+                // Merging may not overshoot.
+                let group = cand[v] & known;
+                let mut rest = self.expand(group) & cand[v] & !known;
+                while rest != 0 {
+                    let a = rest & rest.wrapping_neg();
+                    rest ^= a;
+                    if self.flood(a, group | a, size).count_ones() > size {
+                        cand[v] &= !a;
+                        changed = true;
+                    }
+                }
+            }
+            // Cells with one number left.
+            let (mut one, mut two) = (0u128, 0u128);
+            for &c in &cand[1..] {
+                two |= one & c;
+                one |= c;
+            }
+            let single = one & !two & !known;
+            if single != 0 {
+                known |= single;
+                changed = true;
+            }
+            if known & goal != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Which numbers to show so that deduction alone finishes the board: each is
+/// taken away, in random order, if the ones left in a window round it still
+/// write it. Then they write everything they wrote with it, so by induction
+/// the whole board, and the work per cell does not grow with the board.
+fn prune_local(w: usize, h: usize, sol: &[u8], rng: &mut Rng) -> Vec<bool> {
+    let n = sol.len();
+    let mut shown = vec![true; n];
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    rng.shuffle(&mut order);
+    for &i in &order {
+        let i = i as usize;
+        let (x, y) = (i % w, i / w);
+        let (x0, y0) = (x.saturating_sub(WINDOW), y.saturating_sub(WINDOW));
+        let (x1, y1) = ((x + WINDOW + 1).min(w), (y + WINDOW + 1).min(h));
+        let ww = x1 - x0;
+        let win = Window::new(ww, y1 - y0, x0 > 0, x1 < w, y0 > 0, y1 < h);
+        shown[i] = false;
+        let mut cand = [0u128; MAX_NUM + 1];
+        let mut known = 0u128;
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                let j = yy * w + xx;
+                let bit = 1u128 << ((yy - y0) * ww + xx - x0);
+                if shown[j] {
+                    known |= bit;
+                    cand[sol[j] as usize] |= bit;
+                }
+            }
+        }
+        for c in &mut cand[1..] {
+            *c |= win.all & !known;
+        }
+        let goal = 1u128 << ((y - y0) * ww + x - x0);
+        if !win.finds(&mut cand, known, goal) {
+            shown[i] = true;
+        }
+    }
+    shown
+}
+
 // ---------------------------------------------------------------------- game
 
 struct Game_ {
@@ -1101,6 +1286,61 @@ mod tests {
     fn corrupt_solution_is_refused() {
         let d = desc(3, 3, &[1, 1, 1, 1, 1, 1, 1, 1, 1], &[false; 9]);
         assert!(load("fillomino", &d).is_err());
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, seed, before) in [
+            ("w=3,h=3", "a", 0x366602ceb1ded522u64),
+            ("w=5,h=5", "b", 0xe5bee37943cce7f0),
+            ("w=9,h=9", "c", 0x4dd60b32a61fb0d1),
+            ("w=13,h=13", "a", 0x8478dda6a84576e1),
+            ("w=20,h=15", "b", 0x7c3ff9088c51bc12),
+            ("w=20,h=20", "c", 0xca729a19e4b034cf),
+            ("w=21,h=20", "a", 0x9697b3356373bacd),
+            ("w=100,h=70", "b", 0xb889328ea1946a9a),
+        ] {
+            for params in [params.to_string(), format!("{params},unique=off")] {
+                let d = generate("fillomino", &params, seed).unwrap();
+                let hash = d.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+                assert_eq!(hash, before, "{params}");
+            }
+        }
+    }
+
+    /// Small boards with unique on, and the pruner of the large ones on small
+    /// boards, against the counting search.
+    #[test]
+    fn small_unique_boards_have_one_solution() {
+        let mut hidden = 0;
+        for (w, h) in [(3, 3), (3, 4), (4, 4), (3, 6), (4, 5), (5, 5)] {
+            for seed in 0..5 {
+                let d = generate("fillomino", &format!("w={w},h={h},unique=on"), &format!("v{seed}")).unwrap();
+                let (_, _, sol, shown) = parse(&d);
+                assert!(groups_ok(w, h, &sol));
+                assert_eq!(count(w, h, &sol, &shown, 2), 1, "{w}x{h} seed {seed}");
+                let local = prune_local(w, h, &sol, &mut Rng::new(seed));
+                hidden += local.iter().filter(|&&s| !s).count();
+                assert_eq!(count(w, h, &sol, &local, 2), 1, "local {w}x{h} seed {seed}");
+            }
+        }
+        assert!(hidden > 150, "{hidden}");
+    }
+
+    /// Above the limits of `unique=off`, proved by the solver of the whole board.
+    #[test]
+    fn large_unique_boards_are_proved() {
+        for (w, h) in [(21, 20), (40, 30), (3, 200), (100, 70)] {
+            for seed in 0..2 {
+                let d = generate("fillomino", &format!("w={w},h={h},unique=on"), &format!("l{seed}")).unwrap();
+                let (_, _, sol, shown) = parse(&d);
+                let given: Vec<u8> = sol.iter().zip(&shown).map(|(&v, &g)| if g { v } else { 0 }).collect();
+                assert!(unique(w, h, &given, false, &mut Work::new(w * h)), "{w}x{h} seed {seed}");
+                let hidden = shown.iter().filter(|&&s| !s).count();
+                assert!(3 * hidden > w * h, "{w}x{h}: {hidden} hidden");
+            }
+        }
     }
 
     #[test]
