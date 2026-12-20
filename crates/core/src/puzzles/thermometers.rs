@@ -12,8 +12,13 @@
 //! 3. Up to [`PROOF_LIMIT`] cells, make the solution unique: deduce line by
 //!    line, and re-roll the levels of thermometers that stay open (keeping a
 //!    change when it leaves fewer cells open) until deduction, helped by a
-//!    small search at the end, finds exactly one answer. Larger boards accept
-//!    any answer that matches the counts.
+//!    small search at the end, finds exactly one answer. Without `unique`,
+//!    larger boards accept any answer that matches the counts.
+//! 4. With `unique`, a larger board (or a smaller one on which step 3 fails)
+//!    gets its levels from [`Solver::pin`]: the lines are taken in a random
+//!    order, and each is given as its count the fewest or the most cells it
+//!    can still hold, which decides all of it. Deduction can follow the same
+//!    steps, and is run from the counts alone as the proof.
 
 use crate::{
     Act, Button, Canvas, Game, Input, PALETTE, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme, View,
@@ -32,10 +37,11 @@ const MAX_LEN: usize = 7;
 const M: f32 = 1.0;
 const NONE: u32 = u32::MAX;
 
-static SPEC: [ParamSpec; 3] = [
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", MIN_SIDE as i64, MAX_SIDE as i64, 6),
     ParamSpec::int("h", "Height", MIN_SIDE as i64, MAX_SIDE as i64, 6),
     ParamSpec::choice("bent", "Bent", &["off", "on"], 0),
+    ParamSpec::choice("unique", "Unique solution", &["off", "on"], 0).added(),
 ];
 
 impl Puzzle for Thermometers {
@@ -51,22 +57,24 @@ impl Puzzle for Thermometers {
     fn help(&self) -> &'static str {
         "Mercury fills a thermometer from its round bulb without gaps. Click a cell to fill up to it; click the \
          end of the mercury to take one cell back. Right-click a cell to mark it and the rest of the tube as \
-         surely empty (dots), and again to remove the mark. Dragging repeats either action. Boards of up to 625 \
-         cells have exactly one answer; on larger ones any filling that matches the numbers wins."
+         surely empty (dots), and again to remove the mark. Dragging repeats either action. Any filling that \
+         matches the numbers wins. With unique solution on there is exactly one such filling, at every size; \
+         boards of more than 625 cells can then be solved by looking for rows and columns that must hold as \
+         few or as many cells as they still can."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("4×4", "w=4,h=4,bent=off"),
-            ("6×6", "w=6,h=6,bent=off"),
-            ("8×8", "w=8,h=8,bent=off"),
-            ("6×6 bent", "w=6,h=6,bent=on"),
-            ("10×10 bent", "w=10,h=10,bent=on"),
-            ("20×15", "w=20,h=15,bent=off"),
-            ("100×70", "w=100,h=70,bent=off"),
-            ("1000×700", "w=1000,h=700,bent=off"),
+            ("4×4", "w=4,h=4,bent=off,unique=on"),
+            ("6×6", "w=6,h=6,bent=off,unique=on"),
+            ("8×8", "w=8,h=8,bent=off,unique=on"),
+            ("6×6 bent", "w=6,h=6,bent=on,unique=on"),
+            ("10×10 bent", "w=10,h=10,bent=on,unique=on"),
+            ("20×15", "w=20,h=15,bent=off,unique=on"),
+            ("100×70", "w=100,h=70,bent=off,unique=on"),
+            ("1000×700", "w=1000,h=700,bent=off,unique=on"),
         ]
     }
 
@@ -76,7 +84,7 @@ impl Puzzle for Thermometers {
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, bent) = (p.usize("w"), p.usize("h"), p.get("bent") == 1);
-        let (tubes, levels) = make(w, h, bent, rng);
+        let (tubes, levels) = make(w, h, bent, p.get("unique") == 1, rng);
         let mut out = Writer::new();
         out.var(w as u64);
         out.var(h as u64);
@@ -395,54 +403,111 @@ impl Solver {
     }
 
     /// Apply the line rule until nothing changes. False on a contradiction.
-    ///
-    /// The other thermometers of a line give at least their `lo` and at most
-    /// their `hi` cells, which bounds what each one may and must contribute.
     fn propagate(&mut self) -> bool {
         while let Some(l) = self.queue.pop() {
-            let l = l as usize;
-            self.queued[l] = false;
-            let range = self.line_start[l] as usize..self.line_start[l + 1] as usize;
-            let (mut min, mut max) = (0u32, 0u32);
-            for p in &self.parts[range.clone()] {
-                let at = &self.pos[p.from as usize..p.to as usize];
-                let t = p.tube as usize;
-                min += at.partition_point(|&q| q < self.lo[t]) as u32;
-                max += at.partition_point(|&q| q < self.hi[t]) as u32;
-            }
-            let need = self.need[l];
-            if min > need || max < need {
+            self.queued[l as usize] = false;
+            if !self.line(l as usize) {
                 for &q in &self.queue {
                     self.queued[q as usize] = false;
                 }
                 self.queue.clear();
                 return false;
             }
-            for k in range {
-                let p = &self.parts[k];
-                let (t, from, to) = (p.tube as usize, p.from as usize, p.to as usize);
-                let (lo, hi) = (self.lo[t], self.hi[t]);
-                let at = &self.pos[from..to];
-                let a = at.partition_point(|&q| q < lo) as u32;
-                let b = at.partition_point(|&q| q < hi) as u32;
-                if a == b {
-                    continue;
-                }
-                let most = need - (min - a);
-                let least = need.saturating_sub(max - b);
-                let new_hi = if b > most { at[most as usize] } else { hi };
-                let new_lo = if a < least { at[least as usize - 1] + 1 } else { lo };
-                if new_lo > new_hi {
-                    return false;
-                }
-                if (new_lo, new_hi) != (lo, hi) {
-                    min += at.partition_point(|&q| q < new_lo) as u32 - a;
-                    max -= b - at.partition_point(|&q| q < new_hi) as u32;
-                    self.narrow(t, new_lo, new_hi);
-                }
+        }
+        true
+    }
+
+    /// The line rule on line `l`. False on a contradiction.
+    ///
+    /// The other thermometers of a line give at least their `lo` and at most
+    /// their `hi` cells, which bounds what each one may and must contribute.
+    fn line(&mut self, l: usize) -> bool {
+        let range = self.line_start[l] as usize..self.line_start[l + 1] as usize;
+        let (mut min, mut max) = (0u32, 0u32);
+        for p in &self.parts[range.clone()] {
+            let at = &self.pos[p.from as usize..p.to as usize];
+            let t = p.tube as usize;
+            min += at.partition_point(|&q| q < self.lo[t]) as u32;
+            max += at.partition_point(|&q| q < self.hi[t]) as u32;
+        }
+        let need = self.need[l];
+        if min > need || max < need {
+            return false;
+        }
+        for k in range {
+            let p = &self.parts[k];
+            let (t, from, to) = (p.tube as usize, p.from as usize, p.to as usize);
+            let (lo, hi) = (self.lo[t], self.hi[t]);
+            let at = &self.pos[from..to];
+            let a = at.partition_point(|&q| q < lo) as u32;
+            let b = at.partition_point(|&q| q < hi) as u32;
+            if a == b {
+                continue;
+            }
+            let most = need - (min - a);
+            let least = need.saturating_sub(max - b);
+            let new_hi = if b > most { at[most as usize] } else { hi };
+            let new_lo = if a < least { at[least as usize - 1] + 1 } else { lo };
+            if new_lo > new_hi {
+                return false;
+            }
+            if (new_lo, new_hi) != (lo, hi) {
+                min += at.partition_point(|&q| q < new_lo) as u32 - a;
+                max -= b - at.partition_point(|&q| q < new_hi) as u32;
+                self.narrow(t, new_lo, new_hi);
             }
         }
         true
+    }
+
+    /// Choose counts, and with them levels, that deduction can find again:
+    /// each line in turn, in a random order, is given the fewest or the most
+    /// cells it can still hold. Either decides all its cells, so later lines
+    /// do not change it, and after the last row every level is decided. A
+    /// count of nothing or of the whole line is passed over where the other
+    /// choice is neither. Returns the counts and the order of the lines; the
+    /// levels are in `lo`.
+    fn pin(&mut self, w: usize, h: usize, rng: &mut Rng) -> (Vec<u32>, Vec<u32>) {
+        let mut order: Vec<u32> = (0..(h + w) as u32).collect();
+        rng.shuffle(&mut order);
+        self.lo.fill(0);
+        self.hi.copy_from_slice(&self.size);
+        let mut need = vec![0; h + w];
+        for &l in &order {
+            let l = l as usize;
+            let range = self.line_start[l] as usize..self.line_start[l + 1] as usize;
+            let (mut min, mut max) = (0, 0);
+            for p in &self.parts[range.clone()] {
+                let at = &self.pos[p.from as usize..p.to as usize];
+                let t = p.tube as usize;
+                min += at.partition_point(|&q| q < self.lo[t]) as u32;
+                max += at.partition_point(|&q| q < self.hi[t]) as u32;
+            }
+            let len = if l < h { w } else { h } as u32;
+            let most = if min == 0 && max < len {
+                true
+            } else if max == len && min > 0 {
+                false
+            } else {
+                rng.below(2) == 0
+            };
+            need[l] = if most { max } else { min };
+            for p in &self.parts[range] {
+                let at = &self.pos[p.from as usize..p.to as usize];
+                let t = p.tube as usize;
+                let a = at.partition_point(|&q| q < self.lo[t]);
+                let b = at.partition_point(|&q| q < self.hi[t]);
+                if a == b {
+                    continue;
+                }
+                if most {
+                    self.lo[t] = at[b - 1] + 1;
+                } else {
+                    self.hi[t] = at[a];
+                }
+            }
+        }
+        (need, order)
     }
 
     /// Levels still in doubt, summed over all thermometers.
@@ -535,19 +600,42 @@ fn settle(w: usize, h: usize, tubes: &Tubes, levels: &mut [u32], rng: &mut Rng) 
     false
 }
 
-/// A layout and its solution levels.
-fn make(w: usize, h: usize, bent: bool, rng: &mut Rng) -> (Tubes, Vec<u32>) {
+/// A layout and its solution levels. With `unique` they are the only levels
+/// matching their counts, at any size.
+fn make(w: usize, h: usize, bent: bool, unique: bool, rng: &mut Rng) -> (Tubes, Vec<u32>) {
     const LAYOUTS: usize = 60;
     let mut tries = 0;
     loop {
+        // With `unique`, what did not settle in all the layouts is pinned.
+        if unique && (w * h > PROOF_LIMIT || tries >= LAYOUTS) {
+            return make_pinned(w, h, bent, rng);
+        }
         let tubes = cover(w, h, bent, rng);
         let mut levels: Vec<u32> = (0..tubes.len()).map(|t| roll(tubes.size(t), rng)).collect();
         tries += 1;
         // Should no layout settle, the last one is used as it is: any answer
         // that matches the counts wins.
-        let done = w * h > PROOF_LIMIT || settle(w, h, &tubes, &mut levels, rng) || tries == LAYOUTS;
+        let done = w * h > PROOF_LIMIT || settle(w, h, &tubes, &mut levels, rng) || (!unique && tries == LAYOUTS);
         // An all-empty answer would start solved.
         if done && levels.iter().any(|&l| l > 0) {
+            return (tubes, levels);
+        }
+    }
+}
+
+/// A layout with levels from [`Solver::pin`], proved by deduction alone.
+fn make_pinned(w: usize, h: usize, bent: bool, rng: &mut Rng) -> (Tubes, Vec<u32>) {
+    loop {
+        let tubes = cover(w, h, bent, rng);
+        let mut s = Solver::new(w, h, &tubes);
+        let (need, order) = s.pin(w, h, rng);
+        let levels = s.lo.clone();
+        debug_assert_eq!(need, counts(w, h, &tubes, &levels));
+        // The proof: from the counts alone, one pass of the line rule over the
+        // lines in that order decides every level. It only ever narrows by
+        // what the counts force, so nothing else matches them.
+        s.reset(need);
+        if order.iter().all(|&l| s.line(l as usize)) && s.open() == 0 && levels.iter().any(|&l| l > 0) {
             return (tubes, levels);
         }
     }
@@ -973,6 +1061,61 @@ mod tests {
                 let (_, w, h, tubes, sol) = board(params, &seed.to_string());
                 assert_eq!(brute(w, h, &tubes, &counts(w, h, &tubes, &sol)), 1, "{params} seed {seed}");
             }
+        }
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        for params in ["w=3,h=3", "w=4,h=4", "w=5,h=5", "w=6,h=5", "w=3,h=10", "w=10,h=3"] {
+            for bent in ["off", "on"] {
+                for seed in 0..40 {
+                    let (_, w, h, tubes, sol) = board(&format!("{params},bent={bent},unique=on"), &seed.to_string());
+                    assert_eq!(brute(w, h, &tubes, &counts(w, h, &tubes, &sol)), 1, "{params} {bent} seed {seed}");
+                    // The path that large boards take, on the same small size.
+                    let (tubes, sol) = make_pinned(w, h, bent == "on", &mut Rng::new(1000 + seed));
+                    assert_eq!(brute(w, h, &tubes, &counts(w, h, &tubes, &sol)), 1, "pinned {params} seed {seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_unique_boards_are_proven() {
+        for params in ["w=26,h=25,bent=off", "w=100,h=70,bent=on", "w=80,h=40,bent=off", "w=200,h=150,bent=off"] {
+            for seed in 0..3 {
+                let (_, w, h, tubes, sol) = board(&format!("{params},unique=on"), &seed.to_string());
+                let need = counts(w, h, &tubes, &sol);
+                // Counts of nothing or of a whole line are the exception.
+                let whole = (0..h + w).filter(|&l| need[l] == 0 || need[l] as usize == if l < h { w } else { h });
+                assert!(whole.count() * 5 < h + w, "{params} seed {seed}");
+                let mut s = Solver::new(w, h, &tubes);
+                s.reset(need);
+                assert!(s.propagate() && s.open() == 0, "{params} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_board_without_unique_is_what_it_was() {
+        for (params, seed, before) in [
+            ("w=4,h=4,bent=off", "a", 0x7b04a0e80609d4a7_u64),
+            ("w=4,h=4,bent=off", "b", 0xe8314ac990c7bbd4),
+            ("w=6,h=6,bent=on", "a", 0x85114ec60ec02eb4),
+            ("w=6,h=6,bent=on", "7", 0x43422c1e62504059),
+            ("w=10,h=10,bent=on", "b", 0x44df3cddd5a6eb77),
+            ("w=20,h=15,bent=off", "7", 0xd879ab5ffbfd9176),
+            ("w=25,h=25,bent=on", "a", 0x157eb689f35d9643),
+            ("w=25,h=25,bent=on", "b", 0xcadd39399708dc0b),
+            ("w=26,h=25,bent=off", "a", 0x5a56e6788caed683),
+            ("w=26,h=25,bent=off", "7", 0xf45574d2fa6ee889),
+            ("w=100,h=70,bent=off", "b", 0x15dd2dfa220a9a24),
+        ] {
+            let hash = |params: &str| {
+                let d = generate("thermometers", params, seed).unwrap();
+                d.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+            };
+            assert_eq!(hash(params), before, "{params} {seed}");
+            assert_eq!(hash(&format!("{params},unique=off")), before, "{params} {seed}");
         }
     }
 
