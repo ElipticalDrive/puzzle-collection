@@ -13,6 +13,14 @@
 //! none works the last board is kept with all its numbers and any valid
 //! arrangement wins (the description's flag says so). Above the limit all
 //! numbers are kept and any valid arrangement wins.
+//!
+//! With `unique` on, every size is proved ([`unique_board`]). Walls are added
+//! where the solver is stuck with every number shown, until it finishes; then
+//! numbers are hidden that the cells around them do not need, and the board is
+//! solved from nothing once more, revealing numbers only where it is stuck and
+//! going on from where it stood.
+
+use std::borrow::Cow;
 
 use crate::draw::tint;
 use crate::game::cell_at;
@@ -33,10 +41,22 @@ const WORK_CAP: u64 = 80_000_000;
 /// long thin boards get near it.
 const ATTEMPT_WORK: u64 = 10_000_000_000;
 
-static SPEC: [ParamSpec; 3] = [
+/// How far apart (in either direction) the walls added, and the numbers
+/// revealed, in one go are.
+const WALL_GAP: usize = 3;
+const NUMBER_GAP: usize = 3;
+/// How far from a wall the cells are that are worked out again without its
+/// number.
+const REACH: usize = 3;
+const BLOCK: usize = 16;
+
+static OFF_ON: [&str; 2] = ["off", "on"];
+
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7),
     ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7),
     ParamSpec::int("black", "Black cells %", 10, 40, 20),
+    ParamSpec::choice("unique", "Unique solution", &OFF_ON, 0).added(),
 ];
 
 /// Cell kinds: 0 white, 1 black without number, 2..=6 black with number kind-2.
@@ -60,26 +80,32 @@ impl Puzzle for Akari {
          and a numbered black cell needs exactly that many lamps among its four neighbours. \
          Its number dims when it has them; with too many the cell turns red, and it gets a red frame when the \
          sides still open (unlit, no dot) are too few. A dark cell that nothing can light any more turns pale red. \
-         Up to about 2500 cells the solution is unique and can be deduced (not always on very narrow boards); larger boards keep every number \
-         and any valid arrangement wins."
+         With Unique solution on there is exactly one solution at every size, and it can be deduced; walls are \
+         added where the deductions would stall, and only the numbers they need are shown. With it off, boards up \
+         to about 2500 cells usually have one solution; where that is not proved, and on all larger boards, any \
+         valid arrangement wins (the status line says so)."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("7x7", "w=7,h=7,black=20"),
-            ("10x10", "w=10,h=10,black=20"),
-            ("14x14", "w=14,h=14,black=20"),
-            ("25x25", "w=25,h=25,black=20"),
-            ("40x30", "w=40,h=30,black=20"),
-            ("Huge, 200x140", "w=200,h=140,black=20"),
-            ("Enormous, 1000x700", "w=1000,h=700,black=20"),
+            ("7x7", "w=7,h=7,black=20,unique=on"),
+            ("10x10", "w=10,h=10,black=20,unique=on"),
+            ("14x14", "w=14,h=14,black=20,unique=on"),
+            ("25x25", "w=25,h=25,black=20,unique=on"),
+            ("40x30", "w=40,h=30,black=20,unique=on"),
+            ("Huge, 200x140", "w=200,h=140,black=20,unique=on"),
+            ("Enormous, 1000x700", "w=1000,h=700,black=20,unique=on"),
         ]
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, pct) = (p.usize("w"), p.usize("h"), p.usize("black"));
+        if p.get("unique") == 1 {
+            let (kind, lamp) = unique_board(w, h, pct, rng);
+            return Ok(encode(w, h, true, &kind, &lamp));
+        }
         if w * h > SOLVE_LIMIT {
             let (kind, lamp) = make_board(w, h, pct, rng);
             return Ok(encode(w, h, false, &kind, &lamp));
@@ -275,7 +301,8 @@ fn cross(w: usize, e: [u16; 4], p: usize) -> impl Iterator<Item = usize> {
 struct Solver<'a> {
     w: usize,
     h: usize,
-    kind: &'a [u8],
+    /// Owned once a number is revealed during the deductions.
+    kind: Cow<'a, [u8]>,
     st: Vec<u8>,
     /// Non-empty cells that could light each white cell (itself included).
     cnt: Vec<u16>,
@@ -286,6 +313,12 @@ struct Solver<'a> {
     unknown: usize,
     changed: bool,
     work: u64,
+    /// Every cell decided, in order; the first `seen` have been followed up.
+    log: Vec<u32>,
+    seen: usize,
+    /// Cells whose probe may have a new outcome, each once (`queued`).
+    todo: Vec<u32>,
+    queued: Vec<bool>,
 }
 
 impl<'a> Solver<'a> {
@@ -305,7 +338,7 @@ impl<'a> Solver<'a> {
         Solver {
             w,
             h,
-            kind,
+            kind: Cow::Borrowed(kind),
             st: vec![0; n],
             cnt,
             lit: vec![false; n],
@@ -315,6 +348,10 @@ impl<'a> Solver<'a> {
             unknown,
             changed: false,
             work: 0,
+            log: Vec::new(),
+            seen: 0,
+            todo: Vec::new(),
+            queued: Vec::new(),
         }
     }
 
@@ -327,6 +364,7 @@ impl<'a> Solver<'a> {
         self.st[p] = 2;
         self.unknown -= 1;
         self.changed = true;
+        self.log.push(p as u32);
         for q in cross(self.w, self.ext[p], p) {
             self.cnt[q] -= 1;
         }
@@ -343,6 +381,7 @@ impl<'a> Solver<'a> {
         self.st[p] = 1;
         self.unknown -= 1;
         self.changed = true;
+        self.log.push(p as u32);
         for q in cross(self.w, self.ext[p], p) {
             self.lit[q] = true;
             if q != p && (self.st[q] == 1 || !self.set_empty(q)) {
@@ -492,6 +531,305 @@ impl<'a> Solver<'a> {
             }
         }
     }
+}
+
+// The same deductions, following only what changed. Each returns false on a
+// contradiction, which a board with a solution never gives.
+impl Solver<'_> {
+    /// A cell that only one cell can still light gets its lamp.
+    fn check_cell(&mut self, q: usize) -> bool {
+        if self.kind[q] != WHITE || self.lit[q] {
+            return true;
+        }
+        match self.cnt[q] {
+            0 => false,
+            1 => {
+                let s = cross(self.w, self.ext[q], q).find(|&s| self.st[s] != 2).expect("one candidate");
+                self.set_lamp(s)
+            }
+            _ => true,
+        }
+    }
+
+    /// A number that is met, or needs every side left, decides its sides.
+    fn check_wall(&mut self, b: usize) -> bool {
+        if self.kind[b] < 2 {
+            return true;
+        }
+        let need = (self.kind[b] - 2) as usize;
+        let (l, u) = self.around(b);
+        if l > need || l + u < need {
+            return false;
+        }
+        if u > 0 && (l == need || l + u == need) {
+            let lamps = l != need;
+            for j in neighbours(self.w, self.h, b) {
+                if self.kind[j] == WHITE && self.st[j] == 0 {
+                    let ok = if lamps { self.set_lamp(j) } else { self.set_empty(j) };
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Probe again every unknown cell that sees `c`.
+    fn look_again(&mut self, c: usize) {
+        for p in cross(self.w, self.ext[c], c) {
+            if self.st[p] == 0 && !self.queued[p] {
+                self.queued[p] = true;
+                self.todo.push(p as u32);
+            }
+        }
+    }
+
+    /// Probes read the numbers beside the cells a lamp would empty.
+    fn look_around_wall(&mut self, b: usize) {
+        if self.kind[b] < 2 {
+            return;
+        }
+        for j in neighbours(self.w, self.h, b) {
+            if self.kind[j] == WHITE {
+                self.look_again(j);
+            }
+        }
+    }
+
+    /// Follow up every cell decided since the last call.
+    fn drain(&mut self) -> bool {
+        while self.seen < self.log.len() {
+            let p = self.log[self.seen] as usize;
+            self.seen += 1;
+            for b in neighbours(self.w, self.h, p) {
+                if !self.check_wall(b) {
+                    return false;
+                }
+                self.look_around_wall(b);
+            }
+            if self.st[p] != 2 {
+                continue;
+            }
+            for q in cross(self.w, self.ext[p], p) {
+                if !self.check_cell(q) {
+                    return false;
+                }
+                // A lamp can take away at most two of the cells that could
+                // light a cell it does not see.
+                if self.lit[q] || self.cnt[q] > 2 {
+                    continue;
+                }
+                for c in cross(self.w, self.ext[q], q) {
+                    if self.st[c] != 2 {
+                        self.look_again(c);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Deduce as far as possible.
+    fn push_on(&mut self) -> bool {
+        loop {
+            if !self.drain() {
+                return false;
+            }
+            let Some(p) = self.todo.pop() else { return true };
+            let p = p as usize;
+            self.queued[p] = false;
+            if self.st[p] == 0 && self.probe_fails(p) && !self.set_empty(p) {
+                return false;
+            }
+        }
+    }
+
+    /// Start on a fresh board.
+    fn begin(&mut self) {
+        let n = self.w * self.h;
+        self.queued = vec![false; n];
+        for i in (0..n).rev() {
+            if self.kind[i] == WHITE {
+                self.queued[i] = true;
+                self.todo.push(i as u32);
+            }
+        }
+        let ok = (0..n).all(|i| self.check_cell(i) && self.check_wall(i)) && self.push_on();
+        debug_assert!(ok, "a board with a solution contradicted itself");
+    }
+
+    fn open(&self) -> Vec<u32> {
+        (0..self.st.len() as u32).filter(|&i| self.kind[i as usize] == WHITE && self.st[i as usize] == 0).collect()
+    }
+}
+
+// Taking numbers back, a few cells at a time.
+impl Solver<'_> {
+    /// With every cell decided: hide the number of wall `b`, forget the cells
+    /// `near` it and see whether the rest still settles them. If not, both are
+    /// put back.
+    fn try_hiding(&mut self, b: usize, near: &[usize]) {
+        let number = self.kind[b];
+        let was: Vec<u8> = near.iter().map(|&c| self.st[c]).collect();
+        self.kind.to_mut()[b] = PLAIN;
+        let after = self.again(near, &was);
+        if after == 0 {
+            return;
+        }
+        // Earlier numbers were hidden as if the rest were known, so a cell
+        // here may be open with this one too.
+        self.kind.to_mut()[b] = number;
+        if after <= self.again(near, &was) {
+            self.kind.to_mut()[b] = PLAIN;
+        }
+    }
+
+    /// Forget the cells `near` and deduce them again; how many stay unknown.
+    /// They are put back afterwards.
+    fn again(&mut self, near: &[usize], was: &[u8]) -> usize {
+        for &c in near {
+            if self.st[c] == 2 {
+                for q in cross(self.w, self.ext[c], c) {
+                    self.cnt[q] += 1;
+                }
+            }
+            self.st[c] = 0;
+            self.unknown += 1;
+        }
+        let mut ok = true;
+        for (&c, &v) in near.iter().zip(was) {
+            if v == 1 {
+                for q in cross(self.w, self.ext[c], c) {
+                    self.lit[q] = cross(self.w, self.ext[q], q).any(|l| self.st[l] == 1);
+                }
+            }
+        }
+        for &c in near {
+            self.queued[c] = true;
+            self.todo.push(c as u32);
+        }
+        // Only a cell that a forgotten lamp lit can want for something new.
+        for (&c, &v) in near.iter().zip(was) {
+            if v == 1 {
+                for q in cross(self.w, self.ext[c], c) {
+                    ok &= self.check_cell(q);
+                }
+            }
+        }
+        for &c in near {
+            for n in neighbours(self.w, self.h, c) {
+                ok &= self.check_wall(n);
+            }
+        }
+        ok &= self.push_on();
+        debug_assert!(ok);
+        let left = self.unknown;
+        for v in [2, 1] {
+            for (&c, _) in near.iter().zip(was).filter(|&(_, &was)| was == v) {
+                let ok = if v == 2 { self.set_empty(c) } else { self.set_lamp(c) };
+                debug_assert!(ok);
+            }
+        }
+        self.log.clear();
+        self.seen = 0;
+        left
+    }
+
+    /// Hide, in random order, every number that the cells around it, with all
+    /// further away taken as known, do not need. That can go in a circle, so
+    /// the result still has to be solved from nothing.
+    fn thin(&mut self, rng: &mut Rng) {
+        let (w, h) = (self.w, self.h);
+        self.log.clear();
+        self.seen = 0;
+        let mut walls: Vec<u32> = (0..(w * h) as u32).filter(|&i| self.kind[i as usize] > PLAIN).collect();
+        rng.shuffle(&mut walls);
+        // Block by block, which is kinder to the memory cache.
+        walls.sort_by_key(|&i| (i as usize / w / BLOCK, i as usize % w / BLOCK));
+        let mut near = Vec::new();
+        for b in walls {
+            let b = b as usize;
+            let (x, y) = (b % w, b / w);
+            near.clear();
+            for yy in y.saturating_sub(REACH)..(y + REACH + 1).min(h) {
+                let row = yy * w + x.saturating_sub(REACH)..yy * w + (x + REACH + 1).min(w);
+                near.extend(row.filter(|&i| self.kind[i] == WHITE));
+            }
+            self.try_hiding(b, &near);
+        }
+    }
+}
+
+/// `cells` in random order, without those within `gap` of one already kept.
+fn spread(w: usize, h: usize, mut cells: Vec<u32>, gap: usize, rng: &mut Rng) -> Vec<usize> {
+    rng.shuffle(&mut cells);
+    let mut taken = vec![false; w * h];
+    let mut out = Vec::new();
+    for i in cells.into_iter().map(|i| i as usize) {
+        if taken[i] {
+            continue;
+        }
+        out.push(i);
+        let (x, y) = (i % w, i / w);
+        for yy in y.saturating_sub(gap)..(y + gap + 1).min(h) {
+            taken[yy * w + x.saturating_sub(gap)..yy * w + (x + gap + 1).min(w)].fill(true);
+        }
+    }
+    out
+}
+
+/// A board with exactly one solution, and the solution.
+fn unique_board(w: usize, h: usize, pct: usize, rng: &mut Rng) -> (Vec<u8>, Vec<bool>) {
+    let (mut kind, mut lamp) = make_board(w, h, pct, rng);
+    // With every number shown, wall off cells without a lamp where the
+    // deductions stall. Each round adds a wall, so this ends.
+    let numbers = loop {
+        let mut s = Solver::new(w, h, &kind);
+        s.begin();
+        if s.unknown == 0 {
+            s.thin(rng);
+            break s.kind.into_owned();
+        }
+        let mut open = s.open();
+        open.retain(|&i| !lamp[i as usize]);
+        assert!(!open.is_empty(), "only lamps left undecided");
+        for i in spread(w, h, open, WALL_GAP, rng) {
+            kind[i] = PLAIN;
+        }
+        complete(w, h, &mut kind, &mut lamp, rng);
+    };
+    (reveal(w, h, &kind, numbers, rng), lamp)
+}
+
+/// Starting from the numbers `shown`, reveal those of `full` only beside cells
+/// the deductions leave undecided; the result is solved by them.
+fn reveal(w: usize, h: usize, full: &[u8], shown: Vec<u8>, rng: &mut Rng) -> Vec<u8> {
+    let mut s = Solver::new(w, h, &shown);
+    s.begin();
+    // What was deduced stays true with more numbers, so the deductions go on.
+    let mut open = s.open();
+    while !open.is_empty() {
+        let mut beside: Vec<u32> = open
+            .iter()
+            .flat_map(|&i| neighbours(w, h, i as usize))
+            .filter(|&b| s.kind[b] == PLAIN && full[b] > PLAIN)
+            .map(|b| b as u32)
+            .collect();
+        beside.sort_unstable();
+        beside.dedup();
+        assert!(!beside.is_empty(), "every number is shown and cells are left");
+        for b in spread(w, h, beside, NUMBER_GAP, rng) {
+            s.kind.to_mut()[b] = full[b];
+            s.look_around_wall(b);
+            let ok = s.check_wall(b) && s.drain();
+            debug_assert!(ok);
+        }
+        let ok = s.push_on();
+        debug_assert!(ok);
+        open.retain(|&i| s.st[i as usize] == 0);
+    }
+    s.kind.into_owned()
 }
 
 // ------------------------------------------------------------------ game
@@ -1226,5 +1564,147 @@ mod tests {
         println!("1000x700 generated in {:?}", start.elapsed());
         assert!(!flag);
         assert!(kind.iter().filter(|&&k| k > PLAIN).count() > 0 && lamp.iter().any(|&l| l));
+    }
+
+    fn make_unique(w: usize, h: usize, pct: usize, seed: u64) -> Parsed {
+        let p = Params::parse(&SPEC, &format!("w={w},h={h},black={pct},unique=on")).unwrap();
+        parse(&Akari.generate(&p, &mut Rng::new(seed)).unwrap()).unwrap()
+    }
+
+    /// Solutions, up to two: cell by cell, lamp or not, giving up a branch as
+    /// soon as two lamps see each other, a number cannot be met or a cell can
+    /// no longer be lit. Knows nothing of the solver.
+    fn count(w: usize, h: usize, kind: &[u8]) -> usize {
+        let runs: Vec<Vec<usize>> = (0..w * h)
+            .map(|i| {
+                let mut run = vec![i];
+                for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                    let (mut x, mut y) = ((i % w) as isize + dx, (i / w) as isize + dy);
+                    while kind[i] == WHITE && x >= 0 && y >= 0 && x < w as isize && y < h as isize {
+                        let j = y as usize * w + x as usize;
+                        if kind[j] != WHITE {
+                            break;
+                        }
+                        run.push(j);
+                        (x, y) = (x + dx, y + dy);
+                    }
+                }
+                run
+            })
+            .collect();
+        fn go(w: usize, h: usize, kind: &[u8], runs: &[Vec<usize>], lamp: &mut Vec<Option<bool>>) -> usize {
+            let at = lamp.len();
+            let fine = (0..w * h).all(|i| match kind[i] {
+                WHITE => runs[i].iter().any(|&j| lamp.get(j) != Some(&Some(false))),
+                PLAIN => true,
+                k => {
+                    let (need, mut has, mut may) = ((k - 2) as usize, 0, 0);
+                    for j in neighbours(w, h, i).filter(|&j| kind[j] == WHITE) {
+                        match lamp.get(j) {
+                            Some(&Some(true)) => has += 1,
+                            None => may += 1,
+                            _ => {}
+                        }
+                    }
+                    has <= need && need <= has + may
+                }
+            });
+            if !fine {
+                return 0;
+            }
+            if at == w * h {
+                return 1;
+            }
+            let mut found = 0;
+            let free = kind[at] == WHITE && runs[at].iter().all(|&j| lamp.get(j) != Some(&Some(true)));
+            for v in [false, true] {
+                if found < 2 && (!v || free) {
+                    lamp.push((kind[at] == WHITE).then_some(v));
+                    found += go(w, h, kind, runs, lamp);
+                    lamp.pop();
+                }
+            }
+            found
+        }
+        go(w, h, kind, &runs, &mut Vec::new())
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        for (w, h) in [(3, 3), (4, 4), (5, 4), (5, 5), (6, 5), (3, 10), (10, 3)] {
+            for pct in [10, 20, 40] {
+                for seed in 0..25 {
+                    let (w, h, flag, kind, lamp) = make_unique(w, h, pct, seed);
+                    assert!(flag && valid(w, h, &kind, &lamp));
+                    assert_eq!(count(w, h, &kind), 1, "{w}x{h} {pct}% seed {seed}");
+                }
+            }
+        }
+        // The counter does find a second solution.
+        assert_eq!(count(3, 3, &[WHITE; 9]), 2);
+    }
+
+    #[test]
+    fn a_large_unique_board_is_proved() {
+        for (w, h, pct) in [(60, 60, 20), (100, 70, 10), (80, 80, 40), (3, 1000, 10), (200, 140, 20)] {
+            let (w, h, flag, kind, lamp) = make_unique(w, h, pct, 1);
+            assert!(flag && valid(w, h, &kind, &lamp));
+            let mut s = Solver::new(w, h, &kind);
+            assert!(s.solve(), "{w}x{h} {pct}% is not proved");
+            assert!((0..w * h).all(|i| kind[i] != WHITE || (s.st[i] == 1) == lamp[i]));
+        }
+    }
+
+    #[test]
+    fn off_is_what_it_was() {
+        #[rustfmt::skip]
+        let before: [(usize, usize, usize, [u32; 3]); 8] = [
+            (3, 3, 20, [0x10e1e80c, 0xee486ae1, 0x10e1e80c]),
+            (7, 7, 20, [0xa022fe9e, 0xa2b153ba, 0x16836452]),
+            (14, 14, 30, [0x26466ac9, 0x258679ce, 0x4e32450c]),
+            (40, 30, 10, [0x35772eaa, 0x216cfb7a, 0x06d57f7a]),
+            (50, 50, 20, [0x4f0269d7, 0x3c12ecbb, 0x849083ed]),
+            (51, 50, 20, [0x1603594c, 0xebdbe893, 0xe55d25b2]),
+            (200, 140, 20, [0x47d6eabf, 0xf7bc8124, 0x515b5cf4]),
+            (3, 900, 40, [0xb4cba9bb, 0x36db6dba, 0xc0136c2a]),
+        ];
+        for (w, h, pct, hashes) in before {
+            for (seed, was) in hashes.into_iter().enumerate() {
+                for extra in ["", ",unique=off"] {
+                    let p = Params::parse(&SPEC, &format!("w={w},h={h},black={pct}{extra}")).unwrap();
+                    let d = Akari.generate(&p, &mut Rng::new(seed as u64)).unwrap();
+                    let now = d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+                    assert_eq!(now, was, "{w}x{h} {pct}% seed {seed}{extra}");
+                }
+            }
+        }
+    }
+
+    /// Run with `--release -- --ignored --nocapture unique_shares`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn unique_shares() {
+        for (w, h) in [(7, 7), (25, 25), (200, 140), (1000, 700), (2000, 2000)] {
+            for pct in [10, 20, 40] {
+                if w == 2000 && pct != 10 {
+                    continue;
+                }
+                for unique in ["off", "on"] {
+                    let p = Params::parse(&SPEC, &format!("w={w},h={h},black={pct},unique={unique}")).unwrap();
+                    let start = std::time::Instant::now();
+                    let d = Akari.generate(&p, &mut Rng::new(3)).unwrap();
+                    let t = start.elapsed();
+                    let (_, _, _, kind, _) = parse(&d).unwrap();
+                    let walls = kind.iter().filter(|&&k| k != WHITE).count();
+                    let shown = kind.iter().filter(|&&k| k > PLAIN).count();
+                    let share = |a: usize, b: usize| 100.0 * a as f64 / b as f64;
+                    println!(
+                        "{w}x{h} {pct}% {unique}: {t:?}, walls {:.1}%, numbered {:.1}% of walls",
+                        share(walls, w * h),
+                        share(shown, walls)
+                    );
+                }
+            }
+        }
     }
 }
