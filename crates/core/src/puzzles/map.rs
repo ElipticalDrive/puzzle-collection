@@ -47,6 +47,7 @@ use crate::{
 };
 use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::ops::Range;
 
 pub struct Map;
 
@@ -113,6 +114,8 @@ impl Puzzle for Map {
          slopes 1/2 and 2, at 3 also 1/3 and 3, and so on up to 8. From 2 up there is at most one region \
          for every four cells, else for every two. Regions that only touch at a corner \
          are not neighbours. \
+         A region without colour whose neighbours \
+         have all the colours between them is marked in red: something round it has to change. \
          With 3 or 4 colours there is exactly one solution; with more, any proper colouring wins. \
          The map can always be coloured with the colours offered, but need not use them all. \
          On a surface with holes as many regions touch each other as there are colours, so all of them are needed. \
@@ -385,6 +388,8 @@ fn parse(desc: &[u8]) -> Result<MapGame, String> {
         relief: OnceCell::new(),
         over: None,
         conflicts: 0,
+        stuck: vec![false; n],
+        none_left: 0,
         blank: 0,
         tool: 0,
         press: None,
@@ -1360,6 +1365,10 @@ struct MapGame {
     over: Option<u32>,
     /// Number of adjacent region pairs sharing a colour.
     conflicts: usize,
+    /// By region: it has no colour and its neighbours have all of them, and
+    /// how many are so.
+    stuck: Vec<bool>,
+    none_left: usize,
     blank: usize,
     /// Selected colour, or `c` for the eraser.
     tool: usize,
@@ -1425,6 +1434,29 @@ impl MapGame {
             }
         }
         self.conflicts = twice / 2;
+        for r in 0..self.col.len() {
+            self.check_stuck(r);
+        }
+    }
+
+    /// Note whether a colour is left for region `r`; only its neighbours are
+    /// looked at.
+    fn check_stuck(&mut self, r: usize) {
+        let mut stuck = self.col[r] == 0 && !self.clue[r];
+        if stuck {
+            let every = all(self.c);
+            let mut has = 0;
+            stuck = self.adj.of(r).iter().any(|&nb| {
+                if let Some(k) = self.col[nb as usize].checked_sub(1) {
+                    has |= 1 << k;
+                }
+                has == every
+            });
+        }
+        #[cfg(test)]
+        let stuck = stuck && !tests::UNMARKED.get();
+        self.none_left = self.none_left + stuck as usize - self.stuck[r] as usize;
+        self.stuck[r] = stuck;
     }
 
     fn region_at(&self, x: f32, y: f32) -> Option<u32> {
@@ -1798,6 +1830,10 @@ impl MapGame {
         }
         self.blank = self.blank + (k == 0) as usize - (old == 0) as usize;
         self.col[r as usize] = k;
+        self.check_stuck(r as usize);
+        for i in self.adj.off[r as usize]..self.adj.off[r as usize + 1] {
+            self.check_stuck(self.adj.list[i as usize] as usize);
+        }
         old
     }
 
@@ -1827,6 +1863,9 @@ impl MapGame {
                 0 => tint(own(now), t.cell, 1, 3),
                 k => tint(own(k), t.cell, 1, 2),
             };
+        }
+        if self.stuck[region as usize] {
+            return t.err_bg;
         }
         if left > 0.0 && self.had[region as usize] != KEPT {
             let old = self.had[region as usize];
@@ -1910,20 +1949,49 @@ impl MapGame {
             0 => t.cell,
             k => colour_of(k as usize - 1),
         };
-        for y in y0..y1 {
-            for i in self.grid.first(x0, y)..self.grid.first(x1, y) {
-                if !p.seen.contains(&self.cells[i]) {
+        self.hatch((x0..x1, y0..y1), 1.0, (1.0, colour), c, |r| p.seen.contains(&r));
+    }
+
+    /// Lines across the regions that no colour is left for, running down where
+    /// a drag's stripes run up, and thinner: in the mistakes' colour, which
+    /// borders have only where colours clash.
+    fn hatch_stuck(&self, v: &View, t: &Theme, c: &mut Canvas) {
+        if self.none_left == 0 {
+            return;
+        }
+        let (x0, y0, x1, y1, _) = v.cells(self.w, self.h);
+        let held = |r: u32| self.press.as_ref().is_some_and(|p| p.seen.contains(&r));
+        self.hatch((x0..x1, y0..y1), -1.0, (0.6, t.err), c, |r| self.stuck.get(r as usize) == Some(&true) && !held(r));
+    }
+
+    /// A line across each tile in view of the regions `wanted`, rising or
+    /// (`slope` -1) falling, `thick` times as thick as a drag's stripes.
+    fn hatch(
+        &self,
+        (xs, ys): (Range<usize>, Range<usize>),
+        slope: f32,
+        (thick, colour): (f32, u32),
+        c: &mut Canvas,
+        wanted: impl Fn(u32) -> bool,
+    ) {
+        for y in ys {
+            for i in self.grid.first(xs.start, y)..self.grid.first(xs.end, y) {
+                if !wanted(self.cells[i]) {
                     continue;
                 }
                 let (x, _) = self.grid.square(i);
                 let (x, y) = (x as f32, y as f32);
+                let mut line = |mx: f32, my: f32, d: f32, width: f32| {
+                    c.line(mx - d, my + slope * d, mx + d, my - slope * d, width * thick, colour);
+                };
                 if self.grid.m == 1 {
-                    c.line(x + 0.14, y + 0.86, x + 0.86, y + 0.14, 0.2, colour);
+                    let (a, b) = if slope > 0.0 { (y + 0.86, y + 0.14) } else { (y + 0.14, y + 0.86) };
+                    c.line(x + 0.14, a, x + 0.86, b, 0.2 * thick, colour);
                 } else if let Some((mx, my, d)) = self.grid.part(i) {
-                    c.line(mx - d, my + d, mx + d, my - d, 1.2 * d, colour);
+                    line(mx, my, d, 1.2 * d);
                 } else if self.grid.length(i) == 1 {
                     let (mx, my) = middle(&self.grid.triangle(i));
-                    c.line(mx - 0.1, my + 0.1, mx + 0.1, my - 0.1, 0.12, colour);
+                    line(mx, my, 0.1, 0.12);
                 }
             }
         }
@@ -2064,6 +2132,10 @@ impl Rules for MapGame {
         if self.conflicts > 0 {
             s.push_str(&format!(", {} clashing border{}", self.conflicts, if self.conflicts == 1 { "" } else { "s" }));
         }
+        if self.none_left > 0 {
+            let regions = if self.none_left == 1 { "region" } else { "regions" };
+            s.push_str(&format!(", {} {regions} with no colour left", self.none_left));
+        }
         s
     }
 
@@ -2146,6 +2218,7 @@ impl MapGame {
                 lit.draw_fine(c);
                 relief.draw_net(lit, v, px, c);
             }
+            self.hatch_stuck(v, t, c);
             self.stripes(v, t, c);
             if self.pieces.is_some() {
                 self.draw_rims(v, t, c, left, lit.as_ref());
@@ -2290,6 +2363,12 @@ impl MapGame {
 mod tests {
     use super::*;
     use crate::{PALETTE, Play, Saved};
+
+    thread_local! {
+        /// No region is taken to be without a colour: for the pictures of play
+        /// whose hashes were taken before such regions were marked.
+        pub(super) static UNMARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     fn make(w: usize, h: usize, n: usize, c: usize, seed: u64) -> (Adj, Vec<u8>, Vec<bool>, usize) {
         let mut rng = Rng::new(seed);
@@ -2507,6 +2586,7 @@ mod tests {
     /// they were before there were other slopes (values taken then).
     #[test]
     fn square_and_diagonal_maps_are_what_they_were() {
+        UNMARKED.set(true);
         const WERE: [(&str, [u64; 3]); 8] = [
             ("", [14987902855245725401, 11672313181926378367, 9451385184279869376]),
             ("w=20,h=15,n=30,c=4", [5287363852922757136, 342709975979765357, 4961464530580559366]),
@@ -3175,6 +3255,136 @@ mod tests {
         }
     }
 
+    /// The flags and their number against what every tile and the one beside
+    /// it say.
+    fn assert_stuck(game: &MapGame) {
+        let mut has = vec![0u64; game.col.len()];
+        for i in 0..game.cells.len() {
+            for j in [key::LEFT, key::RIGHT, key::UP, key::DOWN].into_iter().filter_map(|a| game.grid.beside(i, a)) {
+                let (a, b) = (game.cells[i], game.cells[j]);
+                if a != b && a != HOLE && b != HOLE && game.col[b as usize] > 0 {
+                    has[a as usize] |= 1 << (game.col[b as usize] - 1);
+                }
+            }
+        }
+        let want: Vec<bool> =
+            (0..has.len()).map(|r| game.col[r] == 0 && !game.clue[r] && has[r] == all(game.c)).collect();
+        assert_eq!(game.stuck, want);
+        assert_eq!(game.none_left, want.iter().filter(|&&s| s).count());
+    }
+
+    #[test]
+    fn regions_with_no_colour_left_are_counted_as_on_a_recount() {
+        let params = [
+            "w=12,h=10,n=40,c=3",
+            "w=20,h=20,n=80,c=5",
+            "w=16,h=12,n=50,c=4,s=1",
+            "w=20,h=16,n=40,c=4,s=3",
+            "w=40,h=30,n=90,c=5,surface=holes",
+            "w=40,h=30,n=90,c=7,surface=holes",
+        ];
+        for params in params {
+            let mut seen = 0;
+            for seed in 0..6 {
+                let desc = crate::generate("map", params, &seed.to_string()).unwrap();
+                let mut game = parse(&desc).unwrap();
+                let free: Vec<u32> = (0..game.col.len() as u32).filter(|&r| !game.clue[r as usize]).collect();
+                let mut rng = Rng::new(seed);
+                let mut undo = Vec::new();
+                for _ in 0..600 {
+                    let some = |rng: &mut Rng| (free[rng.below(free.len())], rng.below(game.c + 1) as u8);
+                    let mv = match rng.below(8) {
+                        0 => match undo.pop() {
+                            Some(mv) => {
+                                game.apply(mv);
+                                assert_stuck(&game);
+                                continue;
+                            }
+                            None => continue,
+                        },
+                        1 => MapMove::Paint((0..5).map(|_| some(&mut rng)).collect()),
+                        _ => {
+                            let (r, k) = some(&mut rng);
+                            MapMove::Set(r, k)
+                        }
+                    };
+                    undo.push(game.apply(mv));
+                    assert_stuck(&game);
+                    seen += game.none_left;
+                }
+                game.apply(game.solve_move());
+                assert!(game.solved() && game.none_left == 0);
+            }
+            assert!(seen > 0, "{params}: no region ever without a colour");
+        }
+    }
+
+    /// Columns 1, 3 and the rest around region 1, three colours: the lines in
+    /// the mistakes' colour are in it alone, and the mistake search finds it.
+    #[test]
+    fn a_region_between_all_colours_is_marked_and_found() {
+        // 0 1 2
+        // 0 3 2
+        let mut out = Writer::new();
+        for v in [3, 2, 3, 4] {
+            out.var(v);
+        }
+        for r in [0, 1, 2, 0, 3, 2] {
+            out.var(r);
+            out.var(1);
+        }
+        for b in [1, 2, 3, 2] {
+            out.u8(b);
+        }
+        let mut game = parse(&out.0).unwrap();
+        let red =
+            |game: &MapGame| picture(game).boxes().filter(|b| b.0 == Theme::LIGHT.err).map(|b| b.1).collect::<Vec<_>>();
+        for (r, k) in [(0, 1), (3, 2)] {
+            game.apply(MapMove::Set(r, k));
+        }
+        assert!(game.none_left == 0 && red(&game).is_empty());
+        game.apply(MapMove::Set(2, 3));
+        assert_eq!(game.none_left, 1);
+        assert_eq!(game.status(), "3 of 4 regions coloured, 1 region with no colour left");
+        assert!(!game.solved() && game.conflicts == 0);
+        let [line] = red(&game)[..] else { panic!("one line: {:?}", red(&game)) };
+        assert!(line[0] > 1.0 && line[2] < 2.0 && line[3] < 1.0, "{line:?}");
+        let crate::mistakes::Look::Found(m) = crate::mistakes::next(&game, 0, None, 1) else { panic!("not found") };
+        assert_eq!(m.rect, [1.0, 0.0, 2.0, 1.0]);
+        // Cleared and recoloured neighbours free it.
+        for k in [0, 2] {
+            game.apply(MapMove::Set(2, k));
+            assert!(game.none_left == 0 && crate::mistakes::still(&game, &m).is_none(), "{k}");
+            game.apply(MapMove::Set(2, 3));
+            assert_eq!(game.none_left, 1);
+        }
+    }
+
+    #[test]
+    fn on_a_surface_every_piece_of_a_stuck_region_is_marked() {
+        let desc = crate::generate("map", "w=60,h=40,n=200,c=8,surface=holes", "play").unwrap();
+        let mut game = parse(&desc).unwrap();
+        let pieces = game.pieces.as_ref().unwrap();
+        let in_pieces = |r: u32| pieces.iter().filter(|p| p.region == r).count() > 1;
+        let r = (0..game.col.len() as u32)
+            .find(|&r| in_pieces(r) && !game.clue[r as usize] && game.adj.of(r as usize).len() >= game.c)
+            .expect("a region in pieces with enough neighbours");
+        let around: Vec<u32> = game.adj.of(r as usize).to_vec();
+        for (i, nb) in around.into_iter().enumerate() {
+            game.apply(MapMove::Set(nb, (i % game.c) as u8 + 1));
+        }
+        game.apply(MapMove::Set(r, 0));
+        assert!(game.stuck[r as usize]);
+        assert_stuck(&game);
+        let mut c = Canvas::default();
+        game.hatch_stuck(&View { x0: 0.0, y0: 0.0, x1: 60.0, y1: 40.0, scale: 20.0 }, &Theme::LIGHT, &mut c);
+        let lines: Vec<[f32; 4]> = c.boxes().map(|b| b.1).collect();
+        for i in (0..game.cells.len()).filter(|&i| game.cells[i] == r) {
+            let (x, y) = middle_of(game.w, i as u32);
+            assert!(lines.iter().any(|b| b[0] < x && x < b[2] && b[1] < y && y < b[3]), "tile {i} unmarked");
+        }
+    }
+
     #[test]
     fn pruned_clues_are_all_needed() {
         let (adj, sol, mut clue, _) = make(30, 20, 60, 4, 7);
@@ -3645,6 +3855,7 @@ mod tests {
     /// before there was any (values taken then); and it is in no save.
     #[test]
     fn the_relief_can_be_left_out() {
+        UNMARKED.set(true);
         const WERE: [(&str, u64); 2] = [
             ("w=40,h=30,n=90,c=7,surface=holes", 8736960439066611744),
             ("w=64,h=50,n=200,c=14,surface=holes", 7643503338568309916),
