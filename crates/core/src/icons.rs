@@ -82,7 +82,7 @@ pub const RECIPES: &[Recipe] = &[
     board("grouptable", NUMBERS, "n=4,identity=shown,diff=easy", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
     board("hanoi", MOVING, "discs=5,pegs=3,start=tower", "a", "click:2:3 click:6:3").crop(0.0, 0.5, 8.0, 6.5),
     board("haunted", FINDING, "w=3,h=3,mirrors=30,diff=easy", "a", "solve").crop(1.0, 0.1, 2.0, 2.0),
-    board("heyawake", SHADING, "w=4,h=4", "s", "click:3.5:3.5 click:1.5:2.5").crop(1.7, 1.7, 2.3, 2.3),
+    board("heyawake", SHADING, "w=4,h=4,unique=off", "s", "click:3.5:3.5 click:1.5:2.5").crop(1.7, 1.7, 2.3, 2.3),
     board("hitori", SHADING, "w=4,h=4,unique=off", "a", "click:0.5:0.5 click:2.5:1.5 click:0.5:2.5 right:1.5:0.5 right:1.5:1.5").crop(0.0, 0.0, 3.0, 3.0),
     board("kakurasu", SHADING, "w=3,h=3", "a", "solve").crop(2.9, 2.9, 2.0, 2.0),
     board("kakuro", NUMBERS, "w=4,h=4,diff=easy", "a", "solve").crop(1.0, 1.0, 2.0, 2.0),
