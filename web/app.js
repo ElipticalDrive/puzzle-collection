@@ -1187,7 +1187,7 @@ function showChips() {
   box.append(detail);
 
   engine.setRelief(reliefOn());
-  if (valuesOf(params).surface === 'holes') {
+  if (['holes', 'round-holes'].includes(valuesOf(params).surface)) {
     const relief = document.createElement('button');
     relief.type = 'button';
     relief.id = 'relief';
