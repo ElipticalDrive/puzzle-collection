@@ -127,7 +127,7 @@ pub const RECIPES: &[Recipe] = &[
     board("tubesort", MOVING, "colours=3,cap=4,spare=1,rule=match", "c", ""),
     board("twiddle", MOVING, "w=3,h=3,k=2,rows=off,orient=on,moves=0", "a", "").crop(0.0, 0.0, 2.0, 2.0),
     board("untangle", MOVING, "n=7,space=box", "f", "").scale(10.0),
-    board("yajilin", PATHS, "w=5,h=5", "a", "solve").crop(0.0, 3.0, 2.0, 2.0),
+    board("yajilin", PATHS, "w=5,h=5,unique=off", "a", "solve").crop(0.0, 3.0, 2.0, 2.0),
 ];
 
 pub fn recipe(id: &str) -> Option<&'static Recipe> {

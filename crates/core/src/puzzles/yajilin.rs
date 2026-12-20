@@ -35,6 +35,11 @@
 //!    some cells leave the loop; then it runs again, a bounded number of
 //!    rounds, else a new board. Larger boards accept any valid answer.
 //!
+//! With the unique setting on, the board is made as in 1 and 2, then mended
+//! where [`Solver::settle`] is stuck (a shaded cell becomes a clue, else the
+//! loop changes there), going on from what was decided, until a solve from
+//! nothing decides everything ([`make_unique`]).
+//!
 //! Winning is by the rules: counters of clues whose count is off, of
 //! touching shaded pairs and of cells that are neither shaded nor crossed by
 //! two lines. Only when the last is zero is the loop walked.
@@ -56,6 +61,18 @@ const STEPS_PER_CELL: u64 = 3000;
 const ATTEMPTS: usize = 40;
 /// Rounds of adding clues and reshaping the loop per board.
 const ROUNDS: usize = 60;
+/// The unique setting is offered up to this many cells (300x200), which take
+/// some seconds.
+const UNIQUE_CELLS: usize = 60_000;
+/// Boards tried with the unique setting, and rounds of mending on each.
+const UNIQUE_ATTEMPTS: usize = 40;
+const UNIQUE_ROUNDS: usize = 150;
+/// How far one assumption is followed by [`Solver::settle`].
+const PROBE_STEPS: u64 = 40;
+/// No two places mended in one round are nearer than this.
+const MEND_APART: usize = 2;
+/// How far around a changed loop [`make_unique`] forgets what was decided.
+const FORGET: usize = 3;
 /// A clue looks along at most this many cells where one of its directions
 /// is that short, else along its shortest.
 const RAY_CAP: usize = 12;
@@ -68,9 +85,12 @@ const LOUD_SPREAD: usize = 4;
 /// Below this many pixels per cell the board is drawn as flat samples.
 const DETAIL_SCALE: f32 = 5.0;
 
-static SPEC: [ParamSpec; 2] = [
+static UNIQUE: [&str; 2] = ["off", "on"];
+
+static SPEC: [ParamSpec; 3] = [
     ParamSpec::int("w", "Width", MIN_SIDE as i64, MAX_SIDE as i64, 7),
     ParamSpec::int("h", "Height", MIN_SIDE as i64, MAX_SIDE as i64, 7),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 // Solution cell kinds; a clue is `CLUE + direction`.
@@ -171,8 +191,9 @@ impl Puzzle for Yajilin {
          drag from cell to cell to draw the loop (dragging over lines removes them). \
          Shaded cells may not touch by a side, every other white cell is visited once by a single closed loop, \
          and a clue counts the shaded cells in its arrow's direction. \
-         Boards up to 1600 cells (40x40) have exactly one solution, found by deduction with some looking ahead; \
-         on larger boards any answer that keeps the rules wins. No clue's number is above 9. \
+         With unique solution on (offered up to 60000 cells, 300x200) there is exactly one solution, found by \
+         deduction with some looking ahead. With it off, the same holds for boards up to 1600 cells (40x40) \
+         save for a rare one, and on larger boards any answer that keeps the rules wins. No clue's number is above 9. \
          Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it; W, A, S and D draw or lift \
          the line from its cell up, left, down and right."
     }
@@ -181,19 +202,26 @@ impl Puzzle for Yajilin {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("6x6", "w=6,h=6"),
-            ("7x7", "w=7,h=7"),
-            ("10x10", "w=10,h=10"),
-            ("14x12", "w=14,h=12"),
-            ("25x20", "w=25,h=20"),
-            ("100x70", "w=100,h=70"),
-            ("600x400", "w=600,h=400"),
+            ("6x6", "w=6,h=6,unique=on"),
+            ("7x7", "w=7,h=7,unique=on"),
+            ("10x10", "w=10,h=10,unique=on"),
+            ("14x12", "w=14,h=12,unique=on"),
+            ("25x20", "w=25,h=20,unique=on"),
+            ("100x70", "w=100,h=70,unique=on"),
+            ("600x400", "w=600,h=400,unique=off"),
         ]
+    }
+
+    fn adjust(&self, p: &mut Params) {
+        if p.usize("w") * p.usize("h") > UNIQUE_CELLS {
+            p.set("unique", 0);
+        }
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let (kind, sol) = make_board(w, h, rng);
+        let (kind, sol) =
+            if p.get("unique") == 1 && w * h <= UNIQUE_CELLS { make_unique(w, h, rng)? } else { make_board(w, h, rng) };
         let mut out = Writer::new();
         out.var(w as u64);
         out.var(h as u64);
@@ -262,6 +290,210 @@ fn make_board(w: usize, h: usize, rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
         last = Some((kind, blob.edges()));
     }
     last.expect("at least one attempt")
+}
+
+/// A board with exactly one solution, proven by [`Solver::settle`]: one made
+/// as without the setting, then mended where the solver is stuck, going on
+/// from what it had decided, until a solve from nothing decides everything.
+fn make_unique(w: usize, h: usize, rng: &mut Rng) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let n = w * h;
+    let tables = InfoTables::new(w.max(h));
+    for _ in 0..UNIQUE_ATTEMPTS {
+        let mut blob = Blob::grow(w, h, rng);
+        let mut kind = vec![LOOP_CELL; n];
+        let mut off: Vec<usize> = (0..n).filter(|&i| !blob.on_loop(i)).collect();
+        rng.shuffle(&mut off);
+        for &i in &off {
+            kind[i] = CLUE;
+        }
+        if sparse(w, h) {
+            mark_sparse(w, h, &mut kind, &off, &tables, rng);
+        } else {
+            for &i in &off {
+                mark_off(w, h, &mut kind, i, &tables, rng);
+            }
+        }
+        cap_counts(w, h, &mut kind, &tables, rng);
+        let mut sol = blob.edges();
+        // What the solver knows of the board as it now is.
+        let mut cell = vec![UNK; n];
+        let mut edge = vec![UNK; 2 * n];
+        let mut fresh = true;
+        let (mut least, mut stale) = (usize::MAX, 0);
+        for _ in 0..UNIQUE_ROUNDS {
+            let was_fresh = fresh;
+            let want = clue_counts(w, h, &kind);
+            {
+                let mut s = Solver::new(w, h, &kind, &want);
+                if !fresh {
+                    for i in 0..n {
+                        if cell[i] != UNK && s.cell[i] == UNK {
+                            s.set_cell(i, cell[i]).expect("true of the answer");
+                        }
+                    }
+                    for e in 0..2 * n {
+                        if edge[e] != UNK && s.edge[e] == UNK {
+                            s.set_edge(e, edge[e]).expect("true of the answer");
+                        }
+                    }
+                }
+                let sound = s.settle();
+                assert!(sound, "the answer is a solution");
+                if s.done() {
+                    if fresh {
+                        return Ok((kind, sol));
+                    }
+                    cell.fill(UNK);
+                    edge.fill(UNK);
+                    fresh = true;
+                    continue;
+                }
+                cell.copy_from_slice(&s.cell);
+                edge.copy_from_slice(&s.edge);
+            }
+            // No progress for some rounds: reach farther for the loop.
+            let left = cell.iter().chain(&edge).filter(|&&v| v == UNK).count();
+            if was_fresh {
+                least = usize::MAX;
+            }
+            if left < least {
+                (least, stale) = (left, 0);
+            } else {
+                stale += 1;
+            }
+            let before = blob.ins.clone();
+            mend(&mut blob, &mut kind, &cell, &edge, (stale / 3).min(2) as isize, &tables, rng);
+            cap_counts(w, h, &mut kind, &tables, rng);
+            sol = blob.edges();
+            // Where the loop changed, forget what was known around.
+            for q in (0..before.len()).filter(|&q| before[q] != blob.ins[q]) {
+                let (x, y) = (q % blob.sw, q / blob.sw);
+                for v in y.saturating_sub(FORGET)..h.min(y + FORGET + 2) {
+                    for u in x.saturating_sub(FORGET)..w.min(x + FORGET + 2) {
+                        let i = v * w + u;
+                        (cell[i], edge[2 * i], edge[2 * i + 1]) = (UNK, UNK, UNK);
+                    }
+                }
+            }
+            // Keep only what still holds.
+            for i in 0..n {
+                let truth = match kind[i] {
+                    LOOP_CELL => LP,
+                    SHADED => SH,
+                    _ => CL,
+                };
+                if cell[i] != truth {
+                    cell[i] = UNK;
+                }
+            }
+            for e in 0..2 * n {
+                let truth = if sol[e] == YES { YES } else { NO };
+                if edge[e] != truth {
+                    edge[e] = UNK;
+                }
+            }
+            fresh = false;
+        }
+    }
+    Err(format!("no {w}x{h} Yajilin board with a unique solution was found"))
+}
+
+/// Change the board at places the solver could not decide, apart from each
+/// other: a clue looking at an undecided cell, or else the loop.
+fn mend(blob: &mut Blob, kind: &mut [u8], cell: &[u8], edge: &[u8], far: isize, t: &InfoTables, rng: &mut Rng) {
+    let (w, h) = (blob.w, blob.h);
+    let n = w * h;
+    let mut open: Vec<usize> = (0..n)
+        .filter(|&i| {
+            cell[i] == UNK || (cell[i] == LP && (0..4).any(|d| side(w, h, i, d).is_some_and(|(e, _)| edge[e] == UNK)))
+        })
+        .collect();
+    crate::work::tick(n);
+    rng.shuffle(&mut open);
+    let mut taken = vec![false; n];
+    for &u in &open {
+        if taken[u] {
+            continue;
+        }
+        let (x, y) = (u % w, u / w);
+        for v in y.saturating_sub(MEND_APART)..h.min(y + MEND_APART + 1) {
+            for a in x.saturating_sub(MEND_APART)..w.min(x + MEND_APART + 1) {
+                taken[v * w + a] = true;
+            }
+        }
+        let shade_open = cell[u] == UNK && kind[u] == SHADED;
+        if shade_open && !far_corner(w, h, u) {
+            kind[u] = CLUE;
+            kind[u] = CLUE + best_direction(w, h, kind, u, t, rng);
+            continue;
+        }
+        if cell[u] == UNK && aim_clue(w, h, kind, cell, u, rng) {
+            continue;
+        }
+        if !twist(blob, kind, u, far, t, rng) {
+            twist(blob, kind, u, far + 2, t, rng);
+        }
+    }
+}
+
+/// Make a shaded cell of `u`'s row or column, one the solver has not decided,
+/// a clue looking at `u`. What it had decided stays true and derivable.
+fn aim_clue(w: usize, h: usize, kind: &mut [u8], cell: &[u8], u: usize, rng: &mut Rng) -> bool {
+    let mut made = Vec::new();
+    for d in 0..4 {
+        let back = (d + 2) % 4;
+        for (steps, j) in ray(w, h, u, d).take(RAY_CAP).enumerate() {
+            if kind[j] != SHADED || cell[j] != UNK || far_corner(w, h, j) || ray_len(w, h, j, back) > reach(w, h, j) {
+                continue;
+            }
+            // Beyond the cell itself the ray should be short: it tells more.
+            let near = steps + ray_len(w, h, j, back) <= 2 * RAY_CAP;
+            if near && ray(w, h, j, back).filter(|&k| kind[k] == SHADED).take(CLUE_CAP + 1).count() <= CLUE_CAP {
+                made.push((j, back as u8));
+            }
+        }
+    }
+    if made.is_empty() {
+        return false;
+    }
+    let (j, d) = made[rng.below(made.len())];
+    kind[j] = CLUE + d;
+    true
+}
+
+/// Toggle a square of the loop near `u` (at most `far` more than touching
+/// cells away) that takes some cell off the loop.
+fn twist(blob: &mut Blob, kind: &mut [u8], u: usize, far: isize, t: &InfoTables, rng: &mut Rng) -> bool {
+    let (w, h) = (blob.w, blob.h);
+    let (ux, uy) = ((u % w) as isize, (u / w) as isize);
+    let mut cands = Vec::new();
+    for sy in uy - 2 - far..=uy + 1 + far {
+        for sx in ux - 2 - far..=ux + 1 + far {
+            if sx < 0 || sy < 0 || sx as usize >= blob.sw || sy as usize >= blob.sh {
+                continue;
+            }
+            let q = sy as usize * blob.sw + sx as usize;
+            // Far from the fault, a square may also bring cells back.
+            if blob.fits(sx, sy).is_some() && (far > 3 || blob.frees(q)) {
+                cands.push(q);
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let q = cands[rng.below(cands.len())];
+    let corners = blob.corners(q);
+    let before: Vec<bool> = corners.iter().map(|&c| blob.on_loop(c)).collect();
+    blob.toggle(q);
+    for (k, &c) in corners.iter().enumerate() {
+        match (before[k], blob.on_loop(c)) {
+            (true, false) => mark_off(w, h, kind, c, t, rng),
+            (false, true) => kind[c] = LOOP_CELL,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Kind for a cell that has just left the loop: shaded if no neighbour is,
@@ -775,9 +1007,15 @@ struct Solver<'a> {
     unk_cells: usize,
     lp_cells: usize,
     yes_total: usize,
+    /// Lines and undecided edges across each cut (see [`Solver::cut_of`]).
+    cut_yes: Vec<u32>,
+    cut_unk: Vec<u32>,
     /// Clue cells looking along each row (left/right) and column (up/down).
     row_clues: Vec<Vec<u32>>,
     col_clues: Vec<Vec<u32>>,
+    /// Per clue cell: shaded and undecided cells of its ray.
+    ray_sh: Vec<u32>,
+    ray_unk: Vec<u32>,
     trail: Vec<Undo>,
     /// Work: cells `i`, clues `n + i`.
     queue: Vec<u32>,
@@ -804,8 +1042,12 @@ impl<'a> Solver<'a> {
             unk_cells: 0,
             lp_cells: 0,
             yes_total: 0,
+            cut_yes: vec![0; w + h - 2],
+            cut_unk: vec![0; w + h - 2],
             row_clues: vec![Vec::new(); h],
             col_clues: vec![Vec::new(); w],
+            ray_sh: vec![0; n],
+            ray_unk: vec![0; n],
             trail: Vec::new(),
             queue: Vec::new(),
             slow: Vec::new(),
@@ -825,10 +1067,22 @@ impl<'a> Solver<'a> {
                 s.unk_cells += 1;
             }
         }
+        for (i, &k) in kind.iter().enumerate() {
+            if is_clue(k) {
+                let open = ray(w, h, i, (k - CLUE) as usize).filter(|&j| !is_clue(kind[j])).count();
+                s.ray_unk[i] = open as u32;
+            }
+        }
         for (e, edge) in s.edge.iter_mut().enumerate().take(2 * n) {
             let (a, b) = ends(w, e);
             if !edge_exists(w, h, e) || is_clue(kind[a]) || is_clue(kind[b]) {
                 *edge = NO;
+            }
+        }
+        for e in 0..2 * n {
+            if s.edge[e] == UNK {
+                let k = s.cut_of(e);
+                s.cut_unk[k] += 1;
             }
         }
         for (i, &k) in kind.iter().enumerate() {
@@ -854,16 +1108,16 @@ impl<'a> Solver<'a> {
         }
     }
 
-    /// Queue the clues that see cell `i`.
-    fn push_clues(&mut self, i: usize) {
-        let (w, n) = (self.w, self.w * self.h);
+    /// Call `f` with each clue that sees cell `i`.
+    fn seeing(&mut self, i: usize, mut f: impl FnMut(&mut Self, usize)) {
+        let w = self.w;
         let (x, y) = (i % w, i / w);
         for k in 0..self.row_clues[y].len() {
             let c = self.row_clues[y][k] as usize;
             let cx = c % w;
             let d = self.kind[c] - CLUE;
             if (d == 0 && cx < x) || (d == 2 && cx > x) {
-                self.push(n + c);
+                f(self, c);
             }
         }
         for k in 0..self.col_clues[x].len() {
@@ -871,7 +1125,7 @@ impl<'a> Solver<'a> {
             let cy = c / w;
             let d = self.kind[c] - CLUE;
             if (d == 1 && cy < y) || (d == 3 && cy > y) {
-                self.push(n + c);
+                f(self, c);
             }
         }
     }
@@ -896,7 +1150,12 @@ impl<'a> Solver<'a> {
                 self.push(j);
             }
         }
-        self.push_clues(i);
+        let n = self.w * self.h;
+        self.seeing(i, |s, c| {
+            s.ray_unk[c] -= 1;
+            s.ray_sh[c] += (v == SH) as u32;
+            s.push(n + c);
+        });
         Ok(())
     }
 
@@ -912,6 +1171,8 @@ impl<'a> Solver<'a> {
         if v == NO {
             self.trail.push(Undo::Edge(e as u32));
             self.edge[e] = NO;
+            let k = self.cut_of(e);
+            self.cut_unk[k] -= 1;
             self.push(a);
             self.push(b);
             self.push_cut(e);
@@ -924,6 +1185,9 @@ impl<'a> Solver<'a> {
         let (eb, lb) = if self.yes[b] == 0 { (b, 0) } else { (self.end[b] as usize, self.flen[b]) };
         self.trail.push(Undo::Edge(e as u32));
         self.edge[e] = YES;
+        let k = self.cut_of(e);
+        self.cut_unk[k] -= 1;
+        self.cut_yes[k] += 1;
         self.yes[a] += 1;
         self.yes[b] += 1;
         self.yes_total += 1;
@@ -975,9 +1239,14 @@ impl<'a> Solver<'a> {
             match self.trail.pop().expect("trail entry") {
                 Undo::Cell(i) => {
                     let i = i as usize;
-                    if self.cell[i] == LP {
+                    let v = self.cell[i];
+                    if v == LP {
                         self.lp_cells -= 1;
                     }
+                    self.seeing(i, |s, c| {
+                        s.ray_unk[c] += 1;
+                        s.ray_sh[c] -= (v == SH) as u32;
+                    });
                     self.cell[i] = UNK;
                     self.unk_cells += 1;
                 }
@@ -988,8 +1257,12 @@ impl<'a> Solver<'a> {
                         self.yes[a] -= 1;
                         self.yes[b] -= 1;
                         self.yes_total -= 1;
+                        let k = self.cut_of(e);
+                        self.cut_yes[k] -= 1;
                     }
                     self.edge[e] = UNK;
+                    let k = self.cut_of(e);
+                    self.cut_unk[k] += 1;
                 }
                 Undo::End(i, end, len) => {
                     self.end[i as usize] = end;
@@ -1009,6 +1282,11 @@ impl<'a> Solver<'a> {
     }
 
     fn run(&mut self) -> Res {
+        self.run_up_to(u64::MAX)
+    }
+
+    /// [`Solver::run`], dropping what is left once `steps` passes `limit`.
+    fn run_up_to(&mut self, limit: u64) -> Res {
         let n = self.w * self.h;
         while let Some(q) = self.queue.pop().or_else(|| self.slow.pop()) {
             let q = q as usize;
@@ -1024,6 +1302,10 @@ impl<'a> Solver<'a> {
             if r.is_err() {
                 self.clear_queues();
                 return r;
+            }
+            if self.steps > limit {
+                self.clear_queues();
+                break;
             }
         }
         Ok(())
@@ -1089,34 +1371,30 @@ impl<'a> Solver<'a> {
         Ok(())
     }
 
-    /// Queue the cut edge `e` crosses: vertical cuts `0..w-1`, then horizontal.
+    /// The cut edge `e` crosses: vertical cuts `0..w-1`, then horizontal.
+    fn cut_of(&self, e: usize) -> usize {
+        let (w, i) = (self.w, e / 2);
+        if e & 1 == 0 { i % w } else { w - 1 + i / w }
+    }
+
     fn push_cut(&mut self, e: usize) {
-        let (w, n) = (self.w, self.w * self.h);
-        let i = e / 2;
-        let k = if e & 1 == 0 { i % w } else { w - 1 + i / w };
-        self.push(2 * n + k);
+        let k = self.cut_of(e);
+        self.push(2 * self.w * self.h + k);
     }
 
     /// A closed loop crosses every line between two columns (or rows) an
     /// even number of times.
     fn check_cut(&mut self, k: usize) -> Res {
         let (w, h) = (self.w, self.h);
-        let (mut yes, mut unk, mut last) = (0, 0, 0);
-        let count = if k < w - 1 { h } else { w };
-        for t in 0..count {
-            let e = if k < w - 1 { 2 * (t * w + k) } else { 2 * ((k - (w - 1)) * w + t) + 1 };
-            match self.edge[e] {
-                YES => yes += 1,
-                UNK => {
-                    unk += 1;
-                    last = e;
-                }
-                _ => {}
+        let odd = self.cut_yes[k] % 2 == 1;
+        match self.cut_unk[k] {
+            0 if odd => Err(()),
+            1 => {
+                let count = if k < w - 1 { h } else { w };
+                let edge = |t: usize| if k < w - 1 { 2 * (t * w + k) } else { 2 * ((k - (w - 1)) * w + t) + 1 };
+                let last = (0..count).map(edge).find(|&e| self.edge[e] == UNK).expect("an undecided edge");
+                self.set_edge(last, if odd { YES } else { NO })
             }
-        }
-        match unk {
-            0 if yes % 2 == 1 => Err(()),
-            1 => self.set_edge(last, if yes % 2 == 1 { YES } else { NO }),
             _ => Ok(()),
         }
     }
@@ -1124,6 +1402,12 @@ impl<'a> Solver<'a> {
     fn check_clue(&mut self, c: usize) -> Res {
         let d = (self.kind[c] - CLUE) as usize;
         let k = self.want[c] as usize;
+        // Too few decided for the line to say anything: not worth reading.
+        let (sh, unk) = (self.ray_sh[c] as usize, self.ray_unk[c] as usize);
+        if sh < k && sh + unk.saturating_sub(2 * sh) / 2 > k {
+            self.steps += ray_len(self.w, self.h, c, d) as u64 / 8;
+            return Ok(());
+        }
         let mut cells = std::mem::take(&mut self.scratch);
         cells.clear();
         cells.extend(ray(self.w, self.h, c, d));
@@ -1190,6 +1474,83 @@ impl<'a> Solver<'a> {
         let r = if q < n { self.set_cell(q, v) } else { self.set_edge(q - n, v) }.and_then(|_| self.run());
         self.rollback(mark);
         r.is_err()
+    }
+
+    fn open(&self, q: usize) -> bool {
+        let n = self.w * self.h;
+        if q < n { self.cell[q] == UNK } else { self.edge[q - n] == UNK }
+    }
+
+    /// Like [`Solver::fails`], but giving up (false) after [`PROBE_STEPS`].
+    fn fails_soon(&mut self, q: usize, v: u8) -> bool {
+        let n = self.w * self.h;
+        let mark = self.trail.len();
+        let r = if q < n { self.set_cell(q, v) } else { self.set_edge(q - n, v) };
+        let r = r.and_then(|_| self.run_up_to(self.steps + PROBE_STEPS));
+        self.rollback(mark);
+        r.is_err()
+    }
+
+    /// [`Solver::solve`] for large boards: assumptions are followed a bounded
+    /// way, and after the first round only those near something new are
+    /// tried. False on a contradiction; else [`Solver::done`] tells whether
+    /// the answer is proven.
+    fn settle(&mut self) -> bool {
+        if self.run().is_err() {
+            return false;
+        }
+        let (w, h) = (self.w, self.h);
+        let n = w * h;
+        let mut queued = vec![false; 3 * n];
+        let mut work = std::collections::VecDeque::new();
+        loop {
+            for (q, waiting) in queued.iter_mut().enumerate() {
+                if self.open(q) {
+                    *waiting = true;
+                    work.push_back(q as u32);
+                }
+            }
+            let mut forced = false;
+            while let Some(q) = work.pop_front() {
+                let q = q as usize;
+                queued[q] = false;
+                let (a, b) = if q < n { (SH, LP) } else { (YES, NO) };
+                for (try_v, other) in [(a, b), (b, a)] {
+                    crate::work::tick(1);
+                    if !self.open(q) || !self.fails_soon(q, try_v) {
+                        continue;
+                    }
+                    forced = true;
+                    let mark = self.trail.len();
+                    let r = if q < n { self.set_cell(q, other) } else { self.set_edge(q - n, other) };
+                    if r.and_then(|_| self.run()).is_err() {
+                        return false;
+                    }
+                    for t in &self.trail[mark..] {
+                        let i = match *t {
+                            Undo::Cell(i) => i as usize,
+                            Undo::Edge(e) => e as usize / 2,
+                            Undo::End(..) => continue,
+                        };
+                        let (x, y) = (i % w, i / w);
+                        for v in y.saturating_sub(2)..h.min(y + 3) {
+                            for u in x.saturating_sub(2)..w.min(x + 3) {
+                                let j = v * w + u;
+                                for p in [j, n + 2 * j, n + 2 * j + 1] {
+                                    if !queued[p] && self.open(p) {
+                                        queued[p] = true;
+                                        work.push_back(p as u32);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !forced {
+                return true;
+            }
+        }
     }
 
     /// Solve by deduction, then by looking one assumption ahead. True when
@@ -2003,6 +2364,64 @@ mod tests {
             for seed in 0..seeds {
                 let (kind, _) = board(w, h, 100 + seed);
                 assert_eq!(count_solutions(w, h, &kind), 1, "{w}x{h} seed {seed}");
+            }
+        }
+    }
+
+    /// A board made with the unique setting.
+    fn unique(w: usize, h: usize, seed: &str) -> YajilinGame {
+        parse(&generate("yajilin", &format!("w={w},h={h},unique=on"), seed).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn brute_force_agrees_unique_boards_have_one_solution() {
+        for (w, h, seeds) in [(3, 3, 40), (3, 5, 20), (4, 4, 30), (5, 5, 12), (6, 5, 6), (10, 3, 6)] {
+            for seed in 0..seeds {
+                let g = unique(w, h, &format!("u{seed}"));
+                obeys_rules(w, h, &g.kind, &g.sol);
+                assert_eq!(count_solutions(w, h, &g.kind), 1, "{w}x{h} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_unique_boards_are_proven() {
+        for (w, h) in [(50, 40), (100, 70), (3, 600)] {
+            let (g, work) = crate::work::counted(|| unique(w, h, "large"));
+            crate::work::within(work, 400, w * h);
+            obeys_rules(w, h, &g.kind, &g.sol);
+            let want = clue_counts(w, h, &g.kind);
+            assert!(want.iter().all(|&k| k as usize <= CLUE_CAP));
+            let mut s = Solver::new(w, h, &g.kind, &want);
+            assert!(s.settle() && s.done(), "{w}x{h}: not proven");
+            assert!((0..2 * w * h).all(|e| (s.edge[e] == YES) == (g.sol[e] == YES)));
+            // Not unique by showing nearly everything.
+            let shaded = g.kind.iter().filter(|&&k| k == SHADED).count();
+            assert!(shaded * 10 >= w * h && g.clues * 5 <= w * h * 2, "{w}x{h}: {shaded} shaded, {} clues", g.clues);
+        }
+    }
+
+    #[test]
+    fn unique_is_offered_up_to_its_limit() {
+        assert!(crate::normalize("yajilin", "w=300,h=200,unique=on").unwrap().contains("unique=on"));
+        assert!(!crate::normalize("yajilin", "w=301,h=200,unique=on").unwrap().contains("unique=on"));
+    }
+
+    /// Without the setting, every board is what it was before there was one.
+    #[test]
+    fn unique_off_changes_nothing() {
+        let fnv = |d: &[u8]| d.iter().fold(0xcbf29ce484222325u64, |a, &b| (a ^ b as u64).wrapping_mul(0x100000001b3));
+        for (params, seed, before) in [
+            ("w=3,h=3", "a", 0xf12e0b1f0b5b6758),
+            ("w=6,h=6", "b", 0x7a66938dd97af82d),
+            ("w=14,h=12", "c", 0x0ca9153e0502fa27),
+            ("w=40,h=40", "a", 0x4dc794af94a7b669),
+            ("w=41,h=40", "b", 0x776f9c49d92f3087),
+            ("w=100,h=70", "c", 0x546bcff630980594),
+            ("w=600,h=400", "a", 0xa799ec5cbdef2fe8),
+        ] {
+            for p in [params.to_string(), format!("{params},unique=off")] {
+                assert_eq!(fnv(&generate("yajilin", &p, seed).unwrap()), before, "{p} {seed}");
             }
         }
     }
