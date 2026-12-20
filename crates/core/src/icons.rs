@@ -61,7 +61,7 @@ impl Recipe {
 /// Puzzles that two cells would not tell apart show three, for borders, boxes and marks.
 #[rustfmt::skip]
 pub const RECIPES: &[Recipe] = &[
-    board("akari", FINDING, "w=5,h=5,black=20", "a", "solve").crop(0.9, 1.9, 2.2, 2.2),
+    board("akari", FINDING, "w=5,h=5,black=20,unique=off", "a", "solve").crop(0.9, 1.9, 2.2, 2.2),
     board("aquarium", SHADING, "w=4,h=4,unique=off", "f", "solve").crop(1.0, 0.1, 2.0, 2.0),
     board("arrowpath", PATHS, "w=3,h=3,ends=corners,unique=off", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
     board("battleships", FINDING, "w=5,h=5,longest=3,unique=off", "c", "solve").crop(0.0, 0.0, 5.0, 5.0),
