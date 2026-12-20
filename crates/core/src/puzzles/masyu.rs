@@ -71,6 +71,18 @@ const MAX_SIDE: usize = 2000;
 const PROVE_LIMIT: usize = 1600;
 /// Loops grown before the generator gives up proving and accepts any valid loop.
 const ATTEMPTS: usize = 60;
+/// With unique solution on, boards of at most this many cells can be made (the
+/// time grows faster than the board; 200x200 takes a few seconds).
+const UNIQUE_LIMIT: usize = 40_000;
+/// The side of the blocks of which some get their loop changed each round.
+const BLOCK: usize = 2;
+/// A block open for more rounds than this gets [`KICK`] changes around it,
+/// and after [`ROUNDS`] a new loop is grown.
+const PATIENCE: u32 = 60;
+const KICK: usize = 6;
+const ROUNDS: u32 = 1500;
+/// The side of the blocks of which one a round loses a circle.
+const SPARE: usize = 8;
 /// Below this many pixels per cell the board is drawn as flat samples.
 const DETAIL_SCALE: f32 = 5.0;
 
@@ -122,10 +134,11 @@ const TRAIL: usize = 512;
 /// Width of a line.
 const WIDTH: f32 = 0.15;
 
-static SPEC: [ParamSpec; 3] = [
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 4, MAX_SIDE as i64, 7),
     ParamSpec::int("h", "Height", 4, MAX_SIDE as i64, 7),
     ParamSpec::choice("d", "Difficulty", &["easy", "normal", "hard"], 1),
+    ParamSpec::choice("unique", "Unique solution", &["off", "on"], 0).added().unsaid(),
 ];
 
 impl Puzzle for Masyu {
@@ -149,8 +162,10 @@ impl Puzzle for Masyu {
          circle it goes straight and turns in the cell before or after it. Up to 1600 cells the loop is unique \
          and follows by reasoning: easy boards have many circles and need only the circles and loose ends, normal \
          ones also that the loop must not close early, hard ones have the fewest circles and may need trying a \
-         line to see it fail. On bigger boards any loop that obeys the rules wins and the difficulty changes \
-         nothing. Keys: the arrows move a frame; W, A, S and D draw or remove the line from its cell to the \
+         line to see it fail. On bigger boards without Unique solution any loop that obeys the rules wins and the \
+         difficulty changes nothing. With Unique solution on there is exactly one loop at every size, found by \
+         reasoning; on big boards hard is like normal. It is offered up to 40000 cells (200x200) and switches \
+         off above. Keys: the arrows move a frame; W, A, S and D draw or remove the line from its cell to the \
          neighbour on that side, Enter does as D and X as S. Crosses and drags need the pointer."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -158,16 +173,22 @@ impl Puzzle for Masyu {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("6x6 easy", "w=6,h=6,d=easy"),
-            ("7x7", "w=7,h=7,d=normal"),
-            ("10x10 easy", "w=10,h=10,d=easy"),
-            ("10x10 hard", "w=10,h=10,d=hard"),
-            ("15x12", "w=15,h=12,d=normal"),
-            ("25x20", "w=25,h=20,d=normal"),
-            ("25x20 hard", "w=25,h=20,d=hard"),
-            ("100x70", "w=100,h=70,d=normal"),
-            ("500x350", "w=500,h=350,d=normal"),
+            ("6x6 easy", "w=6,h=6,d=easy,unique=on"),
+            ("7x7", "w=7,h=7,d=normal,unique=on"),
+            ("10x10 easy", "w=10,h=10,d=easy,unique=on"),
+            ("10x10 hard", "w=10,h=10,d=hard,unique=on"),
+            ("15x12", "w=15,h=12,d=normal,unique=on"),
+            ("25x20", "w=25,h=20,d=normal,unique=on"),
+            ("25x20 hard", "w=25,h=20,d=hard,unique=on"),
+            ("100x70", "w=100,h=70,d=normal,unique=on"),
+            ("500x350", "w=500,h=350,d=normal,unique=off"),
         ]
+    }
+
+    fn adjust(&self, p: &mut Params) {
+        if p.usize("w") * p.usize("h") > UNIQUE_LIMIT {
+            p.set("unique", 0);
+        }
     }
 
     fn right_drags(&self) -> bool {
@@ -176,7 +197,13 @@ impl Puzzle for Masyu {
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let g = Grid { w: p.usize("w"), h: p.usize("h") };
-        let (sol, circ) = make(g, p.usize("d"), rng);
+        let diff = p.usize("d");
+        // `adjust` has switched it off above the limit.
+        let (sol, circ) = if p.get("unique") == 1 && g.w * g.h <= UNIQUE_LIMIT {
+            make_unique(g, diff, rng)
+        } else {
+            make(g, diff, rng)
+        };
         let n = g.w * g.h;
         let mut out = Writer::new();
         write_loop(&mut out, g, &sol);
@@ -401,6 +428,171 @@ fn make(g: Grid, diff: usize, rng: &mut Rng) -> Board {
     boards
         .min_by_key(|(_, circ)| (diff == HARD && solve(g, circ, true), circ.iter().filter(|&&k| k != 0).count()))
         .expect("at least one try")
+}
+
+/// A board with exactly one solution, at every size: what [`make`] gives where
+/// that is proven, and else a loop changed until the solver finishes it.
+fn make_unique(g: Grid, diff: usize, rng: &mut Rng) -> Board {
+    if g.w * g.h <= PROVE_LIMIT {
+        let (sol, circ) = make(g, diff, rng);
+        let proven = if diff == HARD {
+            Prober::new(g, &circ, &sol).finishes(&mut { PROBES })
+        } else {
+            solve(g, &circ, diff != EASY)
+        };
+        if proven {
+            return (sol, circ);
+        }
+    }
+    let closure = diff != EASY;
+    let (sol, mut circ) = loop {
+        if let Some(board) = mend(g, closure, rng) {
+            break board;
+        }
+    };
+    spare_circles(g, &mut circ, diff, closure, rng);
+    (sol, circ)
+}
+
+/// A loop which the solver finishes from all its candidate circles: wherever it
+/// gets stuck the loop is changed there. `None` where that has not ended after
+/// many rounds, and a new loop is wanted.
+fn mend(g: Grid, closure: bool, rng: &mut Rng) -> Option<Board> {
+    let (sw, sh) = (g.w - 1, g.h - 1);
+    let mut ins = grow_blob(g, rng);
+    let bw = g.w.div_ceil(BLOCK);
+    let count = |open: &mut Vec<u32>, e: &[u8]| {
+        open.clear();
+        open.resize(bw * g.h.div_ceil(BLOCK), 0);
+        for i in (0..e.len()).filter(|&i| e[i] == UNK) {
+            open[i / 2 / g.w / BLOCK * bw + i / 2 % g.w / BLOCK] += 1;
+        }
+    };
+    let around = |open: &[u32], b: usize| {
+        let (x, y) = (b % bw, b / bw);
+        let mut sum = 0;
+        for j in y.saturating_sub(1)..(y + 2).min(open.len() / bw) {
+            sum += open[j * bw + x.saturating_sub(1)..j * bw + (x + 2).min(bw)].iter().sum::<u32>();
+        }
+        sum
+    };
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    let mut changed: Vec<(usize, usize)> = Vec::new();
+    let mut age: Vec<u32> = Vec::new();
+    for round in 1..=ROUNDS {
+        let sol = boundary(g, &ins);
+        let circ = candidates(g, &sol);
+        let mut s = Solver::new(g, &circ, closure);
+        s.run();
+        if !s.bad && s.closed {
+            return Some((sol, circ));
+        }
+        count(&mut after, &s.e);
+        if round > 1 {
+            // Take back the changes that left more open around them.
+            for &(t, b) in changed.iter().rev() {
+                if around(&after, b) > around(&before, b) && simple(g, &ins, t) {
+                    ins[t] = !ins[t];
+                    after[b] = before[b];
+                }
+            }
+        }
+        before.clone_from(&after);
+        changed.clear();
+        age.resize(before.len(), 0);
+        for b in 0..before.len() {
+            if before[b] == 0 {
+                age[b] = 0;
+                continue;
+            }
+            age[b] += 1;
+            if age[b] > PATIENCE {
+                // Stuck for long: several changes around here, kept whatever they do.
+                age[b] = rng.below(PATIENCE as usize / 2) as u32;
+                let (bx, by) = (b % bw * BLOCK, b / bw * BLOCK);
+                for _ in 0..KICK {
+                    let x = (bx + rng.below(3 * BLOCK)).saturating_sub(BLOCK).min(sw - 1);
+                    let y = (by + rng.below(3 * BLOCK)).saturating_sub(BLOCK).min(sh - 1);
+                    let t = y * sw + x;
+                    if simple(g, &ins, t) {
+                        ins[t] = !ins[t];
+                    }
+                }
+            }
+        }
+        // One change in every third block across and down, so that each is judged alone.
+        // One change in every second block across and down, so that each is judged alone.
+        let (ox, oy) = (rng.below(2), rng.below(2));
+        for (b, _) in before.iter().enumerate().filter(|&(_, &n)| n > 0) {
+            if b % bw % 2 != ox || b / bw % 2 != oy {
+                continue;
+            }
+            for _ in 0..8 {
+                let x = (b % bw * BLOCK + rng.below(BLOCK)).min(sw - 1);
+                let y = (b / bw * BLOCK + rng.below(BLOCK)).min(sh - 1);
+                let t = y * sw + x;
+                if simple(g, &ins, t) {
+                    ins[t] = !ins[t];
+                    changed.push((t, b));
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Takes away circles that the proof does not need: a few far apart at a time,
+/// and where the solver then gets stuck the ones nearby come back for good.
+/// An easy board keeps [`EASY_KEEP`] percent of them.
+fn spare_circles(g: Grid, circ: &mut [u8], diff: usize, closure: bool, rng: &mut Rng) {
+    let mut left: Vec<usize> = (0..circ.len()).filter(|&i| circ[i] != 0).collect();
+    rng.shuffle(&mut left);
+    let mut spare = if diff == EASY { left.len() * (100 - EASY_KEEP) / 100 } else { left.len() };
+    let mut taken = vec![0u32; g.w.div_ceil(SPARE) * g.h.div_ceil(SPARE)];
+    let mut round = 0;
+    while spare > 0 && !left.is_empty() {
+        round += 1;
+        let mut out: Vec<(usize, u8)> = Vec::new();
+        left.retain(|&i| {
+            let block = &mut taken[i / g.w / SPARE * g.w.div_ceil(SPARE) + i % g.w / SPARE];
+            if *block == round || out.len() == spare {
+                return true;
+            }
+            *block = round;
+            out.push((i, std::mem::replace(&mut circ[i], 0)));
+            false
+        });
+        let mut reach = 2;
+        loop {
+            let mut s = Solver::new(g, circ, closure);
+            s.run();
+            if !s.bad && s.closed {
+                break;
+            }
+            let near = near_open(g, &s, reach);
+            out.retain(|&(i, k)| {
+                if near[i] {
+                    circ[i] = k;
+                }
+                !near[i]
+            });
+            reach *= 2;
+        }
+        spare -= out.len();
+    }
+}
+
+/// The cells at most `reach` across and down from an edge the solver left open.
+fn near_open(g: Grid, s: &Solver, reach: usize) -> Vec<bool> {
+    let mut near = vec![false; g.w * g.h];
+    for e in (0..s.e.len()).filter(|&e| s.e[e] == UNK) {
+        let (x, y) = (e / 2 % g.w, e / 2 / g.w);
+        for b in y.saturating_sub(reach)..(y + reach + 1).min(g.h) {
+            near[b * g.w + x.saturating_sub(reach)..b * g.w + (x + reach + 1).min(g.w)].fill(true);
+        }
+    }
+    near
 }
 
 /// One loop proven unique, with the circles the difficulty leaves it.
@@ -2018,6 +2210,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn unique_board(w: usize, h: usize, d: &str, seed: &str) -> MasyuGame {
+        parse(&generate("masyu", &format!("w={w},h={h},d={d},unique=on"), seed).unwrap()).unwrap()
+    }
+
+    /// Without unique solution the boards are what they were before the setting.
+    #[test]
+    fn unique_off_gives_the_boards_of_before() {
+        for (params, seed, before) in [
+            ("w=4,h=4,d=easy", "a", 0xb16845d71e547df9),
+            ("w=4,h=4,d=easy", "b", 0x508f9bc5fa6b3203),
+            ("w=7,h=7,d=normal", "a", 0x1cb5c7757dfbbce5),
+            ("w=7,h=7,d=normal", "b", 0xc973ed72e2a90ec3),
+            ("w=10,h=10,d=hard", "a", 0x384a76f4e1dd7a7b),
+            ("w=10,h=10,d=hard", "b", 0x7d57e76adf3c21ad),
+            ("w=15,h=12,d=easy", "a", 0x5583acb179e064bd),
+            ("w=15,h=12,d=easy", "b", 0xa4def9187d1447f3),
+            ("w=40,h=40,d=normal", "a", 0xc57391ec6915aab0),
+            ("w=40,h=40,d=normal", "b", 0x5bde9b5cceeb982b),
+            ("w=41,h=40,d=hard", "a", 0x90fa55b9b954f1bc),
+            ("w=41,h=40,d=hard", "b", 0x623b434f7eb2ca39),
+            ("w=100,h=70,d=easy", "a", 0x677a9283339be3e4),
+            ("w=100,h=70,d=easy", "b", 0xe4a3efb1c008f39d),
+        ] {
+            for params in [params.to_string(), format!("{params},unique=off")] {
+                let desc = generate("masyu", &params, seed).unwrap();
+                let hash = desc.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+                assert_eq!(hash, before, "{params} {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution_by_brute_force() {
+        for (w, h) in [(4, 4), (5, 4), (5, 5), (6, 5)] {
+            for d in ["easy", "normal", "hard"] {
+                for seed in 0..6 {
+                    let game = unique_board(w, h, d, &format!("b{seed}"));
+                    assert_eq!(count_solutions(game.g, &game.circ, 2), 1, "{w}x{h} {d} seed {seed}");
+                }
+            }
+        }
+    }
+
+    /// The way of large boards, on boards small enough to count.
+    #[test]
+    fn a_mended_and_thinned_board_has_one_solution() {
+        for (w, h) in [(4, 4), (5, 4), (6, 5)] {
+            for diff in [EASY, 1] {
+                for seed in 0..6 {
+                    let g = Grid { w, h };
+                    let mut rng = Rng::new(seed);
+                    let (_, mut circ) =
+                        std::iter::repeat_with(|| mend(g, diff != EASY, &mut rng)).flatten().next().unwrap();
+                    spare_circles(g, &mut circ, diff, diff != EASY, &mut rng);
+                    assert_eq!(count_solutions(g, &circ, 2), 1, "{w}x{h} {diff} seed {seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_unique_boards_are_proven() {
+        for (w, h, d) in [(41, 40, "normal"), (60, 45, "easy"), (45, 60, "hard"), (4, 500, "normal")] {
+            let game = unique_board(w, h, d, "large");
+            assert!(solve(game.g, &game.circ, d != "easy"), "{w}x{h} {d}: not proven");
+            let (len, cells) = loop_cells(game.g, &game.sol);
+            assert_eq!(len, cells, "{w}x{h}: more than one loop");
+            let all = candidates(game.g, &game.sol).iter().filter(|&&k| k != 0).count();
+            let shown = game.ncirc as usize;
+            println!("{w}x{h} {d}: {shown} of {all} circles");
+            assert!(shown * 10 <= all * 9, "{w}x{h} {d}: {shown} of {all} circles shown");
+        }
+    }
+
+    #[test]
+    fn unique_is_switched_off_above_the_limit() {
+        let params = |w| crate::normalize("masyu", &format!("w={w},h=200,unique=on")).unwrap();
+        assert!(params(200).contains("unique=on"));
+        assert!(params(201).contains("unique=off"));
     }
 
     fn click(game: &mut Box<dyn Game>, x: f32, y: f32, button: Button) {
