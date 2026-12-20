@@ -58,6 +58,8 @@ impl Puzzle for Akari {
          Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. \
          A lamp lights its row and column up to the next black cell. Lamps may not light each other (they turn red), \
          and a numbered black cell needs exactly that many lamps among its four neighbours. \
+         Its number dims when it has them; with too many the cell turns red, and it gets a red frame when the \
+         sides still open (unlit, no dot) are too few. A dark cell that nothing can light any more turns pale red. \
          Up to about 2500 cells the solution is unique and can be deduced (not always on very narrow boards); larger boards keep every number \
          and any valid arrangement wins."
     }
@@ -133,27 +135,13 @@ impl Puzzle for Akari {
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
         let (w, h, unique, kind, lamp) = parse(desc)?;
         let sol: Vec<u8> = lamp.iter().map(|&l| l as u8).collect();
-        let n = w * h;
-        let mut game = AkariGame {
-            w,
-            h,
-            kind,
-            sol: sol.clone(),
-            mark: sol,
-            lit: vec![0; n],
-            have: vec![0; n],
-            unlit: 0,
-            bad: 0,
-            open: 0,
-            unique,
-            cursor: Cursor::new(w, h),
-        };
+        let mut game = AkariGame::new(w, h, unique, kind, sol);
+        game.mark = game.sol.clone();
         game.recount();
         if !game.solved() {
             return Err("puzzle description is corrupt".into());
         }
-        game.mark = vec![0; n];
-        game.sol = lamp.iter().map(|&l| l as u8).collect();
+        game.mark.fill(0);
         game.recount();
         Ok(Session::boxed(game))
     }
@@ -529,12 +517,78 @@ struct AkariGame {
     cursor: Cursor,
 }
 
+/// How a numbered wall stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Clue {
+    /// Fewer lamps than its number, and room for the rest.
+    Open,
+    Done,
+    /// More lamps than its number.
+    Over,
+    /// The lamps and the free sides together are fewer than its number.
+    Short,
+}
+
 enum AkariMove {
     Set(u32, u8),
     All(Vec<u8>),
 }
 
 impl AkariGame {
+    /// A board with nothing on it.
+    fn new(w: usize, h: usize, unique: bool, kind: Vec<u8>, sol: Vec<u8>) -> Self {
+        let n = w * h;
+        let mut game = AkariGame {
+            w,
+            h,
+            kind,
+            sol,
+            mark: vec![0; n],
+            lit: vec![0; n],
+            have: vec![0; n],
+            unlit: 0,
+            bad: 0,
+            open: 0,
+            unique,
+            cursor: Cursor::new(w, h),
+        };
+        game.recount();
+        game
+    }
+
+    /// Whether a lamp can still go here without seeing another: a white cell
+    /// with no dot and no light on it.
+    fn free(&self, i: usize) -> bool {
+        self.kind[i] == WHITE && self.mark[i] == 0 && self.lit[i] == 0
+    }
+
+    /// The state of the numbered wall `i`. Its sides never see each other, so
+    /// all the free ones can take a lamp at once.
+    fn clue(&self, i: usize) -> Clue {
+        let need = self.kind[i] - 2;
+        match self.have[i].cmp(&need) {
+            std::cmp::Ordering::Equal => Clue::Done,
+            std::cmp::Ordering::Greater => Clue::Over,
+            std::cmp::Ordering::Less => {
+                let free = neighbours(self.w, self.h, i).filter(|&j| self.free(j)).count();
+                if self.have[i] as usize + free < need as usize { Clue::Short } else { Clue::Open }
+            }
+        }
+    }
+
+    /// A dark cell no lamp can light any more: it is dotted, and so is or is
+    /// lit every cell that sees it. Walks its row and column, only for dotted
+    /// dark cells.
+    fn dead(&self, i: usize) -> bool {
+        if self.kind[i] != WHITE || self.lit[i] > 0 || self.mark[i] != 2 {
+            return false;
+        }
+        let w = self.w;
+        let (x0, x1, y0, y1) = extent(w, self.h, &self.kind, i);
+        let (x, y) = (i % w, i / w);
+        !(x0..x1).map(|xx| y * w + xx).chain((y0..y1).map(|yy| yy * w + x)).any(|q| self.free(q))
+    }
+
     fn click(&self, i: usize, button: Button) -> Act<AkariMove> {
         if self.kind[i] != WHITE {
             return Act::None;
@@ -769,11 +823,16 @@ impl Rules for AkariGame {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
         let warm = tint(PALETTE[3], t.cell, 40, 100);
+        // Wrong numbers and hopeless cells are only looked for where each
+        // cell is drawn.
+        let numbers = s == 1 && v.scale >= 9.0;
         let fill = |i: usize| {
             if self.kind[i] != WHITE {
-                t.ink
+                if numbers && self.kind[i] >= 2 && self.clue(i) == Clue::Over { t.err } else { t.ink }
             } else if self.lit[i] > 0 {
                 warm
+            } else if numbers && self.dead(i) {
+                t.err_bg
             } else {
                 t.cell
             }
@@ -804,15 +863,30 @@ impl Rules for AkariGame {
                                 if v.scale >= 8.0 {
                                     c.ring(cx, cy, 0.34, 0.05, if bad { t.err } else { t.ink });
                                 }
+                                if bad && v.scale >= 12.0 {
+                                    // Crossed, so that colour is not all that tells.
+                                    for side in [-0.15, 0.15] {
+                                        c.line(cx - 0.15, cy - side, cx + 0.15, cy + side, 0.08, t.cell);
+                                    }
+                                }
                             }
-                            2 => c.disc(cx, cy, 0.09, t.ink_soft),
+                            2 => c.disc(cx, cy, 0.09, if numbers && self.dead(i) { t.err } else { t.ink_soft }),
                             _ => {}
                         },
                         PLAIN => {}
-                        k if v.scale >= 9.0 => {
-                            let need = k - 2;
-                            let col = if self.have[i] > need { t.err } else { t.cell };
-                            c.num(cx, cy, 0.7, col, need as u64);
+                        k if numbers => {
+                            let state = self.clue(i);
+                            if state == Clue::Short {
+                                // A frame inside the wall, at least 2 px thick.
+                                let d = (2.0 / v.scale).max(0.11);
+                                let (l, u, side) = (x as f32 + 0.04, y as f32 + 0.04, 0.92);
+                                c.rect(l, u, side, d, t.err);
+                                c.rect(l, u + side - d, side, d, t.err);
+                                c.rect(l, u, d, side, t.err);
+                                c.rect(l + side - d, u, d, side, t.err);
+                            }
+                            let col = if state == Clue::Done { t.ink_soft } else { t.cell };
+                            c.num(cx, cy, 0.7, col, (k - 2) as u64);
                         }
                         _ => {}
                     }
@@ -1022,6 +1096,115 @@ mod tests {
         let kind = vec![WHITE; 9];
         let lamp = vec![true; 9];
         assert!(crate::load("akari", &encode(3, 3, false, &kind, &lamp)).is_err());
+    }
+
+    /// Every wall's state and every hopeless cell, worked out from the marks
+    /// alone.
+    fn from_scratch(g: &AkariGame) -> (Vec<Option<Clue>>, Vec<bool>) {
+        let (w, h) = (g.w as i32, g.h as i32);
+        let at = |x: i32, y: i32| (y * w + x) as usize;
+        let white = |x: i32, y: i32| (0..w).contains(&x) && (0..h).contains(&y) && g.kind[at(x, y)] == WHITE;
+        let sides = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        // The cell and all it sees.
+        let sight = |x: i32, y: i32| {
+            let mut out = vec![at(x, y)];
+            for (dx, dy) in sides {
+                let (mut cx, mut cy) = (x + dx, y + dy);
+                while white(cx, cy) {
+                    out.push(at(cx, cy));
+                    (cx, cy) = (cx + dx, cy + dy);
+                }
+            }
+            out
+        };
+        let cells = || (0..h).flat_map(move |y| (0..w).map(move |x| (x, y)));
+        let lit: Vec<bool> = cells().map(|(x, y)| white(x, y) && sight(x, y).iter().any(|&q| g.mark[q] == 1)).collect();
+        let free = |q: usize| g.kind[q] == WHITE && g.mark[q] == 0 && !lit[q];
+        let clues = cells()
+            .map(|(x, y)| {
+                let need = (g.kind[at(x, y)] as usize).checked_sub(2)?;
+                let near: Vec<usize> =
+                    sides.iter().filter(|(dx, dy)| white(x + dx, y + dy)).map(|(dx, dy)| at(x + dx, y + dy)).collect();
+                let have = near.iter().filter(|&&q| g.mark[q] == 1).count();
+                let room = near.iter().filter(|&&q| free(q)).count();
+                Some(match have.cmp(&need) {
+                    std::cmp::Ordering::Equal => Clue::Done,
+                    std::cmp::Ordering::Greater => Clue::Over,
+                    _ if have + room < need => Clue::Short,
+                    _ => Clue::Open,
+                })
+            })
+            .collect();
+        let dead = cells().map(|(x, y)| white(x, y) && !lit[at(x, y)] && !sight(x, y).into_iter().any(free)).collect();
+        (clues, dead)
+    }
+
+    fn shown(g: &AkariGame) -> (Vec<Option<Clue>>, Vec<bool>) {
+        let n = g.w * g.h;
+        ((0..n).map(|i| (g.kind[i] >= 2).then(|| g.clue(i))).collect(), (0..n).map(|i| g.dead(i)).collect())
+    }
+
+    #[test]
+    fn each_state_is_reached_and_undone() {
+        // A wall numbered 2 in the middle of a 3x3 board.
+        let mut kind = vec![WHITE; 9];
+        kind[4] = 2 + 2;
+        let mut g = AkariGame::new(3, 3, false, kind, vec![0; 9]);
+        let mut back = Vec::new();
+        let mut states = vec![g.clue(4)];
+        // Three dots leave one side, too few; then lamps in place of the dots.
+        for (i, v) in [(1, 2), (3, 2), (5, 2), (1, 1), (3, 1), (5, 1)] {
+            back.push(g.apply(AkariMove::Set(i, v)));
+            states.push(g.clue(4));
+            assert_eq!(shown(&g), from_scratch(&g));
+        }
+        use Clue::*;
+        assert_eq!(states, [Open, Open, Open, Short, Open, Done, Over]);
+        for (n, mv) in back.into_iter().enumerate().rev() {
+            g.apply(mv);
+            assert_eq!(g.clue(4), states[n]);
+            assert_eq!(shown(&g), from_scratch(&g));
+        }
+    }
+
+    #[test]
+    fn a_dotted_corner_is_hopeless_until_something_sees_it() {
+        let mut g = AkariGame::new(3, 3, false, vec![WHITE; 9], vec![0; 9]);
+        for i in [0, 1, 2, 3] {
+            g.apply(AkariMove::Set(i, 2));
+            assert!(!g.dead(0));
+        }
+        let back = g.apply(AkariMove::Set(6, 2));
+        assert!(g.dead(0) && !g.dead(1));
+        g.apply(back);
+        assert!(!g.dead(0));
+    }
+
+    #[test]
+    fn states_match_a_recount_in_random_play() {
+        let (mut clues, mut hopeless) = (Vec::new(), 0);
+        for seed in 0..20 {
+            let (_, (w, h, unique, kind, _)) = make(7, 6, 30, seed);
+            let mut g = AkariGame::new(w, h, unique, kind, vec![0; w * h]);
+            let mut rng = Rng::new(seed);
+            for _ in 0..200 {
+                let i = rng.below(w * h);
+                if g.kind[i] != WHITE {
+                    continue;
+                }
+                let mv = [0, 1, 2, 2][rng.below(4)];
+                g.apply(AkariMove::Set(i as u32, mv));
+                let now = shown(&g);
+                assert_eq!(now, from_scratch(&g));
+                for c in now.0.into_iter().flatten() {
+                    if !clues.contains(&c) {
+                        clues.push(c);
+                    }
+                }
+                hopeless += now.1.iter().filter(|&&d| d).count();
+            }
+        }
+        assert!(clues.len() == 4 && hopeless > 0);
     }
 
     #[test]
