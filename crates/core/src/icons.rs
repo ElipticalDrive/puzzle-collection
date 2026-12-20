@@ -101,7 +101,7 @@ pub const RECIPES: &[Recipe] = &[
     board("nonogram", SHADING, "w=4,h=4", "a", "solve").crop(1.95, 0.1, 2.0, 2.0),
     board("norinori", SHADING, "w=5,h=5", "a", "solve"),
     board("numberlink", PATHS, "w=5,h=5,fill=on", "a", "solve").crop(3.0, 0.0, 2.0, 2.0),
-    board("numberpath", PATHS, "w=4,h=4,mode=king", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
+    board("numberpath", PATHS, "w=4,h=4,mode=king,unique=off", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
     board("nurikabe", SHADING, "w=4,h=4", "k", "solve").crop(0.9, 0.9, 2.0, 2.0),
     board("pegs", MOVING, "w=7,h=7,board=cross", "a", ""),
     board("pipes", MOVING, "w=4,h=4,wrap=off,unique=off", "a", "solve"),

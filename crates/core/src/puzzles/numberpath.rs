@@ -11,7 +11,10 @@
 //!    finishes the board, then every given it can spare is taken away again
 //!    (never the first and the last number). The solver only uses sound
 //!    deductions, so a board it finishes has exactly one solution.
-//! 3. Above that, about every third number is given and any valid path wins.
+//! 3. Above that, about every third number is given and any valid path wins,
+//!    unless `unique` is on: then [`local_givens`] gives numbers until
+//!    [`Prover`], which works with the same deductions on short lists of
+//!    cells, finishes the board.
 
 use crate::game::{cell_at, key};
 use crate::{
@@ -28,10 +31,12 @@ const WHOLE_LIMIT: usize = 1500;
 /// Side length the blocks of a large board aim at.
 const BLOCK: usize = 12;
 
-static SPEC: [ParamSpec; 3] = [
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 6),
     ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 6),
     ParamSpec::choice("mode", "Neighbours", &["king", "rook"], 0),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 /// Grid steps: the four sides first, then the four corners.
@@ -61,26 +66,27 @@ impl Puzzle for NumberPath {
         "Every cell gets one number from 1 to the number of cells, and consecutive numbers must be neighbours: \
          by sides or corners in king mode, by sides only in rook mode. Click a cell to select it; then clicking \
          or dragging onto an empty neighbour writes the next number. Or type a number and press Enter (or click \
-         elsewhere). Backspace edits, arrows move, right-click clears. Numbers on shaded cells are given. Up to \
-         400 cells there is exactly one solution; on larger boards any valid path wins."
+         elsewhere). Backspace edits, arrows move, right-click clears. Numbers on shaded cells are given. With \
+         unique solution on there is exactly one solution at every size. With it off, that is so up to 400 \
+         cells, and on larger boards any valid path wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5×5 king", "w=5,h=5,mode=king"),
-            ("5×5 rook", "w=5,h=5,mode=rook"),
-            ("6×6 king", "w=6,h=6,mode=king"),
-            ("6×6 rook", "w=6,h=6,mode=rook"),
-            ("8×8 king", "w=8,h=8,mode=king"),
-            ("8×8 rook", "w=8,h=8,mode=rook"),
-            ("10×10 king", "w=10,h=10,mode=king"),
-            ("10×10 rook", "w=10,h=10,mode=rook"),
-            ("15×15 king", "w=15,h=15,mode=king"),
-            ("40×30 king", "w=40,h=30,mode=king"),
-            ("200×150 king", "w=200,h=150,mode=king"),
-            ("600×400 king", "w=600,h=400,mode=king"),
+            ("5×5 king", "w=5,h=5,mode=king,unique=on"),
+            ("5×5 rook", "w=5,h=5,mode=rook,unique=on"),
+            ("6×6 king", "w=6,h=6,mode=king,unique=on"),
+            ("6×6 rook", "w=6,h=6,mode=rook,unique=on"),
+            ("8×8 king", "w=8,h=8,mode=king,unique=on"),
+            ("8×8 rook", "w=8,h=8,mode=rook,unique=on"),
+            ("10×10 king", "w=10,h=10,mode=king,unique=on"),
+            ("10×10 rook", "w=10,h=10,mode=rook,unique=on"),
+            ("15×15 king", "w=15,h=15,mode=king,unique=on"),
+            ("40×30 king", "w=40,h=30,mode=king,unique=on"),
+            ("200×150 king", "w=200,h=150,mode=king,unique=on"),
+            ("600×400 king", "w=600,h=400,mode=king,unique=on"),
         ]
     }
 
@@ -92,7 +98,13 @@ impl Puzzle for NumberPath {
         for (k, &c) in path.iter().enumerate() {
             sol[c as usize] = k as u32 + 1;
         }
-        let given = if n <= PRUNE_LIMIT { proven_givens(w, h, king, &path, rng) } else { sparse_givens(n, rng) };
+        let given = if n <= PRUNE_LIMIT {
+            proven_givens(w, h, king, &path, rng)
+        } else if p.get("unique") == 1 {
+            local_givens(w, h, king, &path, rng)
+        } else {
+            sparse_givens(n, rng)
+        };
         let mut out = Writer::new();
         out.var(w as u64);
         out.var(h as u64);
@@ -601,6 +613,337 @@ impl Solver {
             }
         }
     }
+}
+
+// ------------------------------------------------------- the local prover
+
+/// Gaps between the numbers [`local_givens`] starts from: 2 to this.
+const START_GAP: usize = 5;
+/// Removals after which a supposition is given up as not refuted.
+const PROBE: usize = 100;
+
+/// The deductions of [`Solver`] for boards of any size: each number keeps a
+/// short list of cells and each cell the numbers it can take, so that a step
+/// costs what it changes, not the size of the board. A list is shortened by
+/// moving the struck entry behind its end, and [`Prover::undo`] gives it back.
+struct Prover {
+    w: usize,
+    h: usize,
+    steps: &'static [(isize, isize)],
+    /// Number `k + 1` can be in `dom[from[k]..][..len[k]]`.
+    dom: Vec<u32>,
+    from: Vec<usize>,
+    len: Vec<u32>,
+    /// Cell `c` can take `hold[held[c]..][..holds[c]]`.
+    hold: Vec<u32>,
+    held: Vec<usize>,
+    holds: Vec<u32>,
+    trail: Vec<(u32, u32)>,
+    numbers: Vec<u32>,
+    cells: Vec<u32>,
+    stamp: Vec<u64>,
+    time: u64,
+    failed: bool,
+}
+
+impl Prover {
+    /// Every number between two givens starts with the cells that are near
+    /// enough to both, going round the given cells.
+    fn new(w: usize, h: usize, king: bool, path: &[u32], given: &[bool]) -> Prover {
+        let n = w * h;
+        let steps = &STEPS[..dirs(king)];
+        let mut p = Prover {
+            w,
+            h,
+            steps,
+            dom: Vec::new(),
+            from: Vec::with_capacity(n),
+            len: Vec::with_capacity(n),
+            hold: Vec::new(),
+            held: vec![0; n],
+            holds: vec![0; n],
+            trail: Vec::new(),
+            numbers: (0..n as u32).collect(),
+            cells: (0..n as u32).collect(),
+            stamp: vec![0; n],
+            time: 0,
+            failed: false,
+        };
+        let mut closed = vec![false; n];
+        for k in (0..n).filter(|&k| given[k]) {
+            closed[path[k] as usize] = true;
+        }
+        // The distance from either end, valid where the mark is this gap's.
+        let mut ends = [(vec![0u32; n], vec![0u32; n], Vec::new()), (vec![0u32; n], vec![0u32; n], Vec::new())];
+        let mut a = 0;
+        for b in 1..n {
+            if !given[b] {
+                continue;
+            }
+            p.push_number(&path[a..=a]);
+            let gap = b - a;
+            if gap > 1 {
+                let mark = a as u32 + 1;
+                for (side, (seen, dist, found)) in ends.iter_mut().enumerate() {
+                    let start = path[if side == 0 { a } else { b }] as usize;
+                    found.clear();
+                    found.push(start as u32);
+                    (seen[start], dist[start]) = (mark, 0);
+                    let mut i = 0;
+                    while i < found.len() {
+                        let c = found[i] as usize;
+                        i += 1;
+                        if dist[c] as usize + 1 >= gap {
+                            continue;
+                        }
+                        for d in around(w, h, steps, c) {
+                            if seen[d] != mark && !closed[d] {
+                                (seen[d], dist[d]) = (mark, dist[c] + 1);
+                                found.push(d as u32);
+                            }
+                        }
+                    }
+                }
+                for k in 1..gap {
+                    let start = p.dom.len();
+                    for &c in &ends[0].2[1..] {
+                        let c = c as usize;
+                        if ends[1].0[c] != mark {
+                            continue;
+                        }
+                        let (x, y) = (ends[0].1[c] as usize, ends[1].1[c] as usize);
+                        // By sides only, the colour of the cell fixes the parity.
+                        if x <= k && y <= gap - k && (king || (k - x) % 2 == 0) {
+                            p.dom.push(c as u32);
+                        }
+                    }
+                    p.from.push(start);
+                    p.len.push((p.dom.len() - start) as u32);
+                    p.failed |= p.dom.len() == start;
+                }
+            }
+            a = b;
+        }
+        p.push_number(&path[n - 1..]);
+        for k in 0..n {
+            for &c in &p.dom[p.from[k]..][..p.len[k] as usize] {
+                p.holds[c as usize] += 1;
+            }
+        }
+        let mut at = 0;
+        for c in 0..n {
+            p.held[c] = at;
+            at += p.holds[c] as usize;
+            p.failed |= p.holds[c] == 0;
+            p.holds[c] = 0;
+        }
+        p.hold = vec![0; at];
+        for k in 0..n {
+            for i in p.from[k]..p.from[k] + p.len[k] as usize {
+                let c = p.dom[i] as usize;
+                p.hold[p.held[c] + p.holds[c] as usize] = k as u32;
+                p.holds[c] += 1;
+            }
+        }
+        p
+    }
+
+    fn push_number(&mut self, cells: &[u32]) {
+        self.from.push(self.dom.len());
+        self.len.push(cells.len() as u32);
+        self.dom.extend_from_slice(cells);
+    }
+
+    /// Strike `cell` from number `k + 1`.
+    fn strike(&mut self, k: usize, cell: usize) {
+        let d = &mut self.dom[self.from[k]..][..self.len[k] as usize];
+        let Some(i) = d.iter().position(|&c| c as usize == cell) else { return };
+        d.swap(i, d.len() - 1);
+        self.len[k] -= 1;
+        let hold = &mut self.hold[self.held[cell]..][..self.holds[cell] as usize];
+        if let Some(i) = hold.iter().position(|&j| j as usize == k) {
+            hold.swap(i, hold.len() - 1);
+            self.holds[cell] -= 1;
+        }
+        self.failed |= self.len[k] == 0 || self.holds[cell] == 0;
+        self.trail.push((k as u32, cell as u32));
+        self.numbers.push(k as u32);
+        self.cells.push(cell as u32);
+    }
+
+    /// Put number `k + 1` into `cell`.
+    fn fix(&mut self, k: usize, cell: usize) {
+        let mut i = 0;
+        while i < self.len[k] as usize {
+            let c = self.dom[self.from[k] + i] as usize;
+            if c == cell {
+                i += 1;
+            } else {
+                self.strike(k, c);
+            }
+        }
+        self.failed |= self.len[k] == 0;
+    }
+
+    /// The deductions of [`Solver::propagate`]. False if `limit` removals
+    /// were not enough to finish.
+    fn propagate(&mut self, limit: usize) -> bool {
+        let stop = self.trail.len().saturating_add(limit);
+        let mut done = true;
+        while !self.failed && done {
+            if let Some(k) = self.numbers.pop() {
+                self.look_at_number(k as usize);
+            } else if let Some(c) = self.cells.pop() {
+                let c = c as usize;
+                if self.holds[c] == 1 {
+                    self.fix(self.hold[self.held[c]] as usize, c);
+                }
+            } else {
+                break;
+            }
+            done = self.trail.len() <= stop;
+        }
+        self.numbers.clear();
+        self.cells.clear();
+        done
+    }
+
+    /// A placed number's cell is closed to the others, and the numbers before
+    /// and after must be beside one of this one's cells.
+    fn look_at_number(&mut self, k: usize) {
+        if self.len[k] == 1 {
+            let c = self.dom[self.from[k]] as usize;
+            while self.holds[c] > 1 {
+                let hold = &self.hold[self.held[c]..][..2];
+                let other = if hold[0] as usize == k { hold[1] } else { hold[0] };
+                self.strike(other as usize, c);
+            }
+        }
+        self.time += 1;
+        for i in self.from[k]..self.from[k] + self.len[k] as usize {
+            for d in around(self.w, self.h, self.steps, self.dom[i] as usize) {
+                self.stamp[d] = self.time;
+            }
+        }
+        for j in [k.wrapping_sub(1), k + 1] {
+            if j >= self.len.len() {
+                continue;
+            }
+            // From the end: a struck entry trades places with the last.
+            for i in (0..self.len[j] as usize).rev() {
+                let c = self.dom[self.from[j] + i] as usize;
+                if self.stamp[c] != self.time {
+                    self.strike(j, c);
+                }
+            }
+        }
+    }
+
+    fn undo(&mut self, mark: usize) {
+        for (k, c) in self.trail.drain(mark..).rev() {
+            self.len[k as usize] += 1;
+            self.holds[c as usize] += 1;
+        }
+        self.failed = false;
+    }
+
+    /// As [`Solver::suppose`], for every number with two or three places.
+    fn suppose(&mut self) -> bool {
+        let mut progress = false;
+        for k in 0..self.len.len() {
+            if !(2..=3).contains(&self.len[k]) {
+                continue;
+            }
+            let mut places = [0u32; 3];
+            let count = self.len[k] as usize;
+            places[..count].copy_from_slice(&self.dom[self.from[k]..][..count]);
+            for &c in &places[..count] {
+                let c = c as usize;
+                if !self.dom[self.from[k]..][..self.len[k] as usize].contains(&(c as u32)) {
+                    continue;
+                }
+                let mark = self.trail.len();
+                self.fix(k, c);
+                self.propagate(PROBE);
+                let refuted = self.failed;
+                self.undo(mark);
+                if refuted {
+                    self.strike(k, c);
+                    self.propagate(usize::MAX);
+                    self.trail.clear();
+                    progress = true;
+                }
+            }
+        }
+        progress
+    }
+
+    fn open(&self, k: usize) -> bool {
+        self.len[k] > 1
+    }
+
+    /// Deduce; where that ends, give the middle of every run of open numbers,
+    /// until every number has its cell.
+    fn finish(&mut self, path: &[u32], given: &mut [bool]) {
+        self.propagate(usize::MAX);
+        self.trail.clear();
+        loop {
+            while self.suppose() {}
+            let (n, mut k, mut any) = (self.len.len(), 0, false);
+            while k < n {
+                if !self.open(k) {
+                    k += 1;
+                    continue;
+                }
+                let end = (k..n).find(|&j| !self.open(j)).unwrap_or(n);
+                let m = k + (end - k) / 2;
+                if self.open(m) {
+                    given[m] = true;
+                    self.fix(m, path[m] as usize);
+                    self.propagate(usize::MAX);
+                    self.trail.clear();
+                    any = true;
+                }
+                k = end;
+            }
+            debug_assert!(!self.failed, "the path itself satisfies every deduction");
+            if !any {
+                return;
+            }
+        }
+    }
+
+    /// True if the deductions alone give every number its cell.
+    #[cfg(test)]
+    fn proves(&mut self) -> bool {
+        self.propagate(usize::MAX);
+        while !self.failed && self.suppose() {}
+        !self.failed && self.len.iter().all(|&l| l == 1)
+    }
+}
+
+/// The cells beside `c`.
+fn around(w: usize, h: usize, steps: &'static [(isize, isize)], c: usize) -> impl Iterator<Item = usize> {
+    let (x, y) = ((c % w) as isize, (c / w) as isize);
+    steps.iter().filter_map(move |&(dx, dy)| {
+        let (x, y) = (x + dx, y + dy);
+        (x >= 0 && y >= 0 && x < w as isize && y < h as isize).then(|| y as usize * w + x as usize)
+    })
+}
+
+/// Givens (indexed by number - 1) that make the solution the only one, on
+/// boards of any size.
+fn local_givens(w: usize, h: usize, king: bool, path: &[u32], rng: &mut Rng) -> Vec<bool> {
+    let n = w * h;
+    let mut given = vec![false; n];
+    let mut k = 0;
+    while k < n {
+        given[k] = true;
+        k += 2 + rng.below(START_GAP - 1);
+    }
+    given[n - 1] = true;
+    Prover::new(w, h, king, path, &given).finish(path, &mut given);
+    given
 }
 
 // -------------------------------------------------------------------- play
@@ -1121,5 +1464,101 @@ mod tests {
         assert!(!play.solved());
         assert!(play.solve() && play.solved());
         assert!(g.given.iter().filter(|&&g| g).count() < 100_000);
+    }
+
+    #[test]
+    fn boards_without_the_setting_are_as_before() {
+        let before: [(usize, usize, &str, &str, u64); 32] = [
+            (3, 3, "king", "a", 0xd0b1d9ab2300c3ae),
+            (3, 3, "king", "b", 0x5703968118335e49),
+            (3, 3, "rook", "a", 0x88deff63c3411f23),
+            (3, 3, "rook", "b", 0xc2e30f560a737332),
+            (6, 6, "king", "a", 0x804c36bdd23d0213),
+            (6, 6, "king", "b", 0xe4e94efd7cdb5a9f),
+            (6, 6, "rook", "a", 0x6c9032e9bdcdef2c),
+            (6, 6, "rook", "b", 0x6f50ff3e639e4aab),
+            (10, 10, "king", "a", 0x4583b1112fbcccb9),
+            (10, 10, "king", "b", 0xff426e03dd3f5b93),
+            (10, 10, "rook", "a", 0x0e4be75a57c3fecf),
+            (10, 10, "rook", "b", 0xa1faa7157386b8f9),
+            (20, 20, "king", "a", 0x7c9176c17401d472),
+            (20, 20, "king", "b", 0x6e1f6dad79f7a33f),
+            (20, 20, "rook", "a", 0x95e6a05444843adb),
+            (20, 20, "rook", "b", 0x831d6de731a5f8c6),
+            (21, 20, "king", "a", 0xdcee6d59b4248f8c),
+            (21, 20, "king", "b", 0xe216a59ec8a5dc4b),
+            (21, 20, "rook", "a", 0x4943c4c18176d20e),
+            (21, 20, "rook", "b", 0x8630813484ffcc1d),
+            (40, 30, "king", "a", 0x464eb30c868105c4),
+            (40, 30, "king", "b", 0x9aa4739e74139187),
+            (40, 30, "rook", "a", 0x78e61ddfbc03864e),
+            (40, 30, "rook", "b", 0xc3bf4a2c665ddc2d),
+            (60, 45, "king", "a", 0xa976a0e930563f77),
+            (60, 45, "king", "b", 0x8850e2fbeb927124),
+            (60, 45, "rook", "a", 0x9a72844b458aff05),
+            (60, 45, "rook", "b", 0xc13d443f9e6fa536),
+            (200, 150, "king", "a", 0x1c195da4b6a9725c),
+            (200, 150, "king", "b", 0xb715788a01569ad0),
+            (200, 150, "rook", "a", 0x7e594117d9a6f845),
+            (200, 150, "rook", "b", 0x63f046aaebb93a71),
+        ];
+        for (w, h, mode, seed, hash) in before {
+            for params in [format!("w={w},h={h},mode={mode}"), format!("w={w},h={h},mode={mode},unique=off")] {
+                let desc = crate::generate("numberpath", &params, seed).unwrap();
+                let x = desc.iter().fold(0xcbf29ce484222325u64, |x, &b| (x ^ b as u64).wrapping_mul(0x100000001b3));
+                assert_eq!(x, hash, "{params} {seed}");
+            }
+        }
+    }
+
+    fn unique(w: usize, h: usize, mode: &str, seed: &str) -> PathGame {
+        parse(&crate::generate("numberpath", &format!("w={w},h={h},mode={mode},unique=on"), seed).unwrap()).unwrap()
+    }
+
+    fn path_of(g: &PathGame) -> Vec<u32> {
+        let mut path = vec![0; g.sol.len()];
+        for (c, &v) in g.sol.iter().enumerate() {
+            path[v as usize - 1] = c as u32;
+        }
+        path
+    }
+
+    #[test]
+    fn the_local_prover_leaves_one_solution() {
+        let mut rng = Rng::new(5);
+        for king in [true, false] {
+            for (w, h) in [(3, 3), (4, 4), (5, 4), (3, 7), (6, 6), (8, 7)] {
+                for seed in 0..60 {
+                    let path = random_path(w, h, king, &mut rng);
+                    let given = local_givens(w, h, king, &path, &mut rng);
+                    let mut sol = vec![0; w * h];
+                    for (k, &c) in path.iter().enumerate() {
+                        sol[c as usize] = k as u32 + 1;
+                    }
+                    let shown = sol.iter().map(|&v| given[v as usize - 1]).collect();
+                    let g = PathGame::new(w, h, king, sol, shown);
+                    assert_eq!(brute(&g), 1, "{w}x{h} {king} {seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unique_boards_above_the_old_limit_are_proven() {
+        for mode in ["king", "rook"] {
+            for (w, h) in [(21, 20), (40, 30), (3, 600), (200, 150)] {
+                let g = unique(w, h, mode, "proof");
+                let given: Vec<bool> = {
+                    let mut given = vec![false; w * h];
+                    for (c, &v) in g.sol.iter().enumerate() {
+                        given[v as usize - 1] = g.given[c];
+                    }
+                    given
+                };
+                assert!(Prover::new(w, h, g.king, &path_of(&g), &given).proves(), "{w}x{h} {mode}");
+                let shown = g.given.iter().filter(|&&g| g).count();
+                assert!(shown * 5 < w * h * 3, "{w}x{h} {mode}: {shown} given");
+            }
+        }
     }
 }
