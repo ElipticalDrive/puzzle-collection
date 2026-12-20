@@ -17,7 +17,9 @@
 //!    possible predecessor, with number arithmetic between known numbers and
 //!    chains, so the shown numbers force exactly one solution. Above the
 //!    limit every [`SHOW_EVERY`]-th number is shown and any numbering that
-//!    follows the arrows and the shown numbers wins.
+//!    follows the arrows and the shown numbers wins, unless unique solution
+//!    is asked for: then the same solver reveals where it stalls at any
+//!    size, finding candidates through [`Far`] and hiding none again.
 //!
 //! Play is by links (successor pointers). A link is accepted only along the
 //! arrow, never into the first cell, and never closing a loop; a cell has at
@@ -65,10 +67,12 @@ const ARROW_SCALE: f32 = 6.0;
 const DIRS: [(isize, isize); 9] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (0, 0)];
 
 static ENDS: [&str; 2] = ["corners", "anywhere"];
-static SPEC: [ParamSpec; 3] = [
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 5),
     ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 5),
     ParamSpec::choice("ends", "Ends", &ENDS, 0),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 impl Puzzle for ArrowPath {
@@ -85,9 +89,10 @@ impl Puzzle for ArrowPath {
         "Drag from a cell to a cell along its arrow (any distance) to link them; the new link replaces links \
          it conflicts with. Right-click a cell to remove its links. Linked chains share a tint, and chains \
          holding a shown number are numbered; a chain whose numbers disagree turns red. Link every cell into \
-         one chain from 1 to the star. Up to 20000 cells the shown numbers allow exactly one solution, found \
-         by reasoning alone; on larger boards every fourth number is shown and any chain that follows the \
-         arrows and the shown numbers wins. Keys: the arrows move a frame; Enter picks up its cell, and Enter \
+         one chain from 1 to the star. With unique solution on the shown numbers allow exactly one solution at \
+         any size, found by reasoning alone; on boards of thousands of cells more than half of the numbers are shown. With it \
+         off that holds up to 20000 cells, while on larger boards every fourth number is shown and any chain \
+         that follows the arrows and the shown numbers wins. Keys: the arrows move a frame; Enter picks up its cell, and Enter \
          on another cell along that arrow links the two and goes on from there (on the same cell it puts it \
          down, on a cell it cannot link to it picks that one up instead). X removes the links of the frame's \
          cell."
@@ -97,14 +102,14 @@ impl Puzzle for ArrowPath {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("4x4", "w=4,h=4,ends=corners"),
-            ("5x5", "w=5,h=5,ends=corners"),
-            ("6x6", "w=6,h=6,ends=corners"),
-            ("7x7", "w=7,h=7,ends=anywhere"),
-            ("10x8", "w=10,h=8,ends=anywhere"),
-            ("20x15", "w=20,h=15,ends=anywhere"),
-            ("100x70", "w=100,h=70,ends=anywhere"),
-            ("1000x700", "w=1000,h=700,ends=anywhere"),
+            ("4x4", "w=4,h=4,ends=corners,unique=on"),
+            ("5x5", "w=5,h=5,ends=corners,unique=on"),
+            ("6x6", "w=6,h=6,ends=corners,unique=on"),
+            ("7x7", "w=7,h=7,ends=anywhere,unique=on"),
+            ("10x8", "w=10,h=8,ends=anywhere,unique=on"),
+            ("20x15", "w=20,h=15,ends=anywhere,unique=on"),
+            ("100x70", "w=100,h=70,ends=anywhere,unique=on"),
+            ("1000x700", "w=1000,h=700,ends=anywhere,unique=on"),
         ]
     }
 
@@ -123,6 +128,8 @@ impl Puzzle for ArrowPath {
         sol[path[n - 1] as usize] = n as u32;
         let shown = if n <= DEDUCE_LIMIT {
             deduce(w, h, &dir, &sol, rng)
+        } else if p.get("unique") == 1 {
+            deduce_far(w, h, &dir, &sol, rng)
         } else {
             sol.iter().map(|&k| k as usize % SHOW_EVERY == 1 || k as usize == n).collect()
         };
@@ -415,6 +422,8 @@ struct Deduce<'a> {
     queue: Vec<u32>,
     queued: Vec<bool>,
     links: usize,
+    /// The index for large boards, used instead of `plist`.
+    far: Option<Box<Far>>,
 }
 
 /// Choose numbers to show so that linking forced cells solves the board:
@@ -443,7 +452,24 @@ fn deduce(w: usize, h: usize, dir: &[u8], sol: &[u32], rng: &mut Rng) -> Vec<boo
     shown
 }
 
+/// [`deduce`] for large boards: no shown number is hidden again, and the
+/// solver's work at a cell does not grow with the board (see [`Far`]).
+fn deduce_far(w: usize, h: usize, dir: &[u8], sol: &[u32], rng: &mut Rng) -> Vec<bool> {
+    let n = w * h;
+    let mut s = Deduce::new_far(w, h, dir);
+    let mut shown: Vec<bool> = sol.iter().map(|&k| k == 1 || k as usize == n).collect();
+    let complete = s.run(&mut shown, sol, Some(rng));
+    debug_assert!(complete);
+    shown
+}
+
 impl<'a> Deduce<'a> {
+    fn new_far(w: usize, h: usize, dir: &'a [u8]) -> Self {
+        let mut s = Deduce::empty(w, h, dir, vec![], vec![]);
+        s.far = Some(Box::new(Far::new(w, h)));
+        s
+    }
+
     fn new(w: usize, h: usize, dir: &'a [u8]) -> Self {
         let n = w * h;
         let mut poff = vec![0u32; n + 1];
@@ -463,10 +489,14 @@ impl<'a> Deduce<'a> {
                 next[d] += 1;
             }
         }
+        Deduce::empty(w, h, dir, poff, plist)
+    }
+
+    fn empty(w: usize, h: usize, dir: &'a [u8], poff: Vec<u32>, plist: Vec<u32>) -> Self {
         Deduce {
             w,
             h,
-            n,
+            n: w * h,
             dir,
             poff,
             plist,
@@ -482,6 +512,7 @@ impl<'a> Deduce<'a> {
             queue: vec![],
             queued: vec![],
             links: 0,
+            far: None,
         }
     }
 
@@ -502,6 +533,9 @@ impl<'a> Deduce<'a> {
         self.queue = (0..n as u32).rev().collect();
         self.queued = vec![true; n];
         self.links = 0;
+        if let Some(far) = self.far.as_deref_mut() {
+            far.reset(self.dir);
+        }
         for c in 0..n {
             if shown[c] && self.num[c] == 0 {
                 self.reveal(c, sol[c]);
@@ -595,7 +629,7 @@ impl<'a> Deduce<'a> {
             (k, 0) => {
                 // d's chain takes k+1..=k+l; then k+l+1, if known, must follow its tail.
                 let l = self.len[rd];
-                if (k + l) as usize > self.n || self.known.range(k + 1..=k + l).next().is_some() {
+                if (k + l) as usize > self.n || self.any_known(k + 1, k + l) {
                     return false;
                 }
                 let e = self.cell[(k + l + 1) as usize];
@@ -605,7 +639,7 @@ impl<'a> Deduce<'a> {
             (0, m) => {
                 // c's chain takes m-l..m; then m-l-1, if known, must lead to its head.
                 let l = self.len[rc];
-                if m <= l || self.known.range(m - l..m).next().is_some() {
+                if m <= l || self.any_known(m - l, m - 1) {
                     return false;
                 }
                 let e = self.cell[(m - l - 1) as usize];
@@ -613,6 +647,16 @@ impl<'a> Deduce<'a> {
                 e == NONE || along(self.w, e as usize, hd, self.dir[e as usize])
             }
             (k, m) => m == k + 1,
+        }
+    }
+
+    /// Whether some number of `lo..=hi` is known. Short runs are read from
+    /// `cell`, which is much faster than asking the ordered set.
+    fn any_known(&self, lo: u32, hi: u32) -> bool {
+        if hi - lo < 32 {
+            self.cell[lo as usize..=hi as usize].iter().any(|&c| c != NONE)
+        } else {
+            self.known.range(lo..=hi).next().is_some()
         }
     }
 
@@ -624,26 +668,61 @@ impl<'a> Deduce<'a> {
             self.num[x] = v;
             self.cell[v as usize] = x as u32;
             self.known.insert(v);
-            if self.pred[x] == NONE {
+            if let Some(far) = self.far.as_deref_mut() {
+                far.numbered(x, self.dir[x]);
+            }
+            if self.pred[x] == NONE || (self.far.is_some() && self.num[self.pred[x] as usize] != 0) {
                 break;
             }
             x = self.pred[x] as usize;
             v -= 1;
         }
         let (lo, mut x, mut v) = (v, c, k);
-        while self.succ[x] != NONE {
+        while self.succ[x] != NONE && (self.far.is_none() || self.num[self.succ[x] as usize] == 0) {
             x = self.succ[x] as usize;
             v += 1;
             self.num[x] = v;
             self.cell[v as usize] = x as u32;
             self.known.insert(v);
+            if let Some(far) = self.far.as_deref_mut() {
+                far.numbered(x, self.dir[x]);
+            }
         }
         // The nearest known numbers on either side: their candidates look
         // ahead to these numbers.
+        // Through the index only the part without numbers is walked, so the
+        // chain's numbers end at its ends. An end whose neighbour in number
+        // is known is as good as linked: nothing else need look at it.
+        let (lo, v) = if self.far.is_some() {
+            let r = self.find(c);
+            let (hd, tl) = (self.head[r] as usize, self.tail[r] as usize);
+            let (lo, v) = (self.num[hd], self.num[tl]);
+            if lo > 1 && self.cell[lo as usize - 1] != NONE {
+                self.taken(self.cell[lo as usize - 1] as usize, hd);
+            }
+            if (v as usize) < self.n && self.cell[v as usize + 1] != NONE {
+                self.taken(tl, self.cell[v as usize + 1] as usize);
+            }
+            (lo, v)
+        } else {
+            (lo, v)
+        };
         let below = self.known.range(..lo).next_back().copied();
         let above = self.known.range(v + 1..).next().copied();
-        for k in below.into_iter().chain(above) {
-            self.push(self.cell[k as usize] as usize);
+        if self.far.is_some() {
+            // There the ends of those chains are what can be linked.
+            if let Some(k) = below {
+                let r = self.find(self.cell[k as usize] as usize);
+                self.push(self.tail[r] as usize);
+            }
+            if let Some(k) = above {
+                let r = self.find(self.cell[k as usize] as usize);
+                self.push(self.head[r] as usize);
+            }
+        } else {
+            for k in below.into_iter().chain(above) {
+                self.push(self.cell[k as usize] as usize);
+            }
         }
     }
 
@@ -658,6 +737,11 @@ impl<'a> Deduce<'a> {
         let (hd, tl) = (self.head[r] as usize, self.tail[r] as usize);
         self.push(hd);
         self.push(tl);
+        if self.far.is_some() {
+            self.wake(hd, true);
+            self.wake(tl, false);
+            return;
+        }
         for i in self.poff[hd]..self.poff[hd + 1] {
             let x = self.plist[i as usize] as usize;
             if self.succ[x] == NONE {
@@ -686,21 +770,88 @@ impl<'a> Deduce<'a> {
             (0, m) if m != 0 => self.number(c, m - 1),
             _ => {}
         }
-        for i in self.poff[d]..self.poff[d + 1] {
-            let x = self.plist[i as usize] as usize;
-            if self.succ[x] == NONE {
-                self.push(x);
+        if let Some(far) = self.far.as_deref_mut() {
+            far.linked(c, d, self.dir[c]);
+            self.wake(d, true);
+            self.wake(c, false);
+        } else {
+            for i in self.poff[d]..self.poff[d + 1] {
+                let x = self.plist[i as usize] as usize;
+                if self.succ[x] == NONE {
+                    self.push(x);
+                }
             }
-        }
-        for y in ray(self.w, self.h, c, self.dir[c]) {
-            if self.pred[y] == NONE {
-                self.push(y);
+            for y in ray(self.w, self.h, c, self.dir[c]) {
+                if self.pred[y] == NONE {
+                    self.push(y);
+                }
             }
         }
         self.touch_ends(c);
     }
 
+    /// Take `c` and `d`, which are to be linked, from the open cells.
+    fn taken(&mut self, c: usize, d: usize) {
+        if let Some(far) = self.far.as_deref_mut() {
+            far.linked(c, d, self.dir[c]);
+        }
+    }
+
+    /// Re-examine the cells that had `c` as one of two candidates: as a
+    /// successor with `into`, as a predecessor without.
+    fn wake(&mut self, c: usize, into: bool) {
+        let Some(far) = self.far.as_deref_mut() else { return };
+        let watch = if into { &mut far.into } else { &mut far.out_of };
+        while let Some(x) = watch.take(c) {
+            if !self.queued[x] {
+                self.queued[x] = true;
+                self.queue.push(x as u32);
+            }
+        }
+    }
+
+    /// [`Deduce::examine`] through the index: two candidates are enough to
+    /// wait until one of them changes.
+    fn examine_far(&mut self, c: usize) {
+        let n = self.n as u32;
+        if self.succ[c] == NONE && self.dir[c] != STAR && self.num[c] != n {
+            let k = self.num[c] as usize;
+            let mut found = Two::default();
+            if k != 0 && self.cell[k + 1] != NONE {
+                found.add(self.cell[k + 1] as usize);
+            } else {
+                let far = self.far.as_deref().unwrap();
+                far.heads_along(c, self.dir[c], k != 0, |y| !self.compat(c, y) || found.add(y));
+            }
+            debug_assert!(found.count > 0, "no successor left for cell {c}");
+            if found.count == 1 {
+                self.link(c, found.cells[0]);
+            } else {
+                self.far.as_deref_mut().unwrap().into.add(c, found.cells);
+            }
+        }
+        if self.pred[c] == NONE && self.num[c] != 1 {
+            let k = self.num[c] as usize;
+            let mut found = Two::default();
+            if k != 0 && self.cell[k - 1] != NONE {
+                found.add(self.cell[k - 1] as usize);
+            } else {
+                let far = self.far.as_deref().unwrap();
+                far.tails_into(c, k != 0, |x| !self.compat(x, c) || found.add(x));
+            }
+            debug_assert!(found.count > 0, "no predecessor left for cell {c}");
+            if found.count == 1 {
+                self.link(found.cells[0], c);
+            } else {
+                self.far.as_deref_mut().unwrap().out_of.add(c, found.cells);
+            }
+        }
+    }
+
     fn examine(&mut self, c: usize) {
+        if self.far.is_some() {
+            return self.examine_far(c);
+        }
         let n = self.n as u32;
         if self.succ[c] == NONE && self.dir[c] != STAR && self.num[c] != n {
             let k = self.num[c];
@@ -738,6 +889,229 @@ impl<'a> Deduce<'a> {
             debug_assert!(count > 0, "no predecessor left for cell {c}");
             if count == 1 {
                 self.link(only, c);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The solver's index for large boards.
+
+/// Up to two candidates of a cell.
+#[derive(Default)]
+struct Two {
+    count: usize,
+    cells: [usize; 2],
+}
+
+impl Two {
+    /// Takes a candidate; whether another one is wanted.
+    fn add(&mut self, c: usize) -> bool {
+        self.cells[self.count] = c;
+        self.count += 1;
+        self.count < 2
+    }
+}
+
+/// Call `f` for the set bits of `lo..hi`, upwards or downwards, while it
+/// returns true; whether it always did.
+fn scan(bits: &[u64], lo: usize, hi: usize, down: bool, mut f: impl FnMut(usize) -> bool) -> bool {
+    if lo >= hi {
+        return true;
+    }
+    let (first, last) = (lo / 64, (hi - 1) / 64);
+    for i in 0..=last - first {
+        let at = if down { last - i } else { first + i };
+        let mut word = bits[at];
+        if at == first {
+            word &= !0 << (lo % 64);
+        }
+        if at == last {
+            word &= !0 >> (63 - (hi - 1) % 64);
+        }
+        while word != 0 {
+            let b = if down { 63 - word.leading_zeros() } else { word.trailing_zeros() };
+            word &= !(1 << b);
+            if !f(at * 64 + b as usize) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// For each cell the cells waiting for it to change, each of them once, in
+/// one pool.
+struct Watch {
+    first: Vec<u32>,
+    /// (waiting cell, next entry); freed entries are chained from `free`.
+    pool: Vec<(u32, u32)>,
+    free: u32,
+    /// The two cells each cell is waiting for.
+    on: Vec<[u32; 2]>,
+}
+
+impl Watch {
+    fn new(n: usize) -> Watch {
+        Watch { first: vec![NONE; n], pool: Vec::new(), free: NONE, on: vec![[NONE; 2]; n] }
+    }
+
+    /// `who` waits for `candidates`, its first two.
+    fn add(&mut self, who: usize, candidates: [usize; 2]) {
+        let before = self.on[who];
+        self.on[who] = candidates.map(|c| c as u32);
+        for at in candidates {
+            if before.contains(&(at as u32)) {
+                continue;
+            }
+            let entry = (who as u32, self.first[at]);
+            self.first[at] = if self.free != NONE {
+                let i = self.free;
+                self.free = self.pool[i as usize].1;
+                self.pool[i as usize] = entry;
+                i
+            } else {
+                self.pool.push(entry);
+                self.pool.len() as u32 - 1
+            };
+        }
+    }
+
+    fn take(&mut self, at: usize) -> Option<usize> {
+        let i = self.first[at];
+        if i == NONE {
+            return None;
+        }
+        let (who, next) = self.pool[i as usize];
+        self.first[at] = next;
+        self.pool[i as usize].1 = self.free;
+        self.free = i;
+        for slot in &mut self.on[who as usize] {
+            if *slot == at as u32 {
+                *slot = NONE;
+            }
+        }
+        Some(who as usize)
+    }
+}
+
+/// The cells still open to a link, as bit sets laid out along the four kinds
+/// of line (rows, falling diagonals, columns, rising diagonals, in the order
+/// of [`DIRS`]), so that a ray is read 64 places at a time. `heads` have no
+/// link in; `tails[d]` have the arrow `d` and no link out. The second of each
+/// pair holds only those without a number: a numbered cell can be linked to a
+/// numbered one only when their numbers follow, which the solver looks up.
+struct Far {
+    w: usize,
+    h: usize,
+    heads: [[Vec<u64>; 2]; 4],
+    tails: [[Vec<u64>; 2]; 8],
+    into: Watch,
+    out_of: Watch,
+}
+
+impl Far {
+    fn new(w: usize, h: usize) -> Far {
+        let set = |o: usize| {
+            let bits = match o {
+                0 | 2 => w * h,
+                _ => (w + h) * h,
+            };
+            [vec![0u64; bits.div_ceil(64)], vec![0u64; bits.div_ceil(64)]]
+        };
+        Far {
+            w,
+            h,
+            heads: std::array::from_fn(set),
+            tails: std::array::from_fn(|d| set(d % 4)),
+            into: Watch::new(w * h),
+            out_of: Watch::new(w * h),
+        }
+    }
+
+    /// The bit of cell `c` in the layout of the lines `o`.
+    fn bit(&self, o: usize, c: usize) -> usize {
+        let (x, y) = (c % self.w, c / self.w);
+        match o {
+            0 => c,
+            1 => (x + self.h - 1 - y) * self.h + y,
+            2 => x * self.h + y,
+            _ => (x + y) * self.h + y,
+        }
+    }
+
+    fn cell(&self, o: usize, bit: usize) -> usize {
+        let (line, y) = (bit / self.h, bit % self.h);
+        match o {
+            0 => bit,
+            1 => y * self.w + line + y + 1 - self.h,
+            2 => y * self.w + line,
+            _ => y * self.w + line - y,
+        }
+    }
+
+    fn put(&mut self, set: fn(&mut Far, usize) -> &mut [Vec<u64>; 2], i: usize, c: usize, on: [Option<bool>; 2]) {
+        let b = self.bit(i % 4, c);
+        for (bits, on) in set(self, i).iter_mut().zip(on) {
+            match on {
+                Some(true) => bits[b / 64] |= 1 << (b % 64),
+                Some(false) => bits[b / 64] &= !(1 << (b % 64)),
+                None => {}
+            }
+        }
+    }
+
+    fn head(&mut self, c: usize, on: [Option<bool>; 2]) {
+        for o in 0..4 {
+            self.put(|f, o| &mut f.heads[o], o, c, on);
+        }
+    }
+
+    fn tail(&mut self, c: usize, d: u8, on: [Option<bool>; 2]) {
+        if d != STAR {
+            self.put(|f, d| &mut f.tails[d], d as usize, c, on);
+        }
+    }
+
+    /// Every cell open and without a number.
+    fn reset(&mut self, dir: &[u8]) {
+        for (c, &d) in dir.iter().enumerate() {
+            self.head(c, [Some(true); 2]);
+            self.tail(c, d, [Some(true); 2]);
+        }
+    }
+
+    fn numbered(&mut self, c: usize, d: u8) {
+        self.head(c, [None, Some(false)]);
+        self.tail(c, d, [None, Some(false)]);
+    }
+
+    fn linked(&mut self, c: usize, d: usize, arrow: u8) {
+        self.head(d, [Some(false); 2]);
+        self.tail(c, arrow, [Some(false); 2]);
+    }
+
+    /// The part of `bits` beyond cell `c` in direction `d`, nearest first.
+    fn beyond(&self, bits: &[u64], c: usize, d: usize, f: &mut dyn FnMut(usize) -> bool) -> bool {
+        let o = d % 4;
+        let stride = if o == 0 { self.w } else { self.h };
+        let at = self.bit(o, c);
+        let start = at - at % stride;
+        let (lo, hi) = if d < 4 { (at + 1, start + stride) } else { (start, at) };
+        scan(bits, lo, hi, d >= 4, |b| f(self.cell(o, b)))
+    }
+
+    /// The open heads along the arrow `d` of `c`; for a numbered `c` only
+    /// those without a number.
+    fn heads_along(&self, c: usize, d: u8, numbered: bool, mut f: impl FnMut(usize) -> bool) {
+        self.beyond(&self.heads[d as usize % 4][numbered as usize], c, d as usize, &mut f);
+    }
+
+    /// The open tails whose arrows pass over `c`, likewise.
+    fn tails_into(&self, c: usize, numbered: bool, mut f: impl FnMut(usize) -> bool) {
+        for d in 0..8 {
+            if !self.beyond(&self.tails[d][numbered as usize], c, (d + 4) % 8, &mut f) {
+                return;
             }
         }
     }
@@ -1522,11 +1896,89 @@ mod tests {
     #[test]
     fn the_largest_preset_generates() {
         let start = std::time::Instant::now();
-        let desc = crate::generate("arrowpath", "w=1000,h=700,ends=anywhere", "big").unwrap();
+        let desc = crate::generate("arrowpath", "w=1000,h=700,ends=anywhere,unique=on", "big").unwrap();
         let mut game = crate::load("arrowpath", &desc).unwrap();
         println!("1000x700: {:.2?}, {} bytes", start.elapsed(), desc.len());
         assert!(game.solve() && game.solved());
         assert!(game.undo() && !game.solved());
+    }
+
+    /// Boards from before the setting unique existed: without it, and with it
+    /// off, they are what they were.
+    #[test]
+    fn boards_with_unique_off_are_what_they_were() {
+        #[rustfmt::skip]
+        let before: [(&str, &str, u64); 16] = [
+            ("w=2,h=2,ends=corners", "a", 0x52c5218932741d12), ("w=2,h=2,ends=corners", "b", 0xdd45bbe029b69c10),
+            ("w=5,h=5,ends=corners", "a", 0x05c57a9ff4f033d0), ("w=5,h=5,ends=corners", "b", 0x50491a92dacc9179),
+            ("w=7,h=7,ends=anywhere", "a", 0x5216c85ce0b43456), ("w=7,h=7,ends=anywhere", "b", 0xc14f2672abea050f),
+            ("w=20,h=15,ends=anywhere", "a", 0xec60d9178c12cd25), ("w=20,h=15,ends=anywhere", "b", 0x9600d6e48d148be6),
+            ("w=100,h=70,ends=anywhere", "a", 0x7c006c22227162d5), ("w=100,h=70,ends=anywhere", "b", 0x4a9af4dc9135e8d1),
+            ("w=141,h=141,ends=corners", "a", 0xe099805a6e3c14c5), ("w=142,h=141,ends=corners", "a", 0x52a2e465a9ed8b5d),
+            ("w=142,h=141,ends=corners", "b", 0x2f7cec739bbcf109), ("w=300,h=200,ends=anywhere", "a", 0x1a01fa260812fc65),
+            ("w=300,h=200,ends=anywhere", "b", 0x5f48a21f117d01c8), ("w=1000,h=700,ends=anywhere", "a", 0xd072922b97ca5b22),
+        ];
+        for (params, seed, want) in before {
+            for params in [params.to_string(), format!("{params},unique=off")] {
+                let desc = crate::generate("arrowpath", &params, seed).unwrap();
+                let hash = desc.iter().fold(0xcbf29ce484222325u64, |x, &b| (x ^ b as u64).wrapping_mul(0x100000001b3));
+                assert_eq!(hash, want, "{params} {seed}");
+            }
+        }
+    }
+
+    /// Link all that follows from the shown numbers, with the solver that
+    /// reads whole rays and not the index, looking at every cell again until
+    /// nothing changes. Whether that is every link.
+    fn proved(p: &Parsed) -> bool {
+        let mut s = Deduce::new(p.w, p.h, &p.dir);
+        let mut shown = p.shown.clone();
+        let mut done = s.run(&mut shown, &p.sol, None);
+        let mut links = 0;
+        while !done && s.links > links {
+            links = s.links;
+            (0..s.n).for_each(|c| s.push(c));
+            while let Some(c) = s.queue.pop() {
+                s.queued[c as usize] = false;
+                s.examine(c as usize);
+            }
+            done = s.links == s.n - 1;
+        }
+        done
+    }
+
+    #[test]
+    fn unique_boards_above_the_old_limit_are_proved() {
+        for (params, seed) in [
+            ("w=142,h=141,ends=corners,unique=on", "a"),
+            ("w=300,h=100,ends=anywhere,unique=on", "b"),
+            ("w=2000,h=11,ends=anywhere,unique=on", "c"),
+            ("w=11,h=1900,ends=corners,unique=on", "d"),
+        ] {
+            let desc = crate::generate("arrowpath", params, seed).unwrap();
+            let p = parse(&desc).unwrap();
+            let shown = p.shown.iter().filter(|&&s| s).count();
+            assert!(p.w * p.h > DEDUCE_LIMIT && shown * 4 < p.w * p.h * 3, "{params}: {shown} shown");
+            assert!(proved(&p), "{params}");
+            let mut game = crate::load("arrowpath", &desc).unwrap();
+            assert!(game.solve() && game.solved());
+        }
+    }
+
+    /// The solver with the index, on boards small enough to count the
+    /// solutions of by trying everything.
+    #[test]
+    fn the_index_leaves_one_solution_on_small_boards() {
+        let mut rng = Rng::from_text("far");
+        for (w, h) in [(2, 2), (2, 7), (7, 2), (3, 3), (4, 4), (5, 4), (5, 5), (6, 6)] {
+            for seed in 0..40 {
+                let mut p = make(&format!("w={w},h={h},ends=anywhere,unique=on"), &seed.to_string());
+                assert_eq!(count(&p, 2), 1, "{w}x{h} seed {seed}");
+                p.shown = deduce_far(w, h, &p.dir, &p.sol, &mut rng);
+                assert_eq!(count(&p, 2), 1, "index, {w}x{h} seed {seed}");
+                assert!(proved(&p), "index, {w}x{h} seed {seed}");
+            }
+        }
     }
 
     #[test]
