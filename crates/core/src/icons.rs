@@ -94,7 +94,7 @@ pub const RECIPES: &[Recipe] = &[
     board("longestrun", SHADING, "w=4,h=4,diff=easy", "k", "solve").crop(0.0, 0.0, 3.0, 3.0),
     board("magnets", FINDING, "w=4,h=4,diff=easy,strip=off", "a", "solve").crop(1.0, 0.0, 2.2, 2.2),
     board("map", DIVIDING, "w=12,h=12,n=8,c=4,s=0,surface=flat", "a", "solve"),
-    board("masyu", PATHS, "w=5,h=5,d=easy", "f", "solve"),
+    board("masyu", PATHS, "w=5,h=5,d=easy,unique=off", "f", "solve"),
     board("mines", FINDING, "w=4,h=4,mines=20", "h", "solve").crop(0.0, 0.0, 2.0, 2.0),
     board("mosaic", SHADING, "w=4,h=4,diff=easy", "a", "solve").crop(1.0, 1.0, 2.0, 2.0),
     board("nearestcorner", PATHS, "w=5,h=5,diff=easy", "d", "solve").crop(0.0, 0.0, 3.0, 3.0),
