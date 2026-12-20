@@ -11,6 +11,13 @@
 //! propagation reaches a contradiction the other one is forced. The solver
 //! only ever makes forced steps, so a finished board is the only solution.
 //! Above the limits every number is kept and any valid answer wins.
+//!
+//! With `unique` on every board is proved to have one solution ([`Proof`]):
+//! the easy rules run with all numbers shown; where they are stuck, slants of
+//! undecided cells are exchanged (keeping the grid free of loops) until they
+//! finish, and numbers are then taken away while the proof still holds: by
+//! whole solves on small boards, on larger ones by deriving again, nearby,
+//! the cells a number had decided.
 
 use crate::game::cell_at;
 use crate::{
@@ -18,6 +25,7 @@ use crate::{
     View, Writer,
 };
 use std::cell::Cell;
+use std::collections::VecDeque;
 
 pub struct Slants;
 
@@ -30,10 +38,12 @@ const HARD_LIMIT: usize = 300;
 const MARGIN: f32 = 0.5;
 
 static DIFF: [&str; 2] = ["easy", "hard"];
-static SPEC: [ParamSpec; 3] = [
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 8),
     ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 8),
     ParamSpec::choice("diff", "Difficulty", &DIFF, 0),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 impl Puzzle for Slants {
@@ -49,27 +59,30 @@ impl Puzzle for Slants {
     fn help(&self) -> &'static str {
         "Click a cell to cycle empty, \\, /, empty; right-click cycles the other way. Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. A number says how many \
          diagonals touch its grid point (grey when met, red when exceeded or out of reach). The diagonals must \
-         never form a closed loop. Up to about 1200 cells a board has exactly one solution (300 cells for hard, \
-         which needs trial and error); on bigger boards every number is shown and any valid answer wins."
+         never form a closed loop. With unique solution on a board of any size has exactly one, found by \
+         reasoning; hard then asks for trial and error in places (on boards of more than about 20000 cells in \
+         some places only). With it off boards up to about 1200 cells (300 for hard) usually have one solution, \
+         bigger ones show every number, and any valid answer wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5x5", "w=5,h=5,diff=easy"),
-            ("8x8", "w=8,h=8,diff=easy"),
-            ("12x10, hard", "w=12,h=10,diff=hard"),
-            ("20x15, hard", "w=20,h=15,diff=hard"),
-            ("40x30", "w=40,h=30,diff=easy"),
-            ("200x140", "w=200,h=140,diff=easy"),
-            ("1500x1000", "w=1500,h=1000,diff=easy"),
+            ("5x5", "w=5,h=5,diff=easy,unique=on"),
+            ("8x8", "w=8,h=8,diff=easy,unique=on"),
+            ("12x10, hard", "w=12,h=10,diff=hard,unique=on"),
+            ("20x15, hard", "w=20,h=15,diff=hard,unique=on"),
+            ("40x30", "w=40,h=30,diff=easy,unique=on"),
+            ("200x140", "w=200,h=140,diff=easy,unique=on"),
+            ("1500x1000", "w=1500,h=1000,diff=easy,unique=on"),
         ]
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let (sol, shown) = make(w, h, p.get("diff") == 1, rng);
+        let hard = p.get("diff") == 1;
+        let (sol, shown) = if p.get("unique") == 1 { make_unique(w, h, hard, rng)? } else { make(w, h, hard, rng) };
         let mut out = Writer::new();
         out.var(w as u64);
         out.var(h as u64);
@@ -237,6 +250,535 @@ fn make(w: usize, h: usize, hard: bool, rng: &mut Rng) -> (Vec<u8>, Vec<bool>) {
         }
     }
     (sol, shown)
+}
+
+/// A solution and numbers that the easy rules (with `hard`, also trial and
+/// error) finish: the only solution.
+fn make_unique(w: usize, h: usize, hard: bool, rng: &mut Rng) -> Result<(Vec<u8>, Vec<bool>), String> {
+    for _ in 0..1000 {
+        let mut proof = Proof::new(w, h, fill(w, h, rng), vec![true; (w + 1) * (h + 1)]);
+        if !proof.complete(rng) {
+            continue;
+        }
+        let area = w * h;
+        let mut order: Vec<u32> = (0..((w + 1) * (h + 1)) as u32).collect();
+        rng.shuffle(&mut order);
+        if area <= EASY_LIMIT {
+            let search = hard && area <= HARD_LIMIT;
+            let mut clue: Vec<i8> = proof.num.iter().map(|&n| n as i8).collect();
+            for &p in &order {
+                let keep = clue[p as usize];
+                clue[p as usize] = -1;
+                if !solves(w, h, &clue, search) {
+                    clue[p as usize] = keep;
+                }
+            }
+            let shown: Vec<bool> = clue.iter().map(|&n| n >= 0).collect();
+            if !hard || search {
+                return Ok((proof.sol, shown));
+            }
+            // Hard above the limit of whole solves: trial and error nearby.
+            proof = Proof::new(w, h, proof.sol, shown);
+            proof.solve();
+        }
+        // Block by block: points far apart in memory cost time.
+        let pw = w + 1;
+        order.sort_by_key(|&p| (p as usize / pw / BLOCK, p as usize % pw / BLOCK));
+        proof.prune(&order, hard);
+        return Ok((proof.sol, proof.shown));
+    }
+    Err("no board with one solution was found".into())
+}
+
+/// Not yet decided (`Proof::time`), or decided by no number (`Proof::why`).
+const NONE: u32 = u32::MAX;
+/// Grid points followed from each end before an exchange is given up.
+const PATH_LIMIT: usize = 2000;
+/// Side of the blocks of points pruned one after another on large boards.
+const BLOCK: usize = 16;
+/// How far from a number the cells it decided are derived again.
+const RADIUS: usize = 3;
+/// Grid points followed to see a loop while doing that.
+const NEAR_LIMIT: usize = 24;
+/// Numbers per board that may be taken away by trial and error nearby.
+const TRIALS: usize = 20_000;
+
+/// A proof by forced steps that a solution is the only one. Every decided cell
+/// has the time it was decided and the point whose number decided it; it
+/// follows from the cells of earlier times.
+struct Proof {
+    w: usize,
+    h: usize,
+    sol: Vec<u8>,
+    /// Diagonals of the solution at each point.
+    num: Vec<u8>,
+    shown: Vec<bool>,
+    time: Vec<u32>,
+    why: Vec<u32>,
+    clock: u32,
+    /// Points joined by decided diagonals.
+    uf: Vec<u32>,
+    queue: VecDeque<u32>,
+    /// Numbers a trial relied on: not to be taken away.
+    locked: Vec<bool>,
+    /// Cells derived in the current look around a number, and in the current
+    /// trial (with the diagonal tried).
+    mark: Vec<u32>,
+    tried: Vec<(u32, u8)>,
+    look: u32,
+    trial: u32,
+    /// Points visited by the current search, and the cell each was reached by.
+    seen: Vec<u32>,
+    via: Vec<u32>,
+    search: u32,
+    stack: Vec<u32>,
+}
+
+impl Proof {
+    fn new(w: usize, h: usize, sol: Vec<u8>, shown: Vec<bool>) -> Self {
+        let (n, np) = (w * h, (w + 1) * (h + 1));
+        Proof {
+            w,
+            h,
+            num: counts(w, h, &sol),
+            sol,
+            queue: (0..np as u32).filter(|&p| shown[p as usize]).collect(),
+            shown,
+            time: vec![NONE; n],
+            why: vec![NONE; n],
+            clock: 0,
+            uf: (0..np as u32).collect(),
+            locked: vec![false; np],
+            mark: vec![0; n],
+            tried: vec![(0, 0); n],
+            look: 0,
+            trial: 0,
+            seen: vec![0; np],
+            via: vec![0; np],
+            search: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    fn corners(&self, c: usize) -> [usize; 4] {
+        let tl = c / self.w * (self.w + 1) + c % self.w;
+        [tl, tl + 1, tl + self.w + 1, tl + self.w + 2]
+    }
+
+    fn decide(&mut self, c: usize, why: u32) {
+        self.time[c] = self.clock;
+        self.clock += 1;
+        self.why[c] = why;
+        let (a, b) = ends(self.w, c, self.sol[c]);
+        let (ra, rb) = (find(&mut self.uf, a as u32), find(&mut self.uf, b as u32));
+        self.uf[ra as usize] = rb;
+        for p in self.corners(c) {
+            self.queue.push_back(p as u32);
+        }
+    }
+
+    fn check(&mut self, p: usize) {
+        if !self.shown[p] {
+            return;
+        }
+        let (adj, m) = around(self.w, self.h, p);
+        let (mut t, mut u) = (0, 0);
+        for &(c, v) in &adj[..m] {
+            if self.time[c] == NONE {
+                u += 1;
+            } else if self.sol[c] == v {
+                t += 1;
+            }
+        }
+        if u > 0 && (t == self.num[p] || t + u == self.num[p]) {
+            for &(c, _) in &adj[..m] {
+                if self.time[c] == NONE {
+                    self.decide(c, p as u32);
+                }
+            }
+        }
+    }
+
+    fn drain(&mut self) {
+        while let Some(p) = self.queue.pop_front() {
+            self.check(p as usize);
+        }
+    }
+
+    /// Applies the numbers and the loop rule as far as they go; returns the
+    /// cells left undecided.
+    fn solve(&mut self) -> Vec<u32> {
+        let mut open: Vec<u32> = (0..(self.w * self.h) as u32).filter(|&c| self.time[c as usize] == NONE).collect();
+        loop {
+            self.drain();
+            let before = self.clock;
+            open.retain(|&c| {
+                let c = c as usize;
+                if self.time[c] != NONE {
+                    return false;
+                }
+                let (a, b) = ends(self.w, c, 3 - self.sol[c]);
+                let looping = find(&mut self.uf, a as u32) == find(&mut self.uf, b as u32);
+                if looping {
+                    self.decide(c, NONE);
+                }
+                !looping
+            });
+            if before == self.clock && self.queue.is_empty() {
+                return open;
+            }
+        }
+    }
+
+    /// Changes the solution where the rules are stuck until they finish; false
+    /// if no change was possible.
+    fn complete(&mut self, rng: &mut Rng) -> bool {
+        loop {
+            let mut open = self.solve();
+            if open.is_empty() {
+                return true;
+            }
+            rng.shuffle(&mut open);
+            let before = self.clock;
+            for &c in &open {
+                self.mend(c as usize, rng);
+            }
+            if before == self.clock {
+                return false;
+            }
+        }
+    }
+
+    /// If cell `c` is the only undecided cell of a corner that disagrees with
+    /// the others, turns it, so that the corner's number decides them all.
+    fn mend(&mut self, c: usize, rng: &mut Rng) {
+        if self.time[c] != NONE {
+            return;
+        }
+        for p in self.corners(c) {
+            let (adj, m) = around(self.w, self.h, p);
+            let (mut same, mut other, mut toward) = (0, 0, false);
+            for &(d, v) in &adj[..m] {
+                if d == c {
+                    toward = self.sol[c] == v;
+                }
+            }
+            for &(d, v) in &adj[..m] {
+                if d != c && self.time[d] == NONE {
+                    if (self.sol[d] == v) == toward { same += 1 } else { other += 1 }
+                }
+            }
+            if self.shown[p] && same == 0 && other > 0 && self.exchange(c, p, rng) {
+                self.drain();
+                return;
+            }
+        }
+    }
+
+    /// Turns undecided cell `c` and, where that would close a loop, another
+    /// undecided cell on the loop, away from point `p`. Only numbers of points
+    /// with undecided cells change, and no decision rested on those.
+    fn exchange(&mut self, c: usize, p: usize, rng: &mut Rng) -> bool {
+        let (a, b) = ends(self.w, c, 3 - self.sol[c]);
+        let Some(path) = self.path(a, b) else { return false };
+        if !path.is_empty() {
+            let (adj, m) = around(self.w, self.h, p);
+            let free: Vec<usize> =
+                path.into_iter().filter(|&d| self.time[d] == NONE && !adj[..m].iter().any(|&(e, _)| e == d)).collect();
+            if free.is_empty() {
+                return false;
+            }
+            self.turn(free[rng.below(free.len())]);
+        }
+        self.turn(c);
+        true
+    }
+
+    fn turn(&mut self, c: usize) {
+        let (a, b) = ends(self.w, c, self.sol[c]);
+        self.num[a] -= 1;
+        self.num[b] -= 1;
+        self.sol[c] = 3 - self.sol[c];
+        let (a, b) = ends(self.w, c, self.sol[c]);
+        self.num[a] += 1;
+        self.num[b] += 1;
+        for p in self.corners(c) {
+            self.queue.push_back(p as u32);
+        }
+    }
+
+    /// The cells of the solution's path from `a` to `b`, empty if they are not
+    /// joined; `None` if that takes too long to tell.
+    fn path(&mut self, a: usize, b: usize) -> Option<Vec<usize>> {
+        self.search += 2;
+        let marks = [self.search, self.search + 1];
+        let mut ends_of = [vec![a], vec![b]];
+        let mut at = [0, 0];
+        self.seen[a] = marks[0];
+        self.seen[b] = marks[1];
+        (self.via[a], self.via[b]) = (NONE, NONE);
+        loop {
+            for s in 0..2 {
+                let Some(&q) = ends_of[s].get(at[s]) else { return Some(Vec::new()) };
+                at[s] += 1;
+                if at[s] > PATH_LIMIT {
+                    return None;
+                }
+                let (adj, m) = around(self.w, self.h, q);
+                for &(c, v) in &adj[..m] {
+                    if self.sol[c] != v || self.via[q] == c as u32 {
+                        continue;
+                    }
+                    let (x, y) = ends(self.w, c, v);
+                    let r = x + y - q;
+                    if self.seen[r] == marks[1 - s] {
+                        let mut path = vec![c];
+                        for mut end in [q, r] {
+                            while self.via[end] != NONE {
+                                let d = self.via[end] as usize;
+                                path.push(d);
+                                let (x, y) = ends(self.w, d, self.sol[d]);
+                                end = x + y - end;
+                            }
+                        }
+                        return Some(path);
+                    }
+                    self.seen[r] = marks[s];
+                    self.via[r] = c as u32;
+                    ends_of[s].push(r);
+                }
+            }
+        }
+    }
+
+    /// The diagonal of cell `c` as known at time `t`, in the current look and
+    /// (if `trying`) trial; 0 if unknown.
+    fn known(&self, c: usize, t: u32, trying: bool) -> u8 {
+        if self.time[c] < t || self.mark[c] == self.look {
+            self.sol[c]
+        } else if trying && self.tried[c].0 == self.trial {
+            self.tried[c].1
+        } else {
+            0
+        }
+    }
+
+    /// Whether known diagonals nearby join `a` and `b`.
+    fn linked(&mut self, a: usize, b: usize, t: u32, trying: bool) -> bool {
+        self.search += 2;
+        self.stack.clear();
+        self.stack.push(a as u32);
+        self.seen[a] = self.search;
+        let mut left = NEAR_LIMIT;
+        while let Some(q) = self.stack.pop() {
+            let q = q as usize;
+            let (adj, m) = around(self.w, self.h, q);
+            for &(c, v) in &adj[..m] {
+                if self.known(c, t, trying) != v {
+                    continue;
+                }
+                let (x, y) = ends(self.w, c, v);
+                let r = x + y - q;
+                if r == b {
+                    return true;
+                }
+                if self.seen[r] != self.search {
+                    self.seen[r] = self.search;
+                    self.stack.push(r as u32);
+                }
+            }
+            left -= 1;
+            if left == 0 {
+                break;
+            }
+        }
+        false
+    }
+
+    /// The cells within `r` of point `p`.
+    fn near(&self, p: usize, r: usize) -> impl Iterator<Item = usize> + use<> {
+        let w = self.w;
+        let (px, py) = (p % (w + 1), p / (w + 1));
+        let xs = px.saturating_sub(r)..(px + r).min(w);
+        (py.saturating_sub(r)..(py + r).min(self.h)).flat_map(move |y| xs.clone().map(move |x| y * w + x))
+    }
+
+    /// Takes away the numbers, in `order`, whose cells follow without them.
+    fn prune(&mut self, order: &[u32], hard: bool) {
+        self.pass(order, 0);
+        // Trial and error only on what the rules alone could not take away.
+        if hard {
+            self.pass(order, TRIALS);
+        }
+    }
+
+    fn pass(&mut self, order: &[u32], mut trials: usize) {
+        let trying = trials > 0;
+        let mut goals = Vec::new();
+        let mut derived = Vec::new();
+        for &p in order {
+            let p = p as usize;
+            if !self.shown[p] || self.locked[p] || (trying && trials == 0) {
+                continue;
+            }
+            let (adj, m) = around(self.w, self.h, p);
+            goals.clear();
+            goals.extend(adj[..m].iter().map(|a| a.0).filter(|&c| self.why[c] == p as u32));
+            self.shown[p] = false;
+            let Some(t) = goals.iter().map(|&c| self.time[c]).min() else { continue };
+            self.look += 1;
+            derived.clear();
+            let mut found = self.derive(p, &goals, t, &mut derived);
+            if !found && trials > 0 {
+                trials -= 1;
+                found = self.derive_by_trial(p, &goals, t, &mut derived);
+            }
+            if found {
+                for &(c, why) in &derived {
+                    self.time[c] = t;
+                    self.why[c] = why;
+                }
+            } else {
+                self.shown[p] = true;
+            }
+        }
+    }
+
+    /// Records cell `c` as following from time `t`.
+    fn note(&mut self, c: usize, why: u32, derived: &mut Vec<(usize, u32)>) {
+        self.mark[c] = self.look;
+        derived.push((c, why));
+    }
+
+    /// Whether the numbers and the loop rule near `p` decide all of `goals`
+    /// from the cells of before `t`.
+    fn derive(&mut self, p: usize, goals: &[usize], t: u32, derived: &mut Vec<(usize, u32)>) -> bool {
+        let w = self.w;
+        let (px, py) = (p % (w + 1), p / (w + 1));
+        loop {
+            let before = derived.len();
+            for y in py.saturating_sub(RADIUS - 1)..(py + RADIUS).min(self.h + 1) {
+                for x in px.saturating_sub(RADIUS - 1)..(px + RADIUS).min(w + 1) {
+                    let q = y * (w + 1) + x;
+                    if !self.shown[q] {
+                        continue;
+                    }
+                    let (adj, m) = around(w, self.h, q);
+                    let (mut on, mut u) = (0, 0);
+                    for &(c, v) in &adj[..m] {
+                        match self.known(c, t, false) {
+                            0 => u += 1,
+                            k if k == v => on += 1,
+                            _ => {}
+                        }
+                    }
+                    if u > 0 && (on == self.num[q] || on + u == self.num[q]) {
+                        for &(c, _) in &adj[..m] {
+                            if self.known(c, t, false) == 0 {
+                                self.note(c, q as u32, derived);
+                            }
+                        }
+                    }
+                }
+            }
+            if goals.iter().all(|&c| self.known(c, t, false) != 0) {
+                return true;
+            }
+            if derived.len() > before {
+                continue;
+            }
+            // The loop rule, which costs more, only when the numbers are stuck.
+            for c in self.near(p, RADIUS - 1) {
+                if self.known(c, t, false) == 0 {
+                    let (a, b) = ends(w, c, 3 - self.sol[c]);
+                    if self.linked(a, b, t, false) {
+                        self.note(c, NONE, derived);
+                    }
+                }
+            }
+            if derived.len() == before {
+                return false;
+            }
+        }
+    }
+
+    /// `derive`, also forcing cells whose other diagonal leads to a
+    /// contradiction nearby.
+    fn derive_by_trial(&mut self, p: usize, goals: &[usize], t: u32, derived: &mut Vec<(usize, u32)>) -> bool {
+        loop {
+            let mut progress = false;
+            for c in self.near(p, RADIUS - 1) {
+                if self.known(c, t, false) == 0 && self.refuted(p, c, t) {
+                    self.note(c, NONE, derived);
+                    progress = true;
+                    if self.derive(p, goals, t, derived) {
+                        return true;
+                    }
+                }
+            }
+            if !progress {
+                return false;
+            }
+        }
+    }
+
+    /// Whether the other diagonal in cell `c` contradicts the numbers or the
+    /// loop rule near `p`. The numbers that show it are locked.
+    fn refuted(&mut self, p: usize, c: usize, t: u32) -> bool {
+        let w = self.w;
+        let (px, py) = (p % (w + 1), p / (w + 1));
+        self.trial += 1;
+        self.tried[c] = (self.trial, 3 - self.sol[c]);
+        let (a, b) = ends(w, c, 3 - self.sol[c]);
+        // A cell closes a loop if its ends are joined by other cells.
+        if self.linked(a, b, t, false) {
+            return true;
+        }
+        let mut used = Vec::new();
+        loop {
+            let mut progress = false;
+            for y in py.saturating_sub(RADIUS - 1)..(py + RADIUS).min(self.h + 1) {
+                for x in px.saturating_sub(RADIUS - 1)..(px + RADIUS).min(w + 1) {
+                    let q = y * (w + 1) + x;
+                    if !self.shown[q] {
+                        continue;
+                    }
+                    let (adj, m) = around(w, self.h, q);
+                    let (mut on, mut u) = (0, 0);
+                    for &(d, v) in &adj[..m] {
+                        match self.known(d, t, true) {
+                            0 => u += 1,
+                            k if k == v => on += 1,
+                            _ => {}
+                        }
+                    }
+                    let n = self.num[q];
+                    let mut wrong = on > n || on + u < n;
+                    if !wrong && u > 0 && (on == n || on + u == n) {
+                        used.push(q);
+                        progress = true;
+                        for &(d, v) in &adj[..m] {
+                            if self.known(d, t, true) == 0 {
+                                let set = if on == n { 3 - v } else { v };
+                                let (a, b) = ends(w, d, set);
+                                wrong |= self.linked(a, b, t, true);
+                                self.tried[d] = (self.trial, set);
+                            }
+                        }
+                    }
+                    if wrong {
+                        for q in used.into_iter().chain([q]) {
+                            self.locked[q] = true;
+                        }
+                        return true;
+                    }
+                }
+            }
+            if !progress {
+                return false;
+            }
+        }
+    }
 }
 
 fn solves(w: usize, h: usize, clue: &[i8], search: bool) -> bool {
@@ -791,6 +1333,89 @@ mod tests {
         click(&mut *game, 0, 0, Button::Left);
         click(&mut *game, 0, 0, Button::Left);
         assert!(game.solved());
+    }
+
+    #[test]
+    fn unique_boards_have_one_solution() {
+        for (w, h) in [(2, 2), (2, 7), (3, 3), (4, 4), (3, 5), (5, 4), (5, 5), (7, 3)] {
+            for seed in 0..if w * h > 20 { 2 } else { 12 } {
+                for hard in [false, true] {
+                    let (sol, shown) = make_unique(w, h, hard, &mut Rng::new(seed)).unwrap();
+                    assert!(!has_loop(w, h, &sol));
+                    assert_eq!(brute(w, h, &clue_of(w, h, &sol, &shown)), 1, "{w}x{h} seed {seed} hard={hard}");
+                }
+            }
+        }
+    }
+
+    /// The local pruning of large boards, on boards a count can check.
+    #[test]
+    fn local_pruning_keeps_one_solution() {
+        for (w, h) in [(4, 4), (5, 4), (3, 7)] {
+            for seed in 0..12 {
+                for hard in [false, true] {
+                    let mut rng = Rng::new(seed);
+                    let mut proof = Proof::new(w, h, fill(w, h, &mut rng), vec![true; (w + 1) * (h + 1)]);
+                    assert!(proof.complete(&mut rng));
+                    let mut order: Vec<u32> = (0..proof.num.len() as u32).collect();
+                    rng.shuffle(&mut order);
+                    proof.prune(&order, hard);
+                    assert!(proof.shown.iter().any(|&s| !s));
+                    let clue = clue_of(w, h, &proof.sol, &proof.shown);
+                    assert_eq!(brute(w, h, &clue), 1, "{w}x{h} seed {seed} hard={hard}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unique_boards_above_the_limits_are_proved() {
+        for (w, h, hard) in [(22, 15, true), (50, 30, false), (50, 30, true), (100, 70, false), (2, 700, false)] {
+            for seed in 0..3 {
+                let (sol, shown) = make_unique(w, h, hard, &mut Rng::new(seed)).unwrap();
+                assert!(!has_loop(w, h, &sol));
+                let clue = clue_of(w, h, &sol, &shown);
+                assert!(solves(w, h, &clue, hard), "{w}x{h} seed {seed} hard={hard}");
+                let count = shown.iter().filter(|&&s| s).count();
+                assert!(count * 3 < shown.len() * 2, "{w}x{h}: {count} of {}", shown.len());
+            }
+        }
+    }
+
+    #[test]
+    fn without_unique_the_boards_are_those_of_before() {
+        for (params, seed, before) in [
+            ("", "a", 0x18c8_cfe8u32),
+            ("w=5,h=5,diff=easy", "b", 0xeeab_c820),
+            ("w=12,h=10,diff=hard", "c", 0x6134_4034),
+            ("w=20,h=15,diff=hard", "d", 0x875f_80ad),
+            ("w=22,h=15,diff=hard", "e", 0x85ac_4825),
+            ("w=40,h=30,diff=easy", "f", 0xb688_1356),
+            ("w=40,h=31,diff=easy", "g", 0x0f73_cc83),
+            ("w=200,h=140,diff=easy", "h", 0x2ce1_62e7),
+            ("w=2,h=2,diff=hard", "i", 0x7560_f66f),
+        ] {
+            let hash = |params: &str| {
+                let d = generate("slants", params, seed).unwrap();
+                d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+            };
+            assert_eq!(hash(params), before, "{params}");
+            let off = if params.is_empty() { "unique=off".into() } else { format!("{params},unique=off") };
+            assert_eq!(hash(&off), before, "{off}");
+        }
+    }
+
+    /// Run with `--release -- --ignored --nocapture unique_shares`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn unique_shares() {
+        for (w, h, hard) in [(20, 15, false), (20, 15, true), (40, 30, false), (200, 140, false), (200, 140, true)] {
+            let share = |s: &[bool]| 100 * s.iter().filter(|&&s| s).count() / s.len();
+            let off = make(w, h, hard, &mut Rng::new(1)).1;
+            let t = std::time::Instant::now();
+            let on = make_unique(w, h, hard, &mut Rng::new(1)).unwrap().1;
+            println!("{w}x{h} hard={hard}: shown {}% off, {}% on, {:?}", share(&off), share(&on), t.elapsed());
+        }
     }
 
     #[test]
