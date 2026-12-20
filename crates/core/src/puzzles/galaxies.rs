@@ -21,6 +21,10 @@
 //!    solver runs again, until everything is decided.
 //! 3. Above the limit any valid division wins.
 //!
+//! With `unique` on, [`make_unique`] replaces 2 and 3 at every size: a
+//! [`Proof`] with sparse candidate lists reasons the same way, and where it is
+//! stuck the competing galaxies are refilled and it goes on.
+//!
 //! Play: the player draws walls on edges. A region closed by walls that holds
 //! one dot, is symmetric about it and has no wall inside is shaded as
 //! complete, whatever the rest of the board looks like. A move floods (with an
@@ -55,10 +59,12 @@ const MERGE_PASSES: usize = 6;
 const MAX_GALAXY: usize = 4096;
 
 static DIFF: [&str; 2] = ["easy", "hard"];
-static SPEC: [ParamSpec; 3] = [
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7),
     ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7),
     ParamSpec::choice("diff", "Difficulty", &DIFF, 0),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 impl Puzzle for Galaxies {
@@ -74,9 +80,9 @@ impl Puzzle for Galaxies {
     fn help(&self) -> &'static str {
         "Click an edge between two cells to draw or erase a wall; drag along edges to draw several. Every region \
          the walls enclose must hold exactly one dot and map onto itself when turned half a turn around that \
-         dot. Once no wall end is left loose, finished regions are tinted. Boards of up to 2500 cells (50x50) \
-         have exactly one solution, found by reasoning (hard ones may need a case tried ahead); larger boards \
-         accept any valid division. Keys: the arrows move a frame, Enter draws or erases the wall on the right of its \
+         dot. Once no wall end is left loose, finished regions are tinted. With unique solution on a board of any \
+         size has exactly one solution, found by reasoning (hard ones may need a case tried ahead). With it off \
+         that is so only up to 2500 cells (50x50); larger boards accept any valid division. Keys: the arrows move a frame, Enter draws or erases the wall on the right of its \
          cell, X the one below it."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -84,15 +90,15 @@ impl Puzzle for Galaxies {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5x5 easy", "w=5,h=5,diff=easy"),
-            ("7x7 easy", "w=7,h=7,diff=easy"),
-            ("7x7 hard", "w=7,h=7,diff=hard"),
-            ("10x10 easy", "w=10,h=10,diff=easy"),
-            ("10x10 hard", "w=10,h=10,diff=hard"),
-            ("15x15 hard", "w=15,h=15,diff=hard"),
-            ("25x20 hard", "w=25,h=20,diff=hard"),
-            ("100x70", "w=100,h=70,diff=easy"),
-            ("500x350", "w=500,h=350,diff=easy"),
+            ("5x5 easy", "w=5,h=5,diff=easy,unique=on"),
+            ("7x7 easy", "w=7,h=7,diff=easy,unique=on"),
+            ("7x7 hard", "w=7,h=7,diff=hard,unique=on"),
+            ("10x10 easy", "w=10,h=10,diff=easy,unique=on"),
+            ("10x10 hard", "w=10,h=10,diff=hard,unique=on"),
+            ("15x15 hard", "w=15,h=15,diff=hard,unique=on"),
+            ("25x20 hard", "w=25,h=20,diff=hard,unique=on"),
+            ("100x70", "w=100,h=70,diff=easy,unique=on"),
+            ("500x350", "w=500,h=350,diff=easy,unique=on"),
         ]
     }
 
@@ -102,7 +108,8 @@ impl Puzzle for Galaxies {
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let g = make(w, h, p.get("diff") == 1, rng);
+        let hard = p.get("diff") == 1;
+        let g = if p.get("unique") == 1 { make_unique(w, h, hard, rng) } else { make(w, h, hard, rng) };
         let mut out = Writer::new();
         out.var(w as u64);
         out.var(h as u64);
@@ -447,7 +454,11 @@ fn make(w: usize, h: usize, hard: bool, rng: &mut Rng) -> Gen {
         }
         compact(&mut owner, &mut dots);
     }
-    // Sort the dots by row, then column, and renumber the regions to match.
+    sorted(owner, dots, proven)
+}
+
+/// Sort the dots by row, then column, and renumber the regions to match.
+fn sorted(mut owner: Vec<u32>, dots: Vec<(u32, u32)>, proven: bool) -> Gen {
     let mut order: Vec<u32> = (0..dots.len() as u32).collect();
     order.sort_unstable_by_key(|&d| (dots[d as usize].1, dots[d as usize].0));
     let mut map = vec![0u32; dots.len()];
@@ -459,6 +470,586 @@ fn make(w: usize, h: usize, hard: bool, rng: &mut Rng) -> Gen {
         *o = map[*o as usize];
     }
     Gen { dots, owner, proven }
+}
+
+/// Refills of one stuck cell after which galaxies are no longer merged back.
+const MEND_MERGING: u8 = 6;
+/// Refills after which every galaxy competing for the cell is refilled.
+const MEND_WIDE: u8 = 12;
+
+/// How far a trial assumption of a [`Proof`] is followed, in dots looked at:
+/// about what a player can follow.
+const TRIAL_STEPS: usize = 40;
+
+/// How far a dot reaches in the first round of [`make_unique`]. A large
+/// board's first fill leaves dots that reach thousands of cells, and each
+/// refill would walk all of them.
+const FIRST_REACH: usize = 150;
+
+/// Generate a division that is proven unique at any size: fill the board as
+/// [`make`] does, then reason with a [`Proof`] and refill the galaxies it is
+/// stuck between, going on from its state. A round that needed no refill
+/// started from nothing and decided everything, which is the proof.
+fn make_unique(w: usize, h: usize, hard: bool, rng: &mut Rng) -> Gen {
+    let n = w * h;
+    let mut owner = vec![FREE; n];
+    let mut dots: Vec<(u32, u32)> = Vec::new();
+    let all: Vec<u32> = (0..n as u32).collect();
+    fill((w, h), &mut owner, &mut dots, &all, None, false, rng);
+    let mut tries = vec![0u8; n];
+    let mut most = FIRST_REACH;
+    loop {
+        compact(&mut owner, &mut dots);
+        if dots.len() < 2 {
+            owner.fill(FREE);
+            dots.clear();
+            fill((w, h), &mut owner, &mut dots, &all, Some((w as u32, h as u32)), false, rng);
+            continue;
+        }
+        let mut s = Proof::new(w, h, &dots, most);
+        let mut mends = 0usize;
+        if s.propagate() {
+            let mut stuck: Vec<u32> = (0..n as u32).filter(|&c| s.cand[c as usize].len() > 1).collect();
+            'round: while s.open > 0 {
+                rng.shuffle(&mut stuck);
+                for k in 0..stuck.len() {
+                    let c = stuck[k] as usize;
+                    // Hard boards try the cell's candidates out first.
+                    if hard && !s.trials(&[c as u32]) {
+                        break 'round;
+                    }
+                    if s.cand[c].len() <= 1 {
+                        continue;
+                    }
+                    mends += 1;
+                    let added = mend(&mut s, &mut owner, &mut dots, c, tries[c], rng);
+                    tries[c] = tries[c].saturating_add(1);
+                    stuck.extend(added);
+                    if !s.propagate() {
+                        break 'round;
+                    }
+                }
+                stuck.sort_unstable();
+                stuck.dedup();
+                stuck.retain(|&c| s.cand[c as usize].len() > 1);
+                // A refill can open a cell outside the list: the next round sees it.
+                if stuck.is_empty() {
+                    break;
+                }
+            }
+        }
+        if mends == 0 && s.open == 0 && !s.bad && most >= n {
+            break;
+        }
+        // A cap too small for a galaxy of the solution ends in a contradiction.
+        most = if s.bad { most.saturating_mul(2) } else { usize::MAX };
+    }
+    sorted(owner, dots, true)
+}
+
+/// Refill the galaxy of the stuck cell `c` together with one that competes for
+/// it (after many tries: all of them and the neighbours), in the solution and
+/// in the solver. Returns the refilled cells.
+fn mend(s: &mut Proof, owner: &mut [u32], dots: &mut Vec<(u32, u32)>, c: usize, tries: u8, rng: &mut Rng) -> Vec<u32> {
+    let (w, h) = (s.w, s.h);
+    let mine = owner[c];
+    let mut gone = vec![mine];
+    let others: Vec<u32> = s.cand[c].iter().copied().filter(|&d| d != mine).collect();
+    if tries >= MEND_WIDE {
+        gone.extend(&others);
+        gone.extend(s.neighbours(c).into_iter().flatten().map(|j| owner[j]));
+    } else if !others.is_empty() {
+        gone.push(others[rng.below(others.len())]);
+    }
+    gone.sort_unstable();
+    gone.dedup();
+    // Candidates of the solver that are no longer galaxies are left alone.
+    gone.retain(|&d| dots[d as usize] != DEAD);
+    let mut cells: Vec<u32> = Vec::new();
+    for &d in &gone {
+        galaxy(s, owner, dots[d as usize], d, &mut cells);
+    }
+    for &k in &cells {
+        owner[k as usize] = FREE;
+    }
+    cells.sort_unstable();
+    let old = dots[mine as usize];
+    for &d in &gone {
+        s.drop_dot(d as usize);
+        dots[d as usize] = DEAD;
+    }
+    s.refill += 1;
+    let mut again: Vec<u32> = Vec::new();
+    clear(s, owner, &cells, &mut again);
+    let first = dots.len();
+    fill((w, h), owner, dots, &cells, Some(old), tries < MEND_MERGING, rng);
+    // Dead dots among the new ones are those merging gave up.
+    for &p in &dots[first..] {
+        s.add_dot(p);
+    }
+    again.extend(first as u32..dots.len() as u32);
+    // What was deduced around the refilled cells may no longer hold: the
+    // galaxies next to them are opened again too.
+    let mut near: Vec<u32> = Vec::new();
+    for &k in &cells {
+        for j in s.neighbours(k as usize).into_iter().flatten() {
+            near.push(owner[j]);
+        }
+    }
+    near.sort_unstable();
+    near.dedup();
+    let mut ring: Vec<u32> = Vec::new();
+    for &d in near.iter().filter(|&&d| (d as usize) < first) {
+        galaxy(s, owner, dots[d as usize], d, &mut ring);
+    }
+    clear(s, owner, &ring, &mut again);
+    cells.extend(ring);
+    for &k in &cells {
+        again.push(owner[k as usize]);
+        for j in s.neighbours(k as usize).into_iter().flatten() {
+            again.push(owner[j]);
+            again.extend(&s.cand[j]);
+        }
+    }
+    again.retain(|&d| d != FREE && dots[d as usize] != DEAD);
+    again.sort_unstable();
+    again.dedup();
+    for &d in &again {
+        for (x, y) in core(dots[d as usize]) {
+            s.core[y * w + x] = d;
+        }
+    }
+    for &d in &again {
+        s.spread(d as usize, false);
+    }
+    for &k in &cells {
+        match s.cand[k as usize].len() {
+            0 => s.bad = true,
+            1 => s.single.push(k),
+            _ => {}
+        }
+    }
+    cells
+}
+
+/// Add the cells of galaxy `d`, with its dot at `p`, to `cells`.
+fn galaxy(s: &mut Proof, owner: &[u32], p: (u32, u32), d: u32, cells: &mut Vec<u32>) {
+    s.stamp += 1;
+    let mut stack: Vec<usize> = core(p).map(|(x, y)| y * s.w + x).collect();
+    while let Some(k) = stack.pop() {
+        if owner[k] == d && s.seen[k] != s.stamp {
+            crate::work::tick(1);
+            s.seen[k] = s.stamp;
+            cells.push(k as u32);
+            stack.extend(s.neighbours(k).into_iter().flatten());
+        }
+    }
+}
+
+/// Empty the candidate lists of `cells`. A candidate goes from a cell and its
+/// mirror image alike; `again` gets the dots whose reach must be redone.
+fn clear(s: &mut Proof, owner: &[u32], cells: &[u32], again: &mut Vec<u32>) {
+    for &k in cells {
+        for d in s.cand[k as usize].clone() {
+            again.push(d);
+            if let Some(m) = mirror(s.w, s.h, s.dots[d as usize], k as usize) {
+                s.unlist(d, m);
+                again.push(owner[m]);
+            }
+        }
+        s.reset(k as usize);
+    }
+}
+
+/// The solver of unique boards: like [`Solver`], but each cell lists its
+/// candidate dots, a dot only those it can reach, so a deduction costs what it
+/// touches and dots can be replaced while it runs.
+struct Proof {
+    w: usize,
+    h: usize,
+    dots: Vec<(u32, u32)>,
+    /// The dot whose minimal region holds each cell, or [`FREE`].
+    core: Vec<u32>,
+    cand: Vec<Vec<u32>>,
+    /// Where [`Proof::spread`] stops. Less than the board only to get a
+    /// rough solution cheaply: what is deduced then proves nothing.
+    most: usize,
+    /// Cells emptied by the refill under way, `emptied[c] == refill`: not yet
+    /// decided, whatever their list holds so far.
+    emptied: Vec<u32>,
+    refill: u32,
+    /// For each dot, at least the cells that list it.
+    reach: Vec<Vec<u32>>,
+    /// Cells with more than one candidate.
+    open: usize,
+    /// Removed (dot, cell) pairs while `trying`.
+    log: Vec<(u32, u32)>,
+    trying: bool,
+    single: Vec<u32>,
+    dirty: Vec<bool>,
+    dirty_list: std::collections::VecDeque<u32>,
+    bad: bool,
+    seen: Vec<u32>,
+    stamp: u32,
+    queue: Vec<u32>,
+    disc: Vec<u32>,
+    low: Vec<u32>,
+    sub: Vec<bool>,
+    dfs: Vec<(u32, u8)>,
+}
+
+impl Proof {
+    fn new(w: usize, h: usize, dots: &[(u32, u32)], most: usize) -> Proof {
+        let n = w * h;
+        let mut s = Proof {
+            w,
+            h,
+            dots: Vec::new(),
+            core: vec![FREE; n],
+            cand: vec![Vec::new(); n],
+            most,
+            emptied: vec![0; n],
+            refill: 1,
+            reach: Vec::new(),
+            open: 0,
+            log: Vec::new(),
+            trying: false,
+            single: Vec::new(),
+            dirty: Vec::new(),
+            dirty_list: Default::default(),
+            bad: false,
+            seen: vec![0; n],
+            stamp: 0,
+            queue: Vec::new(),
+            disc: vec![0; n],
+            low: vec![0; n],
+            sub: vec![false; n],
+            dfs: Vec::new(),
+        };
+        for &p in dots {
+            s.add_dot(p);
+        }
+        for d in 0..dots.len() {
+            s.spread(d, true);
+        }
+        for c in 0..n {
+            match s.cand[c].len() {
+                0 => s.bad = true,
+                1 => s.single.push(c as u32),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    /// Register a dot (or a [`DEAD`] place in the numbering).
+    fn add_dot(&mut self, p: (u32, u32)) {
+        let d = self.dots.len() as u32;
+        self.dots.push(p);
+        self.reach.push(Vec::new());
+        self.dirty.push(false);
+        if p != DEAD {
+            for (x, y) in core(p) {
+                self.core[y * self.w + x] = d;
+            }
+        }
+    }
+
+    /// List dot `d` in every cell of the largest symmetric region around it
+    /// that keeps off the cells of others (at the start only their cores,
+    /// later the decided cells too).
+    fn spread(&mut self, d: usize, start: bool) {
+        let p = self.dots[d];
+        if p == DEAD {
+            return;
+        }
+        let w = self.w;
+        self.stamp += 1;
+        let mut queue = std::mem::take(&mut self.reach[d]);
+        queue.clear();
+        for (x, y) in core(p) {
+            let c = y * w + x;
+            self.seen[c] = self.stamp;
+            queue.push(c as u32);
+        }
+        let mut at = 0;
+        while at < queue.len() {
+            let c = queue[at] as usize;
+            let room = queue.len() < self.most;
+            at += 1;
+            crate::work::tick(1);
+            if !self.cand[c].contains(&(d as u32)) {
+                self.cand[c].push(d as u32);
+                if self.cand[c].len() == 2 {
+                    self.open += 1;
+                }
+            }
+            for k in self.neighbours(c).into_iter().flatten() {
+                if !room || self.seen[k] == self.stamp {
+                    continue;
+                }
+                let Some(m) = mirror(w, self.h, p, k) else { continue };
+                let free = |x: usize| {
+                    let undecided = start || self.emptied[x] == self.refill || self.cand[x].len() != 1;
+                    let o = if undecided { self.core[x] } else { self.cand[x][0] };
+                    o == FREE || o == d as u32
+                };
+                if free(k) && free(m) {
+                    self.seen[k] = self.stamp;
+                    queue.push(k as u32);
+                    if self.seen[m] != self.stamp {
+                        self.seen[m] = self.stamp;
+                        queue.push(m as u32);
+                    }
+                }
+            }
+        }
+        self.reach[d] = queue;
+        self.mark(d);
+    }
+
+    fn mark(&mut self, d: usize) {
+        if !self.dirty[d] {
+            self.dirty[d] = true;
+            self.dirty_list.push_back(d as u32);
+        }
+    }
+
+    /// Forget a galaxy that is being refilled.
+    fn drop_dot(&mut self, d: usize) {
+        for c in std::mem::take(&mut self.reach[d]) {
+            let c = c as usize;
+            if let Some(i) = self.cand[c].iter().position(|&e| e == d as u32) {
+                self.cand[c].swap_remove(i);
+                if self.cand[c].len() == 1 {
+                    self.open -= 1;
+                    self.single.push(c as u32);
+                }
+            }
+        }
+        self.dots[d] = DEAD;
+    }
+
+    /// Take `d` off one cell's list, outside the deductions.
+    fn unlist(&mut self, d: u32, c: usize) {
+        if let Some(i) = self.cand[c].iter().position(|&e| e == d) {
+            self.cand[c].swap_remove(i);
+            if self.cand[c].len() == 1 {
+                self.open -= 1;
+                self.single.push(c as u32);
+            }
+            self.mark(d as usize);
+        }
+    }
+
+    /// Empty a cell of a refilled galaxy, for the new ones to claim.
+    fn reset(&mut self, c: usize) {
+        if self.cand[c].len() > 1 {
+            self.open -= 1;
+        }
+        for i in 0..self.cand[c].len() {
+            let d = self.cand[c][i] as usize;
+            self.mark(d);
+        }
+        self.cand[c].clear();
+        self.core[c] = FREE;
+        self.emptied[c] = self.refill;
+    }
+
+    fn remove(&mut self, d: usize, c: usize) {
+        let Some(i) = self.cand[c].iter().position(|&e| e == d as u32) else { return };
+        self.cand[c].swap_remove(i);
+        if self.trying {
+            self.log.push((d as u32, c as u32));
+        }
+        match self.cand[c].len() {
+            0 => self.bad = true,
+            1 => {
+                self.open -= 1;
+                self.single.push(c as u32);
+                let e = self.cand[c][0] as usize;
+                self.mark(e);
+            }
+            _ => {}
+        }
+        self.mark(d);
+        if let Some(m) = mirror(self.w, self.h, self.dots[d], c) {
+            self.remove(d, m);
+        }
+    }
+
+    /// Cell `c` belongs to dot `d` alone.
+    fn keep_only(&mut self, d: usize, c: usize) {
+        while let Some(&e) = self.cand[c].iter().find(|&&e| e != d as u32) {
+            self.remove(e as usize, c);
+        }
+    }
+
+    fn neighbours(&self, c: usize) -> [Option<usize>; 4] {
+        let (x, y, w) = (c % self.w, c / self.w, self.w);
+        [(x > 0).then(|| c - 1), (x + 1 < w).then(|| c + 1), (y > 0).then(|| c - w), (y + 1 < self.h).then(|| c + w)]
+    }
+
+    /// As [`Solver::connect`], over the cells dot `d` reaches. It also runs
+    /// again when a cell is decided for `d`, so it forces more than that does.
+    fn connect(&mut self, d: usize) {
+        let p = self.dots[d];
+        if p == DEAD {
+            return;
+        }
+        let me = d as u32;
+        let w = self.w;
+        self.stamp += 1;
+        self.queue.clear();
+        for (x, y) in core(p) {
+            let c = y * w + x;
+            if !self.cand[c].contains(&me) {
+                self.bad = true;
+                return;
+            }
+            self.seen[c] = self.stamp;
+            self.disc[c] = 0;
+            self.low[c] = 0;
+            self.queue.push(c as u32);
+        }
+        let mut forced = Vec::new();
+        let mut timer = 1u32;
+        for r in 0..self.queue.len() {
+            let r = self.queue[r] as usize;
+            for first in self.neighbours(r).into_iter().flatten() {
+                if self.seen[first] == self.stamp || !self.cand[first].contains(&me) {
+                    continue;
+                }
+                self.seen[first] = self.stamp;
+                self.disc[first] = timer;
+                self.low[first] = timer;
+                timer += 1;
+                self.sub[first] = self.cand[first].len() == 1;
+                self.dfs.push((first as u32, 0));
+                while let Some(&(c, it)) = self.dfs.last() {
+                    crate::work::tick(1);
+                    let c = c as usize;
+                    if it < 4 {
+                        self.dfs.last_mut().unwrap().1 += 1;
+                        let Some(k) = self.neighbours(c)[it as usize] else { continue };
+                        if self.seen[k] == self.stamp {
+                            self.low[c] = self.low[c].min(self.disc[k]);
+                        } else if self.cand[k].contains(&me) {
+                            self.seen[k] = self.stamp;
+                            self.disc[k] = timer;
+                            self.low[k] = timer;
+                            timer += 1;
+                            self.sub[k] = self.cand[k].len() == 1;
+                            self.dfs.push((k as u32, 0));
+                        }
+                        continue;
+                    }
+                    self.dfs.pop();
+                    if let Some(&(up, _)) = self.dfs.last() {
+                        let up = up as usize;
+                        self.low[up] = self.low[up].min(self.low[c]);
+                        if self.sub[c] {
+                            self.sub[up] = true;
+                            if self.low[c] >= self.disc[up] && self.cand[up].len() > 1 {
+                                forced.push(up);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for c in forced {
+            self.keep_only(d, c);
+        }
+        let mut list = std::mem::take(&mut self.reach[d]);
+        let cut: Vec<usize> = list
+            .iter()
+            .map(|&c| c as usize)
+            .filter(|&c| self.seen[c] != self.stamp && self.cand[c].contains(&me))
+            .collect();
+        // A trial's removals come back, so the list shrinks only outside one.
+        if !self.trying {
+            list.retain(|&c| self.seen[c as usize] == self.stamp);
+        }
+        self.reach[d] = list;
+        for c in cut {
+            self.remove(d, c);
+        }
+    }
+
+    /// Deduce until nothing changes. False on a contradiction. A trial looks
+    /// at no more than [`TRIAL_STEPS`] dots' reach, then counts as open.
+    fn propagate(&mut self) -> bool {
+        let mut steps = TRIAL_STEPS;
+        loop {
+            if self.bad {
+                return false;
+            }
+            if let Some(c) = self.single.pop() {
+                let c = c as usize;
+                if self.cand[c].len() == 1 {
+                    let d = self.cand[c][0] as usize;
+                    match mirror(self.w, self.h, self.dots[d], c) {
+                        Some(m) if self.cand[m].contains(&(d as u32)) => self.keep_only(d, m),
+                        _ => self.bad = true,
+                    }
+                }
+            } else if let Some(d) = self.dirty_list.pop_front() {
+                self.dirty[d as usize] = false;
+                if self.trying {
+                    if steps == 0 {
+                        return true;
+                    }
+                    steps -= 1;
+                }
+                self.connect(d as usize);
+            } else {
+                return true;
+            }
+        }
+    }
+
+    /// At a fixed point, assume each candidate of the `cells` in turn and drop
+    /// those that lead to a contradiction. False on a contradiction.
+    fn trials(&mut self, cells: &[u32]) -> bool {
+        for &c in cells {
+            let c = c as usize;
+            let mut i = 0;
+            while self.cand[c].len() > 1 && i < self.cand[c].len() {
+                let d = self.cand[c][i] as usize;
+                self.trying = true;
+                self.keep_only(d, c);
+                let ok = self.propagate();
+                self.rollback();
+                if ok {
+                    i += 1;
+                } else {
+                    self.remove(d, c);
+                    if !self.propagate() {
+                        return false;
+                    }
+                    i = 0;
+                }
+            }
+        }
+        true
+    }
+
+    fn rollback(&mut self) {
+        while let Some((d, c)) = self.log.pop() {
+            self.cand[c as usize].push(d);
+            if self.cand[c as usize].len() == 2 {
+                self.open += 1;
+            }
+        }
+        self.trying = false;
+        self.single.clear();
+        for &d in &self.dirty_list {
+            self.dirty[d as usize] = false;
+        }
+        self.dirty_list.clear();
+        self.bad = false;
+    }
 }
 
 /// Divide the free cells `cells` into new symmetric regions. With `forbid`,
@@ -1482,6 +2073,71 @@ mod tests {
     }
 
     #[test]
+    fn a_unique_board_has_one_solution() {
+        for (w, h) in [(3, 3), (4, 4), (5, 4), (5, 5), (6, 5), (3, 9)] {
+            for hard in [false, true] {
+                for seed in 0..40 {
+                    let g = make_unique(w, h, hard, &mut Rng::new(seed));
+                    solution_ok(w, h, &g);
+                    assert_eq!(brute(w, h, &g.dots), 1, "{w}x{h} hard={hard} seed {seed}: {:?}", g.dots);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_unique_board_is_proven() {
+        for (w, h, hard) in [(60, 50, false), (60, 50, true), (200, 150, false), (120, 90, true)] {
+            let (g, done) = crate::work::counted(|| make_unique(w, h, hard, &mut Rng::new(5)));
+            solution_ok(w, h, &g);
+            crate::work::within(done, 3000, w * h);
+            let mut s = Proof::new(w, h, &g.dots, usize::MAX);
+            assert!(s.propagate());
+            // Hard boards have places that only a trial decides; easy ones none.
+            assert_eq!(s.open > 0, hard, "{w}x{h}: {} open", s.open);
+            let all: Vec<u32> = (0..(w * h) as u32).collect();
+            while hard && s.open > 0 {
+                let before = s.open;
+                assert!(s.trials(&all));
+                assert!(s.open < before, "{w}x{h}: stuck with {before} open");
+            }
+            assert_eq!(s.open, 0, "{w}x{h} hard={hard}");
+        }
+    }
+
+    /// Run with `--release -- --ignored --nocapture unique_spread`: the share
+    /// of galaxies by size, and hard boards' cells that need a trial.
+    #[test]
+    #[ignore = "a measurement"]
+    fn unique_spread() {
+        for (w, h) in [(25, 20), (50, 50), (100, 70)] {
+            for hard in [false, true] {
+                for (name, g) in
+                    [("off", make(w, h, hard, &mut Rng::new(1))), ("on", make_unique(w, h, hard, &mut Rng::new(1)))]
+                {
+                    let mut size = vec![0usize; g.dots.len()];
+                    g.owner.iter().for_each(|&o| size[o as usize] += 1);
+                    let count =
+                        |a: usize, b: usize| 100 * size.iter().filter(|&&s| s >= a && s <= b).count() / size.len();
+                    let mut s = Proof::new(w, h, &g.dots, usize::MAX);
+                    s.propagate();
+                    println!(
+                        "{w}x{h} hard={hard} {name}: {} galaxies, 1: {}%, 2: {}%, 3-4: {}%, 5-8: {}%, 9+: {}%, largest {}; {} cells past plain reasoning",
+                        size.len(),
+                        count(1, 1),
+                        count(2, 2),
+                        count(3, 4),
+                        count(5, 8),
+                        count(9, w * h),
+                        size.iter().max().unwrap(),
+                        s.open
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn brute_force_agrees_with_uniqueness() {
         for (w, h) in [(3, 3), (4, 4), (5, 4), (5, 5)] {
             for hard in [false, true] {
@@ -1682,5 +2338,25 @@ mod tests {
         println!("500x350: {} bytes, {}", desc.len(), game.status());
         crate::work::within(done, 15, 500 * 350);
         assert!(game.solve() && game.solved());
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, seed, before) in [
+            ("", "s1", 0xa42a778b_u32),
+            ("w=10,h=10,diff=hard", "s2", 0x521d7510),
+            ("w=25,h=20,diff=hard", "s3", 0x1af43fef),
+            ("w=50,h=50,diff=easy", "s4", 0x526c1ce1),
+            ("w=51,h=50,diff=hard", "s5", 0xe996365e),
+            ("w=100,h=70,diff=easy", "s6", 0xe74da0f5),
+            ("w=3,h=3,diff=easy", "s7", 0xbb49698d),
+        ] {
+            let d = crate::generate("galaxies", params, seed).unwrap();
+            let h = d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+            assert_eq!(h, before, "{params}");
+            let off = if params.is_empty() { "unique=off".to_string() } else { format!("{params},unique=off") };
+            assert_eq!(crate::generate("galaxies", &off, seed).unwrap(), d, "{off}");
+        }
     }
 }

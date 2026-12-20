@@ -77,7 +77,7 @@ pub const RECIPES: &[Recipe] = &[
     board("fivecells", DIVIDING, "w=4,h=4,k=4", "b", "solve").crop(1.0, 2.0, 2.0, 2.0),
     board("flood", MOVING, "w=5,h=5,c=4,slack=0", "a", ""),
     board("futoshiki", NUMBERS, "n=3,diff=easy,mode=inequality", "a", "solve").crop(0.0, 0.0, 1.8, 1.8),
-    board("galaxies", DIVIDING, "w=4,h=4,diff=easy", "h", "solve"),
+    board("galaxies", DIVIDING, "w=4,h=4,diff=easy,unique=off", "h", "solve"),
     board("gems", MOVING, "w=5,h=5", "a", ""),
     board("grouptable", NUMBERS, "n=4,identity=shown,diff=easy", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
     board("hanoi", MOVING, "discs=5,pegs=3,start=tower", "a", "click:2:3 click:6:3").crop(0.0, 0.5, 8.0, 6.5),
