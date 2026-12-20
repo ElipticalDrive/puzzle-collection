@@ -13,6 +13,12 @@
 //!    bounded search), recolouring on failure; with `strip`, counts are
 //!    removed while that still holds. Above the limit any valid answer wins
 //!    and all counts are shown.
+//!
+//! With `unique` on (up to [`UNIQUE_CELLS`] cells) a random colouring with a
+//! bounded share of blanks is instead mended where a stronger solver (one
+//! whole line at a time; hard: also trying out states) is stuck, until it
+//! proves the one solution. Larger boards cannot have one unless almost all
+//! of the answer follows a pattern: the counts say too little.
 
 use crate::game::cell_at;
 use crate::{
@@ -41,11 +47,12 @@ const ROUND: f32 = 0.2;
 /// Most cells in view for the dominoes to be drawn with round corners.
 const ROUNDED_CELLS: usize = 2500;
 
-static SPEC: [ParamSpec; 4] = [
+static SPEC: [ParamSpec; 5] = [
     ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 6),
     ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 5),
     ParamSpec::choice("diff", "Difficulty", &["easy", "hard"], 0),
     ParamSpec::choice("strip", "Hide some counts", &["off", "on"], 0),
+    ParamSpec::choice("unique", "Unique solution", &["off", "on"], 0).added().unsaid(),
 ];
 
 /// The height a board is made with: dominoes fill an even number of cells.
@@ -66,33 +73,43 @@ impl Puzzle for Magnets {
     fn help(&self) -> &'static str {
         "Click a domino to put + on the half you clicked, click again for − there, again to clear it. \
          Right-click marks a domino blank (or clears it). Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. Equal signs must not share a side; the numbers \
-         (+ top and left, − bottom and right) give the count of each sign per row and column. Up to about 700 \
-         cells (400 on hard) the solution is unique and provable by logic; larger boards accept any valid \
-         answer. With hidden counts, fewer numbers are shown. An odd width with an odd height is made one row taller."
+         (+ top and left, − bottom and right) give the count of each sign per row and column. With unique \
+         solution on there is exactly one solution: easy boards yield to reasoning about one row or column at a \
+         time, hard ones also ask you to try out what a domino could be (not on boards 3 cells wide, which \
+         never need it). That is offered up to 600 cells and 40 a side, as the counts of a larger board say \
+         too little to fix one answer; otherwise any valid answer wins. With hidden counts, fewer numbers are \
+         shown. An odd width with an odd height is made one row taller."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("Small, 6x5", "w=6,h=5,diff=easy,strip=off"),
-            ("Medium, 8x7", "w=8,h=7,diff=easy,strip=on"),
-            ("Larger, 10x9", "w=10,h=9,diff=easy,strip=on"),
-            ("Hard, 14x12", "w=14,h=12,diff=hard,strip=on"),
-            ("Wide, 30x20", "w=30,h=20,diff=easy,strip=on"),
-            ("Huge, 200x140", "w=200,h=140,diff=easy,strip=off"),
-            ("Enormous, 2000x1400", "w=2000,h=1400,diff=easy,strip=off"),
+            ("Small, 6x5", "w=6,h=5,diff=easy,strip=off,unique=on"),
+            ("Medium, 8x7", "w=8,h=7,diff=easy,strip=on,unique=on"),
+            ("Larger, 10x9", "w=10,h=9,diff=easy,strip=on,unique=on"),
+            ("Hard, 14x12", "w=14,h=12,diff=hard,strip=on,unique=on"),
+            ("Wide, 30x20", "w=30,h=20,diff=easy,strip=on,unique=on"),
+            ("Huge, 200x140", "w=200,h=140,diff=easy,strip=off,unique=off"),
+            ("Enormous, 2000x1400", "w=2000,h=1400,diff=easy,strip=off,unique=off"),
         ]
     }
 
     fn adjust(&self, p: &mut Params) {
         p.set("h", height(p.usize("w"), p.usize("h")) as i64);
+        if !can_be_unique(p.usize("w"), p.usize("h")) {
+            p.set("unique", 0);
+        }
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let w = p.usize("w");
         let h = height(w, p.usize("h"));
-        Ok(make(w, h, p.get("diff") == 1, p.get("strip") == 1, rng))
+        let (hard, strip) = (p.get("diff") == 1, p.get("strip") == 1);
+        if p.get("unique") == 1 && can_be_unique(w, h) {
+            return make_unique(w, h, hard, strip, rng);
+        }
+        Ok(make(w, h, hard, strip, rng))
     }
 
     fn load(&self, desc: &[u8]) -> Result<Box<dyn Game>, String> {
@@ -554,9 +571,34 @@ fn make(w: usize, h: usize, hard: bool, strip: bool, rng: &mut Rng) -> Vec<u8> {
             }
         }
     }
+    encode(&t, &val, &shown)
+}
+
+fn make_unique(w: usize, h: usize, hard: bool, strip: bool, rng: &mut Rng) -> Result<Vec<u8>, String> {
+    let (t, val) = grow_unique(w, h, hard, rng)?;
+    let mut solver = Solver { t: &t, target: counts(&t, &val) };
+    let mut shown: [Vec<bool>; 4] = std::array::from_fn(|k| vec![true; solver.target[k].len()]);
+    if strip {
+        let mut order: Vec<(usize, usize)> = (0..4).flat_map(|k| (0..shown[k].len()).map(move |i| (k, i))).collect();
+        rng.shuffle(&mut order);
+        for (k, i) in order {
+            let keep = solver.target[k][i];
+            solver.target[k][i] = -1;
+            let now = solve_unique(&solver, false);
+            if now == 0 || (hard && now <= PROBE_SPREAD && solve_unique(&solver, true) == 0) {
+                shown[k][i] = false;
+            } else {
+                solver.target[k][i] = keep;
+            }
+        }
+    }
+    Ok(encode(&t, &val, &shown))
+}
+
+fn encode(t: &Tiling, val: &[u8], shown: &[Vec<bool>; 4]) -> Vec<u8> {
     let mut out = Writer::new();
-    out.var(w as u64);
-    out.var(h as u64);
+    out.var(t.w as u64);
+    out.var(t.h as u64);
     pack2(&mut out, t.dir.iter().copied());
     pack2(
         &mut out,
@@ -566,7 +608,7 @@ fn make(w: usize, h: usize, hard: bool, strip: bool, rng: &mut Rng) -> Vec<u8> {
             _ => 0,
         }),
     );
-    for s in &shown {
+    for s in shown {
         let mut byte = 0u8;
         for (i, &b) in s.iter().enumerate() {
             byte |= (b as u8) << (i % 8);
@@ -580,6 +622,315 @@ fn make(w: usize, h: usize, hard: bool, strip: bool, rng: &mut Rng) -> Vec<u8> {
         }
     }
     out.0
+}
+
+// ---------------------------------------------------------------------
+// Unique solution on: a stronger solver, one whole line at a time, and a
+// generator that mends the board where that solver is stuck.
+
+/// Longest side and most cells of a board with a unique solution: the counts
+/// of a larger one say too little to single out one unstructured answer.
+const UNIQUE_SIDE: usize = 40;
+const UNIQUE_CELLS: usize = 600;
+/// Most cells of a unique board that may be blank, in percent.
+const UNIQUE_BLANK: usize = 45;
+/// Mends without progress before a board is given up.
+const PATIENCE: usize = 600;
+/// Boards started before giving up, far more than any size needs.
+const UNIQUE_TRIES: usize = 4000;
+/// With this many states too many left, a hard board is worth probing.
+const PROBE_SPREAD: usize = 64;
+
+fn can_be_unique(w: usize, h: usize) -> bool {
+    w.max(h) <= UNIQUE_SIDE && w * h <= UNIQUE_CELLS
+}
+
+/// A stretch of a line: one cell of a domino across it, or both cells of a
+/// domino along it.
+#[derive(Clone, Copy)]
+struct Unit {
+    d: usize,
+    half: usize,
+    along: bool,
+}
+
+/// Sign of a cell as a number: 0 blank, 1 plus, 2 minus.
+const SIGN: [[usize; 3]; 2] = [[0, 1, 2], [0, 2, 1]];
+
+/// Sets of (plus, minus) counts, for each sign of the last cell: one word of
+/// minus counts for each number of plus.
+type Reach = [[u64; UNIQUE_SIDE + 1]; 3];
+
+impl Solver<'_> {
+    /// Remove every domino state that no filling of line `l` (rows, then
+    /// columns) with the shown counts and no equal signs side by side can
+    /// use. Changed dominoes go to `changed`; false when none can be filled.
+    fn line(&self, dom: &mut [u8], l: usize, changed: &mut Vec<usize>) -> bool {
+        let t = self.t;
+        let (is_col, idx, len) = if l < t.h { (false, l, t.w) } else { (true, l - t.h, t.h) };
+        let mut units = [Unit { d: 0, half: 0, along: false }; UNIQUE_SIDE];
+        let (mut n, mut k) = (0, 0);
+        while k < len {
+            let c = if is_col { idx + k * t.w } else { idx * t.w + k };
+            let along = t.dir[c] == if is_col { 2 } else { 0 };
+            units[n] = Unit { d: t.dom[c] as usize, half: t.half(c), along };
+            n += 1;
+            k += 1 + along as usize;
+        }
+        let kinds = if is_col { [2, 3] } else { [0, 1] };
+        // A hidden count is not counted.
+        let want = kinds.map(|k| self.target[k][idx]);
+        let counted = want.map(|c| c >= 0);
+        let [pt, mt] = want.map(|c| c.max(0) as usize);
+        let mask = u64::MAX >> (63 - mt);
+        // What a unit in state `s` does after a cell of sign `last`: the sign
+        // it ends with and the plus and minus it adds.
+        let step = |u: &Unit, s: usize, last: usize| -> Option<(usize, usize, usize)> {
+            let first = SIGN[u.half][s];
+            if first != 0 && first == last {
+                return None;
+            }
+            let second = if u.along { Some(SIGN[1][s]) } else { None };
+            let has = |sign| (first == sign) as usize + (second == Some(sign)) as usize;
+            let (p, m) = (has(1) * counted[0] as usize, has(2) * counted[1] as usize);
+            Some((second.unwrap_or(first), p, m))
+        };
+        // For each unit boundary and last sign: one word of minus counts for
+        // each number of plus.
+        let row = pt + 1;
+        let at = |i: usize, last: usize, p: usize| (i * 3 + last) * row + p;
+        let mut fwd = vec![0u64; (n + 1) * 3 * row];
+        fwd[0] = 1;
+        for i in 0..n {
+            let u = units[i];
+            for s in 0..3 {
+                if dom[u.d] >> s & 1 == 0 {
+                    continue;
+                }
+                for last in 0..3 {
+                    let Some((end, dp, dm)) = step(&u, s, last) else { continue };
+                    for p in dp..=pt {
+                        let bits = fwd[at(i, last, p - dp)] << dm & mask;
+                        fwd[at(i + 1, end, p)] |= bits;
+                    }
+                }
+            }
+        }
+        if (0..3).all(|last| fwd[at(n, last, pt)] >> mt & 1 == 0) {
+            return false;
+        }
+        // Backwards, keeping only what both ends reach.
+        let empty: Reach = [[0; UNIQUE_SIDE + 1]; 3];
+        let mut back = empty;
+        for last in 0..3 {
+            back[last][pt] = fwd[at(n, last, pt)] & 1 << mt;
+        }
+        for i in (0..n).rev() {
+            let u = units[i];
+            let mut before = empty;
+            let mut keep = 0u8;
+            for s in 0..3 {
+                if dom[u.d] >> s & 1 == 0 {
+                    continue;
+                }
+                for last in 0..3 {
+                    let Some((end, dp, dm)) = step(&u, s, last) else { continue };
+                    for p in dp..=pt {
+                        let bits = back[end][p] >> dm & fwd[at(i, last, p - dp)];
+                        before[last][p - dp] |= bits;
+                        if bits != 0 {
+                            keep |= 1 << s;
+                        }
+                    }
+                }
+            }
+            back = before;
+            if keep != dom[u.d] {
+                if keep == 0 {
+                    return false;
+                }
+                dom[u.d] = keep;
+                changed.push(u.d);
+            }
+        }
+        true
+    }
+
+    /// Line by line to a fixpoint, from the lines of domino `from` or from
+    /// all of them. False when a contradiction is found.
+    fn by_lines(&self, dom: &mut [u8], from: Option<usize>) -> bool {
+        let t = self.t;
+        let (mut lq, mut dirty) = (Vec::new(), vec![false; t.w + t.h]);
+        match from {
+            Some(d) => mark_lines(t, d, &mut lq, &mut dirty),
+            None => {
+                lq.extend(0..(t.w + t.h) as u32);
+                dirty.fill(true);
+            }
+        }
+        let mut changed = Vec::new();
+        while let Some(l) = lq.pop() {
+            dirty[l as usize] = false;
+            if !self.line(dom, l as usize, &mut changed) {
+                return false;
+            }
+            for d in changed.drain(..) {
+                mark_lines(t, d, &mut lq, &mut dirty);
+            }
+        }
+        true
+    }
+
+    /// Rule out every state that leads to a contradiction line by line.
+    fn probe(&self, dom: &mut [u8]) {
+        let mut again = true;
+        while again {
+            again = false;
+            for d in 0..dom.len() {
+                for s in 0..3 {
+                    if dom[d] >> s & 1 == 0 || dom[d].count_ones() < 2 {
+                        continue;
+                    }
+                    let mut trial = dom.to_vec();
+                    trial[d] = 1 << s;
+                    if !self.by_lines(&mut trial, Some(d)) {
+                        dom[d] &= !(1 << s);
+                        if !self.by_lines(dom, Some(d)) {
+                            return;
+                        }
+                        again = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The states left over after solving: 0 means the one solution is proved.
+fn left(dom: &[u8]) -> usize {
+    dom.iter().map(|d| d.count_ones() as usize - 1).sum()
+}
+
+fn solve_unique(solver: &Solver, hard: bool) -> usize {
+    let mut dom = vec![7u8; solver.t.anchor.len()];
+    let sound = solver.by_lines(&mut dom, None);
+    debug_assert!(sound, "the counts of a board have a solution");
+    if hard {
+        solver.probe(&mut dom);
+    }
+    left(&dom)
+}
+
+/// Whether domino `a`-`b` of a colouring may hold `(va, vb)`.
+fn fits_pair(t: &Tiling, val: &[u8], (a, b): (usize, usize), (va, vb): (u8, u8)) -> bool {
+    let fits = |c: usize, other: usize, sign: u8| {
+        sign == BLANK || t.nbrs(c).iter().all(|&j| j == usize::MAX || j == other || val[j] != sign)
+    };
+    fits(a, b, va) && fits(b, a, vb)
+}
+
+const PAIRS: [(u8, u8); 3] = [(BLANK, BLANK), (PLUS, MINUS), (MINUS, PLUS)];
+
+/// Change the board at domino `d`: give it other signs, or turn it together
+/// with a domino lying beside it. False when the change is not allowed.
+fn mend(t: &mut Tiling, val: &mut [u8], d: usize, rng: &mut Rng) -> bool {
+    let (w, h) = (t.w, t.h);
+    let most = w * h * UNIQUE_BLANK / 100;
+    let blanks = val.iter().filter(|&&v| v == BLANK).count();
+    let a = t.anchor[d] as usize;
+    let b = t.partner(a);
+    if rng.below(4) == 0 {
+        // The 2x2 block with the domino on one of its two sides.
+        let flat = t.dir[a] == 0;
+        let step = if flat { w } else { 1 };
+        let room_after = if flat { a / w + 1 < h } else { a % w + 1 < w };
+        let room_before = if flat { a >= w } else { !a.is_multiple_of(w) };
+        let after = room_after && (!room_before || rng.below(2) == 0);
+        if !after && !room_before {
+            return false;
+        }
+        let at = if after { a } else { a - step };
+        let other = if after { a + step } else { a - step };
+        if t.dir[other] != t.dir[a] {
+            return false;
+        }
+        let mut dir = t.dir.clone();
+        let cells = [at, at + 1, at + w, at + w + 1];
+        for (&c, v) in cells.iter().zip(if flat { [2, 2, 3, 3] } else { [0, 1, 0, 1] }) {
+            dir[c] = v;
+        }
+        let turned = Tiling::new(w, h, dir);
+        for &c in &cells {
+            val[c] = 0;
+        }
+        for c in [at, at + if flat { 1 } else { w }] {
+            let ends = (c, turned.partner(c));
+            let mut options = PAIRS;
+            rng.shuffle(&mut options);
+            options.sort_by_key(|&(va, _)| va == BLANK);
+            let pair = options.into_iter().find(|&p| fits_pair(&turned, val, ends, p)).unwrap_or(PAIRS[0]);
+            (val[ends.0], val[ends.1]) = pair;
+        }
+        *t = turned;
+        return val.iter().filter(|&&v| v == BLANK).count() <= most.max(blanks);
+    }
+    let options: Vec<(u8, u8)> = PAIRS
+        .into_iter()
+        .filter(|&p| p != (val[a], val[b]) && fits_pair(t, val, (a, b), p) && (p.0 != BLANK || blanks + 2 <= most))
+        .collect();
+    if options.is_empty() {
+        return false;
+    }
+    (val[a], val[b]) = options[rng.below(options.len())];
+    true
+}
+
+/// A board with exactly one solution, proved: a random one, mended where
+/// the solver is stuck until it finishes; a new one when mending stalls.
+/// A hard board should need more than one line at a time.
+fn grow_unique(w: usize, h: usize, hard: bool, rng: &mut Rng) -> Result<(Tiling, Vec<u8>), String> {
+    for attempt in 0..UNIQUE_TRIES {
+        let mut t = random_tiling(w, h, rng);
+        let mut val = colour(&t, rng);
+        if val.iter().filter(|&&v| v == BLANK).count() * 100 > w * h * UNIQUE_BLANK {
+            continue;
+        }
+        let mut open = solve_unique(&Solver { t: &t, target: counts(&t, &val) }, false);
+        let mut stale = 0;
+        // Lines of three cells, and tiny boards, seldom or never need more.
+        let easy_will_do = !hard || w.min(h) == 3 || w * h <= 20 || (w * h <= 40 && attempt >= 3);
+        if open == 0 && easy_will_do {
+            return Ok((t, val));
+        }
+        while stale < PATIENCE {
+            let mut dom = vec![7u8; t.anchor.len()];
+            Solver { t: &t, target: counts(&t, &val) }.by_lines(&mut dom, None);
+            let stuck: Vec<usize> = (0..dom.len()).filter(|&d| dom[d].count_ones() > 1).collect();
+            let d = if stuck.is_empty() { rng.below(dom.len()) } else { stuck[rng.below(stuck.len())] };
+            let mut trial = Tiling::new(w, h, t.dir.clone());
+            let mut new = val.clone();
+            stale += 1;
+            if !mend(&mut trial, &mut new, d, rng) {
+                continue;
+            }
+            let solver = Solver { t: &trial, target: counts(&trial, &new) };
+            let now = solve_unique(&solver, false);
+            // A hard board wanders among the nearly solved ones.
+            let near = hard && now <= PROBE_SPREAD;
+            if now > open && !near {
+                continue;
+            }
+            if now < open {
+                stale = 0;
+            }
+            let done = if now == 0 { easy_will_do } else { near && solve_unique(&solver, true) == 0 };
+            (t, val, open) = (trial, new, now);
+            if done {
+                return Ok((t, val));
+            }
+        }
+    }
+    Err("no board with a unique solution was found; try another seed".to_string())
 }
 
 fn pack2(out: &mut Writer, it: impl Iterator<Item = u8>) {
@@ -1219,6 +1570,93 @@ mod tests {
         assert_ne!(before, undec(&*game));
         click(&mut game, a, Button::Right);
         assert_eq!(before, undec(&*game));
+    }
+
+    fn shown_share(d: &Decoded) -> usize {
+        let all: usize = d.shown.iter().map(Vec::len).sum();
+        d.shown.iter().flatten().filter(|&&s| s).count() * 100 / all
+    }
+
+    fn unique(w: usize, h: usize, hard: bool, strip: bool, seed: u64) -> Decoded {
+        decode(&make_unique(w, h, hard, strip, &mut Rng::new(seed)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution_by_brute_force() {
+        for (w, h) in [(3, 4), (4, 3), (4, 4), (5, 4), (4, 5), (6, 4), (3, 6), (6, 5), (5, 6), (3, 10)] {
+            for hard in [false, true] {
+                for strip in [false, true] {
+                    for seed in 0..6 {
+                        let d = unique(w, h, hard, strip, seed);
+                        assert_eq!(brute(&d), 1, "{w}x{h} hard={hard} strip={strip} seed {seed}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_unique_boards_are_proved_and_not_mostly_blank() {
+        for (w, h, hard, strip) in [(20, 20, false, true), (24, 24, false, false), (22, 20, true, false)] {
+            let d = unique(w, h, hard, strip, 3);
+            let target = std::array::from_fn(|k| {
+                d.target[k].iter().zip(&d.shown[k]).map(|(&c, &s)| if s { c } else { -1 }).collect()
+            });
+            let solver = Solver { t: &d.t, target };
+            assert_eq!(solve_unique(&solver, hard), 0, "{w}x{h} hard={hard}");
+            if hard {
+                assert!(solve_unique(&solver, false) > 0, "one line at a time is enough for {w}x{h} hard");
+            }
+            let blank = d.sol.iter().filter(|&&v| v == BLANK).count();
+            assert!(blank * 100 <= w * h * UNIQUE_BLANK, "{blank} blank cells");
+            assert!(!strip || shown_share(&d) < 100, "nothing hidden");
+        }
+    }
+
+    #[test]
+    fn unique_is_switched_off_above_its_cap() {
+        for (params, shown) in [
+            ("w=30,h=20,unique=on", "on"),
+            ("w=30,h=21,unique=on", "off"),
+            ("w=41,h=4,unique=on", "off"),
+            ("w=200,h=140,unique=on", "off"),
+        ] {
+            let normal = crate::normalize("magnets", params).unwrap();
+            assert!(normal.ends_with(&format!("unique={shown}")), "{params}: {normal}");
+        }
+    }
+
+    #[test]
+    fn boards_with_unique_off_are_those_of_before_the_setting() {
+        // FNV-1a of descriptions taken before there was a setting.
+        for (params, seed, before) in [
+            ("w=6,h=5", "a", 0x1f1e85f08cc9241f),
+            ("w=6,h=5", "b", 0x69edd3d2d95086c0),
+            ("w=6,h=5", "c", 0x6432a5cffc32c078),
+            ("w=10,h=9,strip=on", "a", 0x42cf49e3f7f5a4fb),
+            ("w=10,h=9,strip=on", "b", 0xf0489945c36ee068),
+            ("w=10,h=9,strip=on", "c", 0xa47999573f9751c9),
+            ("w=14,h=12,diff=hard,strip=on", "a", 0x8bdd5c5f73ff7cd4),
+            ("w=14,h=12,diff=hard,strip=on", "b", 0x065d35d7b64aaf48),
+            ("w=14,h=12,diff=hard,strip=on", "c", 0x0a20a0fe3f883e9a),
+            ("w=20,h=20,diff=hard", "a", 0x558dd79d3b745fc1),
+            ("w=20,h=20,diff=hard", "b", 0xfc5569e0e9cdc2d5),
+            ("w=20,h=20,diff=hard", "c", 0x7aa08d7ee8d93487),
+            ("w=21,h=20,diff=hard,strip=on", "a", 0x580194ddd58ca113),
+            ("w=21,h=20,diff=hard,strip=on", "b", 0xd5ad0e767e417b1a),
+            ("w=21,h=20,diff=hard,strip=on", "c", 0x372faba990a32a40),
+            ("w=26,h=26,strip=on", "a", 0x7fe69f25b149de5c),
+            ("w=26,h=26,strip=on", "b", 0x74e6438e3e0cd9e2),
+            ("w=26,h=26,strip=on", "c", 0x990b1cd80937476d),
+            ("w=30,h=24", "a", 0x440142b6af3d58ad),
+            ("w=30,h=24", "b", 0x6874eb3e8829801b),
+            ("w=30,h=24", "c", 0x52f6ac3cc1091010),
+            ("w=200,h=140", "a", 0xe7ea71c72df6b911),
+        ] {
+            let d = crate::generate("magnets", &format!("{params},unique=off"), seed).unwrap();
+            let hash = d.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+            assert_eq!(hash, before, "{params} {seed}");
+        }
     }
 
     #[test]
