@@ -584,7 +584,8 @@ fn make_unique(w: usize, h: usize, hard: bool, strip: bool, rng: &mut Rng) -> Re
         for (k, i) in order {
             let keep = solver.target[k][i];
             solver.target[k][i] = -1;
-            if solve_unique(&solver, hard) == 0 {
+            let now = solve_unique(&solver, false);
+            if now == 0 || (hard && now <= PROBE_SPREAD && solve_unique(&solver, true) == 0) {
                 shown[k][i] = false;
             } else {
                 solver.target[k][i] = keep;
