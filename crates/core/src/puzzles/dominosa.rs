@@ -10,6 +10,11 @@
 //! place only is placed; a place whose pair is already placed elsewhere is
 //! ruled out; a cell with one possible partner is paired. The hard one adds a
 //! bounded search. Above the limits any valid pairing wins.
+//!
+//! With `unique` on, [`make_unique`] proves every size: the same tiling and
+//! deal, and where the solver is stuck, numbers exchanged between dominoes it
+//! has not placed until it can go on. Hard adds ruling out a place that leads
+//! to a contradiction within a few dominoes.
 
 use crate::game::cell_at;
 use crate::{
@@ -32,8 +37,12 @@ const TRIALS: usize = 600;
 const NONE: u32 = u32::MAX;
 
 static DIFF: [&str; 2] = ["easy", "hard"];
-static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("n", "Largest number", 1, MAX_N as i64, 6), ParamSpec::choice("diff", "Difficulty", &DIFF, 0)];
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("n", "Largest number", 1, MAX_N as i64, 6),
+    ParamSpec::choice("diff", "Difficulty", &DIFF, 0),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
+];
 
 impl Puzzle for Dominosa {
     fn id(&self) -> &'static str {
@@ -48,8 +57,10 @@ impl Puzzle for Dominosa {
     fn help(&self) -> &'static str {
         "Click near the border between two cells to place a domino there (or to remove it); it replaces any domino \
          it overlaps. Right-click a border to mark it as \"not a domino\". A domino shows red when its pair of \
-         numbers is placed twice. Up to 80 (easy) or 30 (hard) the solution is unique; above that, any \
-         pairing that uses every pair once wins. Keys: the arrows move a frame; W, A, S and D place or remove the \
+         numbers is placed twice. Any pairing that uses every pair once wins. With unique solution on there is exactly \
+         one, at any size: on easy it follows from pairs with one place left and cells with one partner left, and \
+         hard may also need places ruled out by trying them. With it off, there is usually only one up to 80 (easy) or \
+         30 (hard), and often many above that. Keys: the arrows move a frame; W, A, S and D place or remove the \
          domino joining its cell to the one above, left, below or right; Enter does as D and X as S."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -57,22 +68,28 @@ impl Puzzle for Dominosa {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("Tiny, 0-3", "n=3,diff=easy"),
-            ("Small, 0-4", "n=4,diff=easy"),
-            ("Standard, 0-6", "n=6,diff=easy"),
-            ("Standard hard, 0-6", "n=6,diff=hard"),
-            ("Medium, 0-9", "n=9,diff=easy"),
-            ("Medium hard, 0-9", "n=9,diff=hard"),
-            ("Large, 0-12", "n=12,diff=easy"),
-            ("Big, 0-20", "n=20,diff=easy"),
-            ("Huge, 0-50", "n=50,diff=easy"),
-            ("Giant, 0-200", "n=200,diff=easy"),
+            ("Tiny, 0-3", "n=3,diff=easy,unique=on"),
+            ("Small, 0-4", "n=4,diff=easy,unique=on"),
+            ("Standard, 0-6", "n=6,diff=easy,unique=on"),
+            ("Standard hard, 0-6", "n=6,diff=hard,unique=on"),
+            ("Medium, 0-9", "n=9,diff=easy,unique=on"),
+            ("Medium hard, 0-9", "n=9,diff=hard,unique=on"),
+            ("Large, 0-12", "n=12,diff=easy,unique=on"),
+            ("Big, 0-20", "n=20,diff=easy,unique=on"),
+            ("Huge, 0-50", "n=50,diff=easy,unique=on"),
+            ("Giant, 0-200", "n=200,diff=easy,unique=on"),
         ]
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let n = p.usize("n");
-        let (num, mate, _) = make(n, p.get("diff") == 1, rng);
+        let hard = p.get("diff") == 1;
+        let (num, mate) = if p.get("unique") == 1 {
+            make_unique(n, hard, rng)?
+        } else {
+            let (num, mate, _) = make(n, hard, rng);
+            (num, mate)
+        };
         Ok(describe(n, &num, &mate))
     }
 
@@ -552,6 +569,519 @@ fn judge(b: &Board, hard: bool) -> Judged {
         stack.push((s, br));
     }
     done(if found == 1 { Verdict::Unique } else { Verdict::Multiple })
+}
+
+// ---------------------------------------------------------------- unique boards
+
+/// Fresh tilings tried by [`make_unique`], and runs from nothing per tiling.
+const FRESH: usize = 1000;
+const ROUNDS: usize = 200;
+/// Open dominoes looked at to aim a mend, and swaps looked at for it.
+const AIMS: usize = 8;
+const CANDIDATES: usize = 24;
+/// Dominoes a trial may place before it gives up.
+const TRIAL_DEPTH: usize = 80;
+
+/// A deal on a random tiling with exactly one solution: solve it, and where
+/// the solver is stuck, exchange the numbers of dominoes it has not placed yet
+/// and go on from there. A board is taken only when a run from nothing
+/// finishes it without a change, which proves it.
+fn make_unique(n: usize, hard: bool, rng: &mut Rng) -> Result<(Vec<u16>, Vec<u32>), String> {
+    let (w, h) = (n + 2, n + 1);
+    for _ in 0..FRESH {
+        let mate = tiling(w, h, rng);
+        let num = deal(n, &mate, rng);
+        let mut s = Mender::new(n, num, &mate, hard);
+        for _ in 0..ROUNDS {
+            match s.run(Some(rng)) {
+                Some(0) => return Ok((s.num, mate)),
+                Some(_) => s.restart(),
+                None => break,
+            }
+        }
+    }
+    Err("no board with one solution was found; try another seed".to_string())
+}
+
+/// New numbers for the cells of two dominoes.
+type Change = [(usize, u16); 4];
+/// How much a change undoes, the places it leaves the aimed pair, and all places.
+type Score = (u32, u32, usize);
+
+/// A solver whose numbers can change under it. An edge is alive while both its
+/// cells are open, its pair is not placed and no trial has ruled it out. A pair
+/// or a cell with one alive edge gives a domino.
+struct Mender<'a> {
+    w: usize,
+    nn: usize,
+    n: usize,
+    hard: bool,
+    num: Vec<u16>,
+    sol: &'a [u32],
+    /// The pair each edge shows, and the edges showing each pair.
+    epair: Vec<u32>,
+    plist: Vec<Vec<u32>>,
+    alive: Vec<bool>,
+    ruled: Vec<bool>,
+    /// Alive edges per pair and per cell; `px` is the xor of a pair's.
+    pa: Vec<u32>,
+    px: Vec<u32>,
+    ca: Vec<u8>,
+    /// When each cell and pair was placed, as an index into `trail`.
+    at: Vec<u32>,
+    pt: Vec<u32>,
+    /// Whether a pair was placed for having one place, and whether a cell was
+    /// the one that had one partner.
+    by_pair: Vec<bool>,
+    lone: Vec<bool>,
+    trail: Vec<u32>,
+    /// Edges ruled out, with the length of `trail` then.
+    outs: Vec<(u32, u32)>,
+    total_alive: usize,
+    /// As in [`St`]: `cell << 1` or `pair << 1 | 1`.
+    queue: Vec<u32>,
+    /// Cells whose places are worth a trial.
+    tries: Vec<u32>,
+    listed: Vec<bool>,
+    trying: bool,
+    bad: bool,
+    /// The solution dominoes (by their first cell) not placed, and where each
+    /// is in that list.
+    open: Vec<u32>,
+    slot: Vec<u32>,
+}
+
+impl<'a> Mender<'a> {
+    fn new(n: usize, num: Vec<u16>, sol: &'a [u32], hard: bool) -> Mender<'a> {
+        let (w, nn, np) = (n + 2, sol.len(), (n + 1) * (n + 1));
+        let mut s = Mender {
+            w,
+            nn,
+            n,
+            hard,
+            num,
+            sol,
+            epair: vec![NONE; 2 * nn],
+            plist: vec![Vec::new(); np],
+            alive: vec![false; 2 * nn],
+            ruled: vec![false; 2 * nn],
+            pa: vec![0; np],
+            px: vec![0; np],
+            ca: vec![0; nn],
+            at: vec![NONE; nn],
+            pt: vec![NONE; np],
+            by_pair: vec![false; np],
+            lone: vec![false; nn],
+            trail: Vec::new(),
+            outs: Vec::new(),
+            total_alive: 0,
+            queue: Vec::new(),
+            tries: Vec::new(),
+            listed: vec![false; nn],
+            trying: false,
+            bad: false,
+            open: Vec::new(),
+            slot: vec![NONE; nn],
+        };
+        s.restart();
+        s
+    }
+
+    /// Forget everything found, keeping the numbers.
+    fn restart(&mut self) {
+        crate::work::tick(self.nn);
+        self.epair.fill(NONE);
+        self.plist.iter_mut().for_each(Vec::clear);
+        self.alive.fill(false);
+        self.ruled.fill(false);
+        self.pa.fill(0);
+        self.px.fill(0);
+        self.ca.fill(0);
+        self.at.fill(NONE);
+        self.pt.fill(NONE);
+        self.trail.clear();
+        self.outs.clear();
+        self.total_alive = 0;
+        self.queue.clear();
+        self.tries.clear();
+        self.listed.fill(false);
+        self.open.clear();
+        for c in 0..self.nn {
+            if self.sol[c] as usize > c {
+                self.slot[c] = self.open.len() as u32;
+                self.open.push(c as u32);
+            }
+        }
+        for e in 0..2 * self.nn {
+            if self.exists(e) {
+                self.enter(e);
+            }
+        }
+        for p in 0..self.pa.len() {
+            if self.pa[p] == 1 {
+                self.queue.push((p as u32) << 1 | 1);
+            }
+        }
+    }
+
+    fn exists(&self, e: usize) -> bool {
+        if e < self.nn { e % self.w + 1 < self.w } else { e < 2 * self.nn - self.w }
+    }
+
+    /// The edges around cell `c`; [`NONE`] where the board ends.
+    fn around(&self, c: usize) -> [u32; 4] {
+        let (w, nn) = (self.w, self.nn);
+        [
+            if c % w + 1 < w { c as u32 } else { NONE },
+            if !c.is_multiple_of(w) { c as u32 - 1 } else { NONE },
+            if c + w < nn { (nn + c) as u32 } else { NONE },
+            if c >= w { (nn + c - w) as u32 } else { NONE },
+        ]
+    }
+
+    /// Give an edge the pair its cells show now.
+    fn enter(&mut self, e: usize) {
+        let (a, b) = ends(self.w, self.nn, e);
+        let p = pair_id(self.n, self.num[a], self.num[b]);
+        self.epair[e] = p as u32;
+        self.plist[p].push(e as u32);
+        self.refresh(e);
+    }
+
+    fn leave(&mut self, e: usize) {
+        self.set(e, false);
+        let list = &mut self.plist[self.epair[e] as usize];
+        let i = list.iter().position(|&f| f == e as u32).unwrap();
+        list.swap_remove(i);
+    }
+
+    fn refresh(&mut self, e: usize) {
+        let (a, b) = ends(self.w, self.nn, e);
+        let live =
+            !self.ruled[e] && self.at[a] == NONE && self.at[b] == NONE && self.pt[self.epair[e] as usize] == NONE;
+        self.set(e, live);
+    }
+
+    fn set(&mut self, e: usize, live: bool) {
+        if self.alive[e] == live {
+            return;
+        }
+        self.alive[e] = live;
+        let p = self.epair[e] as usize;
+        let (a, b) = ends(self.w, self.nn, e);
+        self.px[p] ^= e as u32;
+        if live {
+            self.total_alive += 1;
+            self.pa[p] += 1;
+            self.ca[a] += 1;
+            self.ca[b] += 1;
+        } else {
+            self.total_alive -= 1;
+            self.pa[p] -= 1;
+            self.ca[a] -= 1;
+            self.ca[b] -= 1;
+        }
+        if self.pt[p] == NONE {
+            match self.pa[p] {
+                0 => self.bad = true,
+                1 => self.queue.push((p as u32) << 1 | 1),
+                _ => {}
+            }
+        }
+        for c in [a, b] {
+            if self.at[c] == NONE {
+                match self.ca[c] {
+                    0 => self.bad = true,
+                    1 => self.queue.push((c as u32) << 1),
+                    _ => {}
+                }
+            }
+        }
+        if self.hard && !self.trying {
+            for c in [a, b] {
+                if !std::mem::replace(&mut self.listed[c], true) {
+                    self.tries.push(c as u32);
+                }
+            }
+        }
+    }
+
+    fn place(&mut self, e: usize, by_pair: bool, lone: Option<usize>) {
+        let (a, b) = ends(self.w, self.nn, e);
+        let p = self.epair[e] as usize;
+        let t = self.trail.len() as u32;
+        (self.at[a], self.at[b], self.pt[p]) = (t, t, t);
+        self.by_pair[p] = by_pair;
+        (self.lone[a], self.lone[b]) = (lone == Some(a), lone == Some(b));
+        self.trail.push(e as u32);
+        for c in [a, b] {
+            for f in self.around(c) {
+                if f != NONE {
+                    self.set(f as usize, false);
+                }
+            }
+        }
+        for k in 0..self.plist[p].len() {
+            self.set(self.plist[p][k] as usize, false);
+        }
+        // A trial may place a domino that is not one of the solution's.
+        if !self.trying && self.sol[a] as usize == b {
+            let i = self.slot[a] as usize;
+            self.open.swap_remove(i);
+            if let Some(&moved) = self.open.get(i) {
+                self.slot[moved as usize] = i as u32;
+            }
+        }
+    }
+
+    /// Take back the dominoes and rulings after the first `len` dominoes.
+    fn rewind(&mut self, len: usize) {
+        while self.trail.len() > len {
+            let e = self.trail.pop().unwrap() as usize;
+            let (a, b) = ends(self.w, self.nn, e);
+            let p = self.epair[e] as usize;
+            (self.at[a], self.at[b], self.pt[p]) = (NONE, NONE, NONE);
+            for c in [a, b] {
+                for f in self.around(c) {
+                    if f != NONE {
+                        self.refresh(f as usize);
+                    }
+                }
+            }
+            for k in 0..self.plist[p].len() {
+                self.refresh(self.plist[p][k] as usize);
+            }
+            if !self.trying && self.sol[a] as usize == b {
+                self.slot[a] = self.open.len() as u32;
+                self.open.push(a as u32);
+            }
+        }
+        while let Some(&(t, e)) = self.outs.last() {
+            if t as usize <= len {
+                break;
+            }
+            self.outs.pop();
+            self.ruled[e as usize] = false;
+            self.refresh(e as usize);
+        }
+    }
+
+    /// Place what follows by itself, at most `limit` dominoes.
+    fn propagate(&mut self, limit: usize) {
+        let mut placed = 0;
+        while !self.bad && placed < limit {
+            let Some(item) = self.queue.pop() else { break };
+            crate::work::tick(1);
+            let i = (item >> 1) as usize;
+            if item & 1 == 1 {
+                if self.pt[i] == NONE && self.pa[i] == 1 {
+                    self.place(self.px[i] as usize, true, None);
+                    placed += 1;
+                }
+            } else if self.at[i] == NONE && self.ca[i] == 1 {
+                let e = self.around(i).into_iter().find(|&f| f != NONE && self.alive[f as usize]).unwrap();
+                self.place(e as usize, false, Some(i));
+                placed += 1;
+            }
+        }
+    }
+
+    /// Rule out one place that leads to a contradiction, if a listed cell has one.
+    fn trial(&mut self) -> bool {
+        while let Some(c) = self.tries.pop() {
+            let c = c as usize;
+            self.listed[c] = false;
+            if self.at[c] != NONE {
+                continue;
+            }
+            for e in self.around(c) {
+                if e == NONE || !self.alive[e as usize] {
+                    continue;
+                }
+                let len = self.trail.len();
+                self.trying = true;
+                self.place(e as usize, false, None);
+                self.propagate(TRIAL_DEPTH);
+                let wrong = self.bad;
+                self.rewind(len);
+                self.queue.clear();
+                (self.bad, self.trying) = (false, false);
+                if wrong {
+                    self.ruled[e as usize] = true;
+                    self.outs.push((len as u32, e));
+                    self.set(e as usize, false);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Solve, mending where stuck if `rng` is given. The number of mends if it
+    /// finished, `None` if it could not.
+    fn run(&mut self, mut rng: Option<&mut Rng>) -> Option<usize> {
+        let total = self.nn / 2;
+        let (mut mends, mut stuck, mut best, mut back, mut record) = (0, 0, 0, 4, 0);
+        loop {
+            self.propagate(usize::MAX);
+            if self.bad {
+                // A ruling no longer holds: start again from nothing.
+                return Some(mends + 1);
+            }
+            if self.trail.len() == total {
+                return Some(mends);
+            }
+            if self.hard && self.trial() {
+                continue;
+            }
+            let rng = rng.as_deref_mut()?;
+            if self.trail.len() > best {
+                (best, stuck) = (self.trail.len(), 0);
+            }
+            if self.trail.len() > record {
+                (record, back) = (self.trail.len(), 4);
+            }
+            stuck += 1;
+            if stuck > 40 {
+                // Free more dominoes to exchange with.
+                if back > 4 * total {
+                    return None;
+                }
+                self.rewind(self.trail.len().saturating_sub(back));
+                (stuck, best, back) = (0, self.trail.len(), 2 * back);
+                // Change something before the same deductions come again.
+                mends += usize::from(self.mend(rng));
+                continue;
+            }
+            mends += usize::from(self.mend(rng));
+        }
+    }
+
+    /// The first deduction already made that a change of these edges would
+    /// undo, as an index into `trail`, or [`NONE`]: `old` holds the pair each
+    /// showed before.
+    fn undone(&self, old: &[(u32, u32)]) -> u32 {
+        let mut first = NONE;
+        for &(e, before) in old {
+            let r = self.epair[e as usize];
+            if r == before {
+                continue;
+            }
+            let r = r as usize;
+            let (a, b) = ends(self.w, self.nn, e as usize);
+            let single = self.pt[r] != NONE && self.by_pair[r];
+            let c = if self.at[a] != NONE { a } else { b };
+            // A pair's only place gets a second one, or a cell's only
+            // partner gets a rival.
+            if single && (self.at[c] == NONE || self.pt[r] <= self.at[c]) {
+                first = first.min(self.pt[r]);
+            }
+            if self.at[c] != NONE && self.lone[c] && self.pt[r] >= self.at[c] {
+                first = first.min(self.at[c]);
+            }
+        }
+        first
+    }
+
+    /// Set the numbers of some cells; returns the changed edges' former pairs.
+    fn renumber(&mut self, cells: &[(usize, u16)]) -> Vec<(u32, u32)> {
+        let mut old: Vec<(u32, u32)> = Vec::with_capacity(16);
+        for &(c, v) in cells {
+            if self.num[c] != v {
+                for e in self.around(c) {
+                    if e != NONE && old.iter().all(|&(f, _)| f != e) {
+                        old.push((e, self.epair[e as usize]));
+                    }
+                }
+            }
+        }
+        for &(e, _) in &old {
+            self.leave(e as usize);
+            self.ruled[e as usize] = false;
+        }
+        for &(c, v) in cells {
+            self.num[c] = v;
+        }
+        for &(e, _) in &old {
+            self.enter(e as usize);
+        }
+        // Counts pass through nothing on the way; the solution keeps a place
+        // for every pair and cell.
+        self.bad = false;
+        old
+    }
+
+    /// Aim at the open pair with the fewest places among a few: exchange the
+    /// numbers of a domino not placed at one of its other places with those of
+    /// another, choosing the change that undoes least, then leaves that pair
+    /// fewest places.
+    fn mend(&mut self, rng: &mut Rng) -> bool {
+        let mut aim = (u32::MAX, 0);
+        for _ in 0..AIMS {
+            let a = self.open[rng.below(self.open.len())] as usize;
+            let p = self.epair[self.edge(a)] as usize;
+            if self.pa[p] < aim.0 {
+                aim = (self.pa[p], a);
+            }
+        }
+        let a = aim.1;
+        let own = self.edge(a);
+        let p = self.epair[own] as usize;
+        let others: Vec<usize> =
+            self.plist[p].iter().map(|&e| e as usize).filter(|&e| e != own && self.alive[e]).collect();
+        if others.is_empty() || self.open.len() < 2 {
+            return false;
+        }
+        // An end of another place that is not on the aimed domino.
+        let (x, y) = ends(self.w, self.nn, others[rng.below(others.len())]);
+        let b = self.sol[a] as usize;
+        let at = if x == a || x == b || (y != a && y != b && rng.below(2) == 0) { y } else { x };
+        let c = at.min(self.sol[at] as usize);
+        let d = self.sol[c] as usize;
+        let mut chosen: Option<(Score, Change)> = None;
+        for _ in 0..CANDIDATES {
+            crate::work::tick(1);
+            let g = self.open[rng.below(self.open.len())] as usize;
+            if g == a || g == c {
+                continue;
+            }
+            let k = self.sol[g] as usize;
+            let (mut u, mut v) = ((self.num[g], self.num[k]), (self.num[c], self.num[d]));
+            if rng.below(2) == 0 {
+                u = (u.1, u.0);
+            }
+            if rng.below(2) == 0 {
+                v = (v.1, v.0);
+            }
+            let cells = [(c, u.0), (d, u.1), (g, v.0), (k, v.1)];
+            let back = cells.map(|(i, _)| (i, self.num[i]));
+            let old = self.renumber(&cells);
+            let score = (NONE - self.undone(&old), self.pa[p], self.total_alive);
+            self.renumber(&back);
+            if chosen.is_none_or(|(s, _)| score < s) {
+                chosen = Some((score, cells));
+                if score.0 == 0 && score.1 < aim.0 {
+                    break;
+                }
+            }
+        }
+        match chosen {
+            Some((_, cells)) => {
+                let old = self.renumber(&cells);
+                let first = self.undone(&old);
+                if first != NONE {
+                    self.rewind(first as usize);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The solution's edge at cell `a`, the first cell of its domino.
+    fn edge(&self, a: usize) -> usize {
+        if self.sol[a] as usize == a + 1 { a } else { self.nn + a }
+    }
 }
 
 // ---------------------------------------------------------------- play
@@ -1169,6 +1699,95 @@ mod tests {
             let start = Instant::now();
             let (_, _, ok) = generate_desc(n, hard, 2);
             println!("n={n} hard={hard}: proven={ok} in {:?}", start.elapsed());
+        }
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (n, diff, before) in [
+            (1, "easy", [0x8479_DA19, 0xF8D0_D2A0, 0xF8D0_D2A0]),
+            (1, "hard", [0x584B_DE3F, 0x8479_DA19, 0xC236_510A]),
+            (3, "easy", [0xC91B_695A, 0x8FB5_9446, 0x11BD_9F78]),
+            (3, "hard", [0xBE77_DC34, 0xB4AF_2D2E, 0xBECB_7698]),
+            (6, "easy", [0xE51B_6A14, 0x1F34_BCE2, 0xCA13_5F0A]),
+            (6, "hard", [0x10D2_60B0, 0x7182_0C52, 0x0B10_3DAC]),
+            (12, "easy", [0x6096_C9B1, 0x735D_3ABF, 0x73AE_160F]),
+            (12, "hard", [0xB6C8_AA5A, 0x6291_5E4F, 0x856F_5210]),
+            (30, "easy", [0x760E_2D19, 0xCC55_2857, 0x799A_1FB1]),
+            (30, "hard", [0xB4BB_0A98, 0x4B94_CBFE, 0x334C_D834]),
+            (31, "easy", [0x5D3E_F5A6, 0xA591_D6D4, 0xC806_0D34]),
+            (31, "hard", [0x5B21_B958, 0xD770_8112, 0xFD55_26DC]),
+            (80, "easy", [0xA8EA_F0E2, 0x7D4B_61A2, 0xF113_A119]),
+            (80, "hard", [0xF4D2_AE6B, 0x3F75_E25E, 0xA7C9_BC3C]),
+            (81, "easy", [0x5EA5_3A98, 0x50A9_4603, 0x2F20_A4D6]),
+            (81, "hard", [0xF972_E46F, 0x25F7_F7DE, 0x630A_B7CB]),
+            (200, "easy", [0xB165_61B0, 0x3D05_C535, 0x6921_BF03]),
+            (200, "hard", [0x32ED_1B4D, 0xA568_8893, 0xEAAF_23AA]),
+        ] {
+            for (seed, before) in ["a", "b", "c"].into_iter().zip(before) {
+                for params in [format!("n={n},diff={diff}"), format!("n={n},diff={diff},unique=off")] {
+                    let d = crate::generate("dominosa", &params, seed).unwrap();
+                    let h = d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+                    assert_eq!(h, before, "{params} {seed}");
+                }
+            }
+        }
+    }
+
+    fn unique(n: usize, hard: bool, seed: u64) -> (Vec<u16>, Vec<u32>) {
+        make_unique(n, hard, &mut Rng::new(seed)).unwrap()
+    }
+
+    /// Whether the solver, changing nothing, finishes the board.
+    fn proved(n: usize, num: &[u16], mate: &[u32], hard: bool) -> bool {
+        Mender::new(n, num.to_vec(), mate, hard).run(None) == Some(0)
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        for n in 1..=4 {
+            for hard in [false, true] {
+                for seed in 0..40 {
+                    let (num, mate) = unique(n, hard, seed);
+                    assert_eq!(all_solutions(n, &num, 2), vec![mate], "n={n} hard={hard} seed={seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_unique_boards_are_proved() {
+        for (n, hard) in [(31, true), (81, false), (100, true)] {
+            let ((num, mate), done) = crate::work::counted(|| unique(n, hard, 5));
+            crate::work::within(done, 3000, (n + 2) * (n + 1));
+            assert!(proved(n, &num, &mate, hard), "n={n} hard={hard}");
+            parse(&describe(n, &num, &mate)).unwrap();
+            if !hard {
+                assert!(judge(&Board::new(n, &num), false).verdict == Verdict::Unique, "n={n}");
+            } else {
+                assert!(!proved(n, &num, &mate, false), "hard is no harder than easy at n={n}");
+            }
+        }
+    }
+
+    /// Run with `--release -- --ignored --nocapture unique_times`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn unique_times() {
+        for n in [6, 12, 50, 200] {
+            for hard in [false, true] {
+                let start = Instant::now();
+                let ((num, mate), done) = crate::work::counted(|| unique(n, hard, 1));
+                let flat = (0..mate.len()).filter(|&i| mate[i] as usize == i + 1).count();
+                let same = (0..num.len()).filter(|&i| i % (n + 2) < n + 1 && num[i] == num[i + 1]).count();
+                println!(
+                    "n={n} hard={hard}: {:?}, work {done}, horizontal {:.3}, equal neighbours {same}, singles {}",
+                    start.elapsed(),
+                    flat as f64 * 2.0 / mate.len() as f64,
+                    proved(n, &num, &mate, false),
+                );
+            }
         }
     }
 }
