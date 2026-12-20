@@ -85,7 +85,7 @@ pub const RECIPES: &[Recipe] = &[
     board("heyawake", SHADING, "w=4,h=4,unique=off", "s", "click:3.5:3.5 click:1.5:2.5").crop(1.7, 1.7, 2.3, 2.3),
     board("hitori", SHADING, "w=4,h=4,unique=off", "a", "click:0.5:0.5 click:2.5:1.5 click:0.5:2.5 right:1.5:0.5 right:1.5:1.5").crop(0.0, 0.0, 3.0, 3.0),
     board("kakurasu", SHADING, "w=3,h=3,unique=off", "a", "solve").crop(2.9, 2.9, 2.0, 2.0),
-    board("kakuro", NUMBERS, "w=4,h=4,diff=easy", "a", "solve").crop(1.0, 1.0, 2.0, 2.0),
+    board("kakuro", NUMBERS, "w=4,h=4,diff=easy,unique=off", "a", "solve").crop(1.0, 1.0, 2.0, 2.0),
     board("killer", NUMBERS, "bw=2,bh=2,diff=easy", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
     board("knightstour", PATHS, "w=5,h=5,closed=off,holes=0,given=start", "l", "solve").crop(0.0, 0.0, 2.0, 2.0),
     board("kurodoko", SHADING, "w=4,h=4,unique=off", "b", "solve").crop(1.0, 1.0, 2.0, 2.0),
