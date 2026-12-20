@@ -721,6 +721,18 @@ impl DomGame {
 impl Rules for DomGame {
     type Move = Mv;
 
+    /// The other dominoes with its two numbers.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, h) = (self.w, self.h);
+        let i = y * w + x;
+        if x >= w || y >= h || !(self.mate[i] != NONE && self.used[self.pair(i, self.mate[i] as usize)] > 1) {
+            return Vec::new();
+        }
+        let pair = self.pair(i, self.mate[i] as usize);
+        let cells = (0..w * h).filter(|&j| self.mate[j] != NONE && self.pair(j, self.mate[j] as usize) == pair);
+        cells.map(|j| (j % w, j / w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
     }

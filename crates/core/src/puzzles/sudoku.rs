@@ -483,6 +483,19 @@ impl SudokuGame {
 impl Rules for SudokuGame {
     type Move = SudokuMove;
 
+    /// The equal digits it clashes with.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, h) = (self.n, self.n);
+        let i = y * w + x;
+        if x >= w || y >= h || !self.clashes(i) {
+            return Vec::new();
+        }
+        let units = self.units(i);
+        let shares = |j: usize| self.units(j).iter().zip(&units).any(|(a, b)| a == b);
+        let cells = (0..w * h).filter(|&j| self.val[j] == self.val[i] && shares(j));
+        cells.map(|j| (j % w, j / w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.n as f32, self.n as f32)
     }

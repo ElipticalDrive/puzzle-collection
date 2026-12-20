@@ -83,6 +83,10 @@ impl Puzzle for BoxPusher {
     fn animated(&self) -> bool {
         true
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("7×7, 2 boxes", "w=7,h=7,boxes=2,depth=20"),

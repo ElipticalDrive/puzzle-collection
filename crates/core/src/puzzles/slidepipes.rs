@@ -90,6 +90,10 @@ impl Puzzle for SlidePipes {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("4×4", "w=4,h=4,wrap=off,moves=0"),
@@ -520,6 +524,11 @@ impl SlideGame {
 
 impl Rules for SlideGame {
     type Move = SlideMove;
+
+    /// Its red is for the loose ends there are to join: the board begins full of them.
+    fn is_mistake(&self, _: [f32; 4]) -> bool {
+        false
+    }
 
     fn size(&self) -> (f32, f32) {
         (self.w as f32 + 2.0, self.h as f32 + 2.0)

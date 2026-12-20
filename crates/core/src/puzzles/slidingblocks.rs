@@ -110,6 +110,10 @@ impl Puzzle for SlidingBlocks {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("Lanes 6×6, easy", "w=6,h=6,style=lanes,moves=8"),
@@ -1365,6 +1369,11 @@ impl Blocks {
 
 impl Rules for Blocks {
     type Move = BlockMove;
+
+    /// Its red is the block to bring out.
+    fn is_mistake(&self, _: [f32; 4]) -> bool {
+        false
+    }
 
     fn size(&self) -> (f32, f32) {
         (self.tray.w as f32 + 2.0 * WALL, self.tray.h as f32 + 2.0 * WALL)

@@ -393,6 +393,8 @@ fn breaks(g: Grid, c: usize, kind: u8, line: impl Fn(usize) -> bool, mut hit: im
 struct Loop {
     /// One of its cells.
     at: usize,
+    /// The first of them in reading order.
+    first: usize,
     cells: usize,
     circles: usize,
 }
@@ -1072,7 +1074,7 @@ impl MasyuGame {
         self.walks += 1;
         let id = self.walks;
         self.walked[x] = id;
-        let mut found = Loop { at: x, cells: 1, circles: (self.circ[x] != 0) as usize };
+        let mut found = Loop { at: x, first: x, cells: 1, circles: (self.circ[x] != 0) as usize };
         // The two walkers: the cell each has reached and the side it came in by.
         // Each takes the other's way out of `x` for the one it came by.
         let mut ends = [(x, 4); 2];
@@ -1090,6 +1092,7 @@ impl MasyuGame {
             }
             self.walked[n] = id;
             found.cells += 1;
+            found.first = found.first.min(n);
             found.circles += (self.circ[n] != 0) as usize;
             ends[k] = (n, d ^ 2);
         }
@@ -1422,6 +1425,15 @@ impl MasyuGame {
 
 impl Rules for MasyuGame {
     type Move = MasyuMove;
+
+    /// The lines of a closed loop are one mistake, held together by its first cell.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, i) = (self.g.w, y * self.g.w + x);
+        if x >= w || y >= self.g.h || !self.loops_wrong() {
+            return Vec::new();
+        }
+        self.loops.get(&self.walked[i]).map(|l| (l.first % w, l.first / w)).into_iter().collect()
+    }
 
     fn size(&self) -> (f32, f32) {
         (self.g.w as f32, self.g.h as f32)

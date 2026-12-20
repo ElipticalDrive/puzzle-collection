@@ -827,6 +827,20 @@ impl RippleGame {
 impl Rules for RippleGame {
     type Move = RippleMove;
 
+    /// The equal digits of its room, and those too close to it in line.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let i = y * self.w + x;
+        if x >= self.w || y >= self.h || !self.clashes(i) {
+            return Vec::new();
+        }
+        let v = self.val[i];
+        let room = self.rooms.of[i] as usize;
+        let room = &self.rooms.list[self.rooms.off[room] as usize..self.rooms.off[room + 1] as usize];
+        let near = (0..4).flat_map(|dir| ray(self.w, self.h, i, dir, v as usize));
+        let cells = room.iter().map(|&j| j as usize).chain(near).filter(|&j| self.val[j] == v);
+        cells.map(|j| (j % self.w, j / self.w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
     }

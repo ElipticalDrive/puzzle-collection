@@ -909,6 +909,20 @@ fn mix(over: u32, under: u32, share: f32) -> u32 {
 impl Rules for KillerGame {
     type Move = KillerMove;
 
+    /// The equal digits it clashes with.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, h) = (self.n, self.n);
+        let i = y * w + x;
+        if x >= w || y >= h || !self.clashes(i) {
+            return Vec::new();
+        }
+        let its = units(self.bw, self.bh, i);
+        let shares =
+            |j: usize| self.cage[j] == self.cage[i] || units(self.bw, self.bh, j).iter().zip(&its).any(|(a, b)| a == b);
+        let cells = (0..w * h).filter(|&j| self.val[j] == self.val[i] && shares(j));
+        cells.map(|j| (j % w, j / w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.n as f32, self.n as f32)
     }

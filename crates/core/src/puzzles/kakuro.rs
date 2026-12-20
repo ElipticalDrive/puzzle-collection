@@ -828,6 +828,20 @@ impl KakuroGame {
 impl Rules for KakuroGame {
     type Move = KakuroMove;
 
+    /// The equal digits it clashes with.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, h) = (self.w, self.h);
+        let i = y * w + x;
+        if x >= w || y >= h || !(self.lay.white(i) && self.repeated(i)) {
+            return Vec::new();
+        }
+        let cells = [self.lay.hrun[i], self.lay.vrun[i]]
+            .into_iter()
+            .flat_map(|r| self.lay.cells(r as usize))
+            .filter(|&j| self.ent[j] == self.ent[i]);
+        cells.map(|j| (j % w, j / w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
     }

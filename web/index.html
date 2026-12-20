@@ -72,6 +72,7 @@
           </svg>
           <span class="label">Hand</span>
         </button>
+        <button id="mistake" type="button" hidden>Mistake</button>
         <button id="colours" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="colour-menu">Colours</button>
         <button id="screenshot" type="button" title="Save a picture of the whole board">Screenshot</button>
         <button id="share" type="button" title="Copy a link to this exact puzzle">Copy link</button>
@@ -86,6 +87,8 @@
       </div>
       <div id="more-menu" role="group" aria-label="More" tabindex="-1" hidden></div>
     </div>
+
+    <p id="mistake-note" role="status" hidden></p>
 
     <div id="tree-menu" role="dialog" aria-label="Undo tree" tabindex="-1" hidden>
       <p id="tree-note"></p>

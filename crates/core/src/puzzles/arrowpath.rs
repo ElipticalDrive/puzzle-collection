@@ -1017,6 +1017,18 @@ impl ArrowGame {
 impl Rules for ArrowGame {
     type Move = Vec<Op>;
 
+    /// The cells of its chain; of a very long one, the first stands for all.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let c = y * self.w + x;
+        if x >= self.w || y >= self.h || self.chains[self.slot[c] as usize].len < 2 || !self.is_bad(self.slot[c]) {
+            return Vec::new();
+        }
+        let chain = &self.chains[self.slot[c] as usize];
+        let next = |&c: &u32| Some(self.succ[c as usize]).filter(|&d| d != NONE);
+        let cells = std::iter::successors(Some(chain.head), next).take(if chain.len > 256 { 1 } else { 256 });
+        cells.map(|c| (c as usize % self.w, c as usize / self.w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
     }

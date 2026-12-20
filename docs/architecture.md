@@ -165,6 +165,12 @@ builds natively, where its tests drive a whole game through the same ABI.
 After a key, `efpc_cursor` gives the rectangle of what the keyboard cursor is
 on (`Rules::cursor_rect`); the client pans just enough to keep it in sight.
 
+`efpc_mistake` finds the next mistake the board marks, for the Mistake button.
+It compares nothing with the solution: it draws the board in windows of 32x32
+cells (`core/src/mistakes.rs`) and keeps what is in the error colours. The
+client asks for a window at a time, for 6 ms, then lets the page breathe, and
+frames what it finds until the player moves the view.
+
 ## The client (web/)
 
 Plain ES modules with no build step and no dependencies. It knows nothing

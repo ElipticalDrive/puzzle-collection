@@ -16,7 +16,7 @@
 //! dropped. The crate also builds natively so
 //! the same entry points are covered by ordinary tests.
 
-use efpc_core::{Button, Canvas, Command, Frame, Game, Input, Play, Saved, Theme, TilePainter, View};
+use efpc_core::{Button, Canvas, Command, Frame, Game, Input, Look, Mistake, Play, Saved, Theme, TilePainter, View};
 use std::sync::Mutex;
 
 struct State {
@@ -29,6 +29,8 @@ struct State {
     extent: [f32; 4],
     /// What `efpc_cursor` last answered.
     cursor: [f32; 4],
+    /// What `efpc_mistake` and `efpc_still_mistake` last answered.
+    mistake: [f32; 8],
 }
 
 // The game is only ever touched under the mutex, by whichever thread holds
@@ -43,6 +45,7 @@ static STATE: Shared = Shared(Mutex::new(State {
     out: Vec::new(),
     extent: [0.0; 4],
     cursor: [0.0; 4],
+    mistake: [0.0; 8],
 }));
 
 impl State {
@@ -284,6 +287,38 @@ pub extern "C" fn efpc_cursor() -> *const f32 {
         }
         None => std::ptr::null(),
     }
+}
+
+fn told(m: &Mistake) -> [f32; 8] {
+    let [x0, y0, x1, y1] = m.rect;
+    [1.0, m.window as f32, m.first.0, m.first.1, x0, y0, x1, y1]
+}
+
+/// Look for the next mistake the board marks (see `efpc_core::mistakes`),
+/// after the one that begins at (`y`, `x`) in `window` (-infinity: from the
+/// window's start), in at most `windows` windows. Eight floats, valid until
+/// the next call: 1 and what was found (its window, y, x and rectangle), 2
+/// and the window to go on from, or 0 at the end of the board.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_mistake(window: u32, y: f32, x: f32, windows: u32) -> *const f32 {
+    let mut s = state();
+    let look = s.game().map_or(Look::End, |g| g.mistake(window as usize, Some((y, x)), windows as usize));
+    s.mistake = match look {
+        Look::Found(m) => told(&m),
+        Look::GoOn(k) => [2.0, k as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        Look::End => [0.0; 8],
+    };
+    s.mistake.as_ptr()
+}
+
+/// The mistake `efpc_mistake` found, as it is marked now, in the same form; 0
+/// first if it no longer is.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_still_mistake(window: u32, y: f32, x: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> *const f32 {
+    let mut s = state();
+    let was = Mistake { window: window as usize, first: (y, x), rect: [x0, y0, x1, y1] };
+    s.mistake = s.game().and_then(|g| g.still_mistake(&was)).map_or([0.0; 8], |m| told(&m));
+    s.mistake.as_ptr()
 }
 
 /// Pointer and key input. `kind`: 0 down, 1 drag, 2 up, 3 key (the key code
@@ -747,6 +782,7 @@ mod tests {
             out: Vec::new(),
             extent: [0.0; 4],
             cursor: [0.0; 4],
+            mistake: [0.0; 8],
         };
         assert_eq!((efpc_flags(), efpc_journal_len()), (0, 0));
         assert_eq!(resume(&save, &desc), 0);

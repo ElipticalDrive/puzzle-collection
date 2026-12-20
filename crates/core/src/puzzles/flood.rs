@@ -70,6 +70,10 @@ impl Puzzle for Flood {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("Small, 4 colours", "w=8,h=8,c=4,slack=0"),

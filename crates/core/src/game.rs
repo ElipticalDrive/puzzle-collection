@@ -2,6 +2,7 @@
 //! each of them undo, redo, restart and solve.
 
 use crate::history::{Entry, NONE, ROOT, Row, Tree};
+use crate::mistakes::{self, Look, Mistake};
 use crate::{Canvas, ParamSpec, Params, Rng, Theme, Tiles, View};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -148,6 +149,22 @@ pub trait Rules: 'static {
     fn cursor_rect(&self) -> Option<[f32; 4]> {
         None
     }
+
+    /// Whether what is drawn in an error colour of the [`Theme`] at the box
+    /// (x0, y0, x1, y1) marks a mistake of the player's. Asked while looking
+    /// for mistakes (see [`crate::mistakes`]); not so where the colour means
+    /// something else.
+    fn is_mistake(&self, _at: [f32; 4]) -> bool {
+        true
+    }
+    /// The other cells (unit squares of the board) that make the mistake
+    /// marked in cell (x, y) one with it, where their marks do not touch: the
+    /// digits it clashes with. It must answer alike for each of them; what is
+    /// too large to list is held together by naming one cell for all. None for
+    /// a cell that has no such mistake, or is off the grid.
+    fn wrong_with(&self, _x: usize, _y: usize) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
 }
 
 /// A playable game, with the puzzle's move type erased.
@@ -157,6 +174,11 @@ pub trait Game {
     fn extent(&self) -> Option<[f32; 4]>;
     /// See [`Rules::cursor_rect`].
     fn cursor_rect(&self) -> Option<[f32; 4]>;
+    /// The next mistake the board marks, after the one that begins `after` in
+    /// a window, looking through at most `windows` (see [`crate::mistakes`]).
+    fn mistake(&self, window: usize, after: Option<(f32, f32)>, windows: usize) -> Look;
+    /// The mistake as it is marked now; `None` if it no longer is.
+    fn still_mistake(&self, was: &Mistake) -> Option<Mistake>;
     /// Returns true if the display changed.
     fn input(&mut self, input: &Input) -> bool;
     fn undo(&mut self) -> bool;
@@ -231,6 +253,11 @@ pub trait Puzzle: Sync {
     /// button until the finger lifts; otherwise it is a right click at once.
     fn right_drags(&self) -> bool {
         false
+    }
+    /// Whether the board marks mistakes, so that there is something to find
+    /// for the client's Mistake button.
+    fn marks_mistakes(&self) -> bool {
+        true
     }
     /// Create an instance. The result is self-contained: it carries
     /// everything `load` needs, including the solution.
@@ -405,6 +432,14 @@ impl<R: Rules> Game for Session<R> {
 
     fn cursor_rect(&self) -> Option<[f32; 4]> {
         self.rules.cursor_rect()
+    }
+
+    fn mistake(&self, window: usize, after: Option<(f32, f32)>, windows: usize) -> Look {
+        mistakes::next(&self.rules, window, after, windows)
+    }
+
+    fn still_mistake(&self, was: &Mistake) -> Option<Mistake> {
+        mistakes::still(&self.rules, was)
     }
 
     fn input(&mut self, input: &Input) -> bool {

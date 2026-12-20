@@ -21,6 +21,7 @@ pub mod draw;
 pub mod game;
 pub mod history;
 pub mod icons;
+pub mod mistakes;
 pub mod params;
 pub mod puzzles;
 pub mod rng;
@@ -33,6 +34,7 @@ pub use cursor::{Cursor, Keyed};
 pub use draw::{Canvas, PALETTE, Theme, View};
 pub use game::{Act, Button, Game, Input, Puzzle, Rules, SOLVE_ENTRIES, Session, Tool, key};
 pub use history::Row;
+pub use mistakes::{Look, Mistake};
 pub use params::{Kind, ParamSpec, Params};
 pub use rng::Rng;
 pub use save::{Command, Play, Saved};
@@ -253,7 +255,12 @@ pub fn catalog_json() -> String {
             json_str(&mut o, value);
             o.push('}');
         }
-        o.push_str(&format!("],\"animated\":{},\"rightDrags\":{}}}", p.animated(), p.right_drags()));
+        o.push_str(&format!(
+            "],\"animated\":{},\"rightDrags\":{},\"marksMistakes\":{}}}",
+            p.animated(),
+            p.right_drags(),
+            p.marks_mistakes()
+        ));
     }
     o.push(']');
     o

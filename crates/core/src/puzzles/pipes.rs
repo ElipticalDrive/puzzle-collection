@@ -85,6 +85,10 @@ impl Puzzle for Pipes {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("5x5", "w=5,h=5,wrap=off,unique=on"),

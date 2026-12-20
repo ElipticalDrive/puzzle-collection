@@ -65,6 +65,10 @@ impl Puzzle for Gems {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("10x8", "w=10,h=8"),
@@ -559,6 +563,11 @@ fn gem(canvas: &mut Canvas, theme: &Theme, cx: f32, cy: f32) {
 
 impl Rules for GemsGame {
     type Move = Mv;
+
+    /// Its red is for mines and a ball that hit one.
+    fn is_mistake(&self, _: [f32; 4]) -> bool {
+        false
+    }
 
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)

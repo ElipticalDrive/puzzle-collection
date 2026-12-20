@@ -262,6 +262,19 @@ main {
 #hand svg { display: block; }
 #hand[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 
+/* What the Mistake button has to say, under it for a moment. */
+#mistake-note {
+  position: fixed;
+  z-index: 20;
+  margin: 0;
+  padding: 0.4rem 0.8rem;
+  background: var(--ink);
+  color: var(--bg);
+  border-radius: 8px;
+  box-shadow: 0 0.3rem 1rem rgb(0 0 0 / 0.28);
+  pointer-events: none;
+}
+
 /* New puzzle: a popover that app.js places under its button. */
 #new-menu {
   position: fixed;

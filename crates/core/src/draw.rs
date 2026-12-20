@@ -229,6 +229,31 @@ impl Canvas {
         (px < 12.0).then_some(px)
     }
 
+    /// The colour of each command, and the box (x0, y0, x1, y1) around what it
+    /// draws; a text's is as wide as figures are.
+    pub fn boxes(&self) -> impl Iterator<Item = (u32, [f32; 4])> {
+        let mut rest = &self.cmds[..];
+        std::iter::from_fn(move || {
+            let around = |x: f32, y: f32, rx: f32, ry: f32| [x - rx, y - ry, x + rx, y + ry];
+            let (length, colour, at) = match *rest {
+                [1.0, x, y, w, h, colour, ..] => (6, colour, [x, y, x + w, y + h]),
+                [2.0, x1, y1, x2, y2, width, colour, ..] => {
+                    let r = width / 2.0;
+                    (7, colour, [x1.min(x2) - r, y1.min(y2) - r, x1.max(x2) + r, y1.max(y2) + r])
+                }
+                [3.0, x, y, r, colour, ..] => (5, colour, around(x, y, r, r)),
+                [4.0, x, y, size, colour, _, n, ..] => (7, colour, around(x, y, 0.3 * size * n, 0.5 * size)),
+                [5.0, x, y, r, width, colour, ..] => (6, colour, around(x, y, r + width / 2.0, r + width / 2.0)),
+                [6.0, ax, ay, bx, by, cx, cy, colour, ..] => {
+                    (8, colour, [ax.min(bx).min(cx), ay.min(by).min(cy), ax.max(bx).max(cx), ay.max(by).max(cy)])
+                }
+                _ => return None,
+            };
+            rest = &rest[length..];
+            Some((colour as u32, at))
+        })
+    }
+
     pub fn clear(&mut self) {
         self.cmds.clear();
         self.text.clear();

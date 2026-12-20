@@ -631,6 +631,11 @@ impl MinesGame {
 impl Rules for MinesGame {
     type Move = MinesMove;
 
+    /// A mine that was opened is a loss, not a mistake to find.
+    fn is_mistake(&self, [x0, y0, x1, y1]: [f32; 4]) -> bool {
+        cell_at((x0 + x1) / 2.0, (y0 + y1) / 2.0, self.w, self.h).is_none_or(|i| !self.mine[i])
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
     }

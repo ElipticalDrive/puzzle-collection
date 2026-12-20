@@ -76,6 +76,10 @@ impl Puzzle for SameGame {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("10x8, 3 colours", "w=10,h=8,c=3,soluble=on"),

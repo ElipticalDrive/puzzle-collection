@@ -824,6 +824,33 @@ fn draw_star(c: &mut Canvas, x: f32, y: f32, colour: u32) {
 impl Rules for StarGame {
     type Move = StarMove;
 
+    /// The stars of its lines and region that have too many; those that touch
+    /// it are drawn touching.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (n, i) = (self.n, y * self.n + x);
+        if x >= n || y >= n || self.mark[i] != STAR {
+            return Vec::new();
+        }
+        let [row, col, region] = self.units(i).map(|u| self.count[u] as usize > self.k);
+        let mut cells = Vec::new();
+        if row {
+            cells.extend((0..n).map(|k| y * n + k));
+        }
+        if col {
+            cells.extend((0..n).map(|k| k * n + x));
+        }
+        if region {
+            let mut seen = std::collections::HashSet::from([i]);
+            let mut next = vec![i];
+            while let Some(j) = next.pop() {
+                cells.push(j);
+                let beside = around(n, j).filter(|&k| k % n == j % n || k / n == j / n);
+                next.extend(beside.filter(|&k| self.region[k] == self.region[i] && seen.insert(k)));
+            }
+        }
+        cells.into_iter().filter(|&j| self.mark[j] == STAR).map(|j| (j % n, j / n)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.n as f32, self.n as f32)
     }

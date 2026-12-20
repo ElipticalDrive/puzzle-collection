@@ -792,6 +792,17 @@ impl CalcGame {
 impl Rules for CalcGame {
     type Move = CalcMove;
 
+    /// The equal digits it clashes with.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, h) = (self.n, self.n);
+        let i = y * w + x;
+        if x >= w || y >= h || !self.clash(i) {
+            return Vec::new();
+        }
+        let cells = (0..w).map(|k| y * w + k).chain((0..h).map(|k| k * w + x)).filter(|&j| self.val[j] == self.val[i]);
+        cells.map(|j| (j % w, j / w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.n as f32, self.n as f32)
     }

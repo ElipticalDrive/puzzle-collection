@@ -913,6 +913,22 @@ fn lines(w: usize, h: usize) -> impl Iterator<Item = (usize, usize, usize)> {
 impl Rules for BeamGame {
     type Move = BeamMove;
 
+    /// The ways crossed off a lantern are notes in the same red.
+    fn is_mistake(&self, [x0, y0, x1, y1]: [f32; 4]) -> bool {
+        let cell = cell_at((x0 + x1) / 2.0, (y0 + y1) / 2.0, self.w, self.h);
+        cell.is_none_or(|i| self.st[i] >> CROSS & 15 == 0 || self.faces(i))
+    }
+
+    /// Two lanterns that face each other.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let i = y * self.w + x;
+        if x >= self.w || y >= self.h || !self.faces(i) {
+            return Vec::new();
+        }
+        let other = self.way(i).and_then(|way| sight(self.w, self.h, &self.lamp, i, way));
+        other.map(|(j, _)| (j % self.w, j / self.w)).into_iter().collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
     }

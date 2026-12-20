@@ -729,6 +729,20 @@ impl HitoriGame {
 impl Rules for HitoriGame {
     type Move = HitoriMove;
 
+    /// The circled cells with the same number in its row and column.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, h) = (self.w, self.h);
+        let i = y * w + x;
+        if x >= w || y >= h || !(self.st[i] == 2 && self.wrong(i)) {
+            return Vec::new();
+        }
+        let cells = (0..w)
+            .map(|k| y * w + k)
+            .chain((0..h).map(|k| k * w + x))
+            .filter(|&j| self.st[j] == 2 && self.vals[j] == self.vals[i]);
+        cells.map(|j| (j % w, j / w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
     }

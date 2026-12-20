@@ -134,6 +134,24 @@ export class Engine {
     return at ? Array.from(new Float32Array(this.#x.memory.buffer, at, 4)) : null;
   }
 
+  #mistake(at) {
+    const [state, window, y, x, ...rect] = new Float32Array(this.#x.memory.buffer, at, 8);
+    return { state, window, y, x, rect };
+  }
+
+  /**
+   * Looks for the next mistake the board marks, after the one that begins at (x, y) in `window`, in so
+   * many windows. `state` 1: found, with its window, place and rectangle; 2: go on from `window`; 0: no more.
+   */
+  mistake({ window = 0, y = -Infinity, x = -Infinity } = {}, windows = 1) {
+    return this.#mistake(this.#x.efpc_mistake(window, y, x, windows));
+  }
+
+  /** A mistake found, as it is marked now; `state` 0 if it no longer is. */
+  stillMistake({ window, y, x, rect }) {
+    return this.#mistake(this.#x.efpc_still_mistake(window, y, x, ...rect));
+  }
+
   /** kind: 0 down, 1 drag, 2 up. button: 0 left, 1 right, 2 middle. True if the display changed. */
   pointer(kind, button, x, y) {
     return this.#x.efpc_input(kind, button, x, y) !== 0;

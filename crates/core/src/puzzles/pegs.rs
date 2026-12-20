@@ -73,6 +73,10 @@ impl Puzzle for Pegs {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("Cross 7x7", "w=7,h=7,board=cross"),

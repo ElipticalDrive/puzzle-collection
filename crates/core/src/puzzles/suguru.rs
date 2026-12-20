@@ -743,6 +743,19 @@ impl SuguruGame {
 impl Rules for SuguruGame {
     type Move = Mv;
 
+    /// The equal digits of its region; those beside it touch.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, h) = (self.layout.w, self.layout.h);
+        let i = y * w + x;
+        if x >= w || y >= h || !self.clashes(i) {
+            return Vec::new();
+        }
+        let reg = self.layout.reg[i] as usize;
+        let cells = &self.layout.cells[self.layout.off[reg] as usize..self.layout.off[reg + 1] as usize];
+        let cells = cells.iter().map(|&j| j as usize).filter(|&j| self.val[j] == self.val[i]);
+        cells.map(|j| (j % w, j / w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.layout.w as f32, self.layout.h as f32)
     }

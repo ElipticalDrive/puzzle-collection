@@ -71,6 +71,10 @@ impl Puzzle for Twiddle {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("3x3, 2x2 blocks", "w=3,h=3,k=2,rows=off,orient=off,moves=0"),

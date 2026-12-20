@@ -949,6 +949,28 @@ impl BinairoGame {
 impl Rules for BinairoGame {
     type Move = BinairoMove;
 
+    /// The first and last cell of its colour in a line that has too many.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, h) = (self.w, self.h);
+        let i = y * w + x;
+        if x >= w || y >= h || self.cur[i] == 0 {
+            return Vec::new();
+        }
+        let v = self.cur[i];
+        let half = |line: u32, side: usize| line > side as u32 / 2;
+        let row = half(self.rc[y][v as usize], w).then(|| (0..w).map(|k| y * w + k));
+        let col = half(self.cc[x][v as usize], h).then(|| (0..h).map(|k| k * w + x));
+        let is = |j: &usize| self.cur[*j] == v;
+        let ends = [
+            row.clone().and_then(|mut r| r.find(is)),
+            row.and_then(|mut r| r.rfind(is)),
+            col.clone().and_then(|mut c| c.find(is)),
+            col.and_then(|mut c| c.rfind(is)),
+        ];
+        let cells = ends.into_iter().flatten();
+        cells.map(|j| (j % w, j / w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
     }

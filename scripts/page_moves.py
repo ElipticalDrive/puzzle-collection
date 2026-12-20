@@ -1268,6 +1268,72 @@ async def follows(board):
     return "the view follows the cursor on zoomed Slitherlink and Map Coloring boards; a fitted one stays still"
 
 
+async def mistakes(board):
+    """The Mistake button: the view goes to one marked mistake after another at its scale, a frame
+    round it, until the player moves the view or puts it right."""
+    page = board.page
+    note = "document.getElementById('mistake-note').hidden ? '' : document.getElementById('mistake-note').textContent"
+    ink = "getComputedStyle(document.documentElement).getPropertyValue('--accent').trim().match(/\\w\\w/g).map((v) => parseInt(v, 16))"
+
+    async def frame():
+        await board.picture()
+        return await page.js(f"{INKED}({ink})")
+
+    async def press(what):
+        await board.button("mistake")
+        found = await frame()
+        check(found is not None, f"{what}: no frame")
+        x0, y0, x1, y1, _, w, h = found
+        check(abs((x0 + x1) - w) < 5 and abs((y0 + y1) - h) < 5, f"{what}: the frame is not in the middle, {found}")
+        return found
+
+    await board.open("lights", "w=5,h=5")
+    check(await page.js("document.getElementById('mistake').hidden"), "Lights Off has the Mistake button")
+    try:
+        for width, height in [(1280, 800), (390, 844)]:
+            await page.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1,
+                            mobile=width < 1000)
+            what = f"mistakes at {width}x{height}"
+            await board.open("masyu", "w=20,h=20", f"mistakes{width}")
+            await board.fitted(20, 20)
+            bare = await board.picture()
+            await board.button("mistake")
+            check(await page.js(note) == "No mistake marked", f"{what}: a new board says {await page.js(note)!r}")
+            check(await board.picture() == bare, f"{what}: with nothing to find the board changed")
+            for x, y in [(3.5, 2.5), (15.5, 13.5)]:  # two small loops
+                await board.drag([await board.at(x + a, y + b) for a, b in [(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)]])
+            check(await frame() is None, f"{what}: a frame that nobody asked for")
+            far = await press(f"{what}, far out")
+            await board.shot(f"mistake_far_{width}")
+            check(far[2] - far[0] >= 14, f"{what}: the frame is {far[2] - far[0]} wide")
+            await board.button("fit")
+            check(await frame() is None, f"{what}: Fit leaves the frame")
+            await board.wheel(0, 0, -700)
+            seen = []
+            while (now := await board.picture()) not in seen[1:]:
+                check(len(seen) < 12, f"{what}: the mistakes do not come round")
+                seen.append(now)
+                x0, y0, x1, y1, *_ = await press(f"{what}, mistake {len(seen)}")
+                # Round a loop of one cell, or a circle with its lines: at this scale, which is kept.
+                check(board.scale < x1 - x0 < 5 * board.scale + 20, f"{what}: {x1 - x0} wide at {board.scale} a cell")
+            check(len(seen) >= 3, f"{what}: {len(seen) - 1} mistakes of two loops")
+            await board.shot(f"mistake_near_{width}")
+            for how, move in [("a wheel turn", lambda: board.wheel(0, 0, 100)), ("a pan", lambda: board.pan(60, 40))]:
+                await press(f"{what}, before {how}")
+                await move()
+                check(await frame() is None, f"{what}: {how} leaves the frame")
+            await page.js(f"{CANVAS}.focus()")
+            for kind in ("keyDown", "keyUp"):
+                await page.call("Input.dispatchKeyEvent", type=kind, key="m", code="KeyM", text="m" if kind == "keyDown" else "")
+            check(await frame() is not None, f"{what}: the key m shows no mistake")
+            await board.button("undo")
+            await board.button("undo")
+            check(await frame() is None, f"{what}: the frame stays when the mistake is gone")
+    finally:
+        await page.call("Emulation.clearDeviceMetricsOverride")
+    return "the Mistake button goes round the marked mistakes at the view's scale; moving the view or undoing takes the frame away (Masyu)"
+
+
 async def tree_lanes(board):
     """A row of the undo tree is whole however many branch lanes are left of it. 50000 moves
     allow 16 lanes, and a tree that has them takes thousands of moves to play: the rows here are
@@ -1564,7 +1630,7 @@ async def true_chips(board):
 
 
 PARTS = [("true chips", true_chips), ("records", records), ("renamed setting", renamed_setting), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("right drag by touch", right_drag_by_touch), ("narrow screens", narrow_screens),
-         ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
+         ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("mistakes", mistakes), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),
          ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),

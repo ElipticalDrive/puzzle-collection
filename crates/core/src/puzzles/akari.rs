@@ -726,6 +726,18 @@ impl AkariGame {
 impl Rules for AkariGame {
     type Move = AkariMove;
 
+    /// The lamps that see it.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, h) = (self.w, self.h);
+        let i = y * w + x;
+        if x >= w || y >= h || !(self.mark[i] == 1 && self.lit[i] >= 2) {
+            return Vec::new();
+        }
+        let (x0, x1, y0, y1) = extent(w, h, &self.kind, i);
+        let cells = (x0..x1).map(|k| y * w + k).chain((y0..y1).map(|k| k * w + x)).filter(|&j| self.mark[j] == 1);
+        cells.map(|j| (j % w, j / w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
     }

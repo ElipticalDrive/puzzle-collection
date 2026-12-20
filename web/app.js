@@ -171,6 +171,7 @@ function render() {
     const t = motionNow();
     tileView.paint(ctx, s, x, y, dark, t);
     paintOver(ctx, s, x, y, dark, t, view.scale);
+    drawMistake(s);
     saveSoon();
     return;
   }
@@ -181,6 +182,7 @@ function render() {
   const y1 = view.oy + canvas.height / s;
   const { cmds, text } = engine.draw(view.ox, view.oy, x1, y1, engineScale(s, x1, y1), dark, motionNow(), view.scale);
   paint(ctx, cmds, text, s, -view.ox * s, -view.oy * s);
+  drawMistake(s);
   saveSoon();
 }
 
@@ -202,6 +204,7 @@ function minScale() {
 
 function fit() {
   if (!current) return;
+  dropMistake();
   // The bars above may just have changed height: measure the stage as it is now.
   resize();
   fitView();
@@ -223,6 +226,7 @@ function fitView() {
 }
 
 function zoomAt(clientX, clientY, factor) {
+  dropMistake();
   const rect = canvas.getBoundingClientRect();
   const px = clientX - rect.left;
   const py = clientY - rect.top;
@@ -242,6 +246,7 @@ function zoomCentre(factor) {
 
 /** Move the view by a fifth of itself; its centre stays on a board with edges. */
 function panStep(dx, dy) {
+  dropMistake();
   const [w, h] = engine.size();
   const vw = canvas.clientWidth / view.scale;
   const vh = canvas.clientHeight / view.scale;
@@ -256,7 +261,7 @@ function panStep(dx, dy) {
   requestRender();
 }
 
-/** The view on its way to the keyboard cursor: { from, to, at, scale, game, start }, or null. */
+/** The view on its way to the keyboard cursor or a mistake: { from, to, at, scale, game, start }, or null. */
 let following = null;
 const FOLLOW_MS = 120;
 
@@ -265,7 +270,8 @@ function uncovered() {
   const rect = canvas.getBoundingClientRect();
   let free = [0, 0, canvas.clientWidth, canvas.clientHeight];
   for (const id of ['how-text', 'tree-menu', 'colour-menu']) {
-    if (!$(id).getClientRects().length) continue;
+    // The text of a closed "How to play" has a place too, though nobody sees it.
+    if (!$(id).getClientRects().length || (id === 'how-text' && !$('how').open)) continue;
     const over = $(id).getBoundingClientRect();
     const [l, t, r, b] = free;
     const [ol, ot, or, ob] = [over.left - rect.left, over.top - rect.top, over.right - rect.left, over.bottom - rect.top];
@@ -301,6 +307,13 @@ function followCursor([x0, y0, x1, y1]) {
   const [ox, oy] = following && following.game === current && following.scale === s ? following.to : [view.ox, view.oy];
   const to = [along(ox, x0, x1, bx0, bx1, left, right), along(oy, y0, y1, by0, by1, top, bottom)];
   if (Math.abs(to[0] - ox) <= slack && Math.abs(to[1] - oy) <= slack) return;
+  dropMistake();
+  glide(to);
+}
+
+/** Move the view, at its scale, so that the world point `to` comes to the canvas' corner. */
+function glide(to) {
+  const s = view.scale;
   view.fitted = false;
   if (!animationsOn(current.puzzle)) {
     following = null;
@@ -325,6 +338,127 @@ function followCursor([x0, y0, x1, y1]) {
     else following = null;
   };
   requestAnimationFrame(step);
+}
+
+// --------------------------------------------------------------- mistakes
+
+/** The mistake framed on the board: { window, y, x, rect, frame, game, epoch }, or null. `frame` is what the ring goes round. */
+let mistake = null;
+/** The last one the button went to, to go on from: { window, y, x, game }, or null. */
+let lastMistake = null;
+/** A large board is gone through for so many milliseconds at a time. */
+const LOOK_MS = 6;
+/** The search under way; one that is not the latest stops. */
+let looking = null;
+
+/** The player moves the view: the frame has done its work. */
+function dropMistake() {
+  if (!mistake) return;
+  mistake = null;
+  requestRender();
+}
+
+/** A word under the Mistake button (or under "more", where it is in there) for a moment. */
+function sayMistake(text) {
+  const note = $('mistake-note');
+  clearTimeout(sayMistake.timer);
+  note.textContent = text;
+  note.hidden = !text;
+  if (!text) return;
+  const at = anchorOf($('mistake'));
+  note.style.top = `${at.bottom + 4}px`;
+  note.style.left = `${Math.max(8, Math.min(at.left, innerWidth - note.offsetWidth - 8))}px`;
+  sayMistake.timer = setTimeout(() => sayMistake(''), 2000);
+}
+
+/** Go to the next mistake the board marks, from the last one on and round to the first. */
+function nextMistake() {
+  const game = current;
+  if (!game?.puzzle.marksMistakes) return false;
+  // A press while a board is still being searched asks for no more.
+  if (looking?.game === game) return true;
+  const run = { game };
+  looking = run;
+  let from = lastMistake?.game === game ? lastMistake : {};
+  let wrapped = from.game === undefined;
+  const slice = () => {
+    if (looking !== run) return;
+    if (current !== game) {
+      looking = null;
+      return;
+    }
+    const until = performance.now() + LOOK_MS;
+    do {
+      const found = engine.mistake(from);
+      if (found.state === 1) {
+        looking = null;
+        sayMistake('');
+        goToMistake(found);
+        return;
+      }
+      if (found.state === 2) {
+        from = { window: found.window };
+      } else if (wrapped) {
+        looking = null;
+        dropMistake();
+        lastMistake = null;
+        sayMistake('No mistake marked');
+        return;
+      } else {
+        from = {};
+        wrapped = true;
+      }
+    } while (performance.now() < until);
+    setTimeout(slice);
+  };
+  slice();
+  return true;
+}
+
+/** Bring a mistake to the middle of what is seen of the canvas, at the scale as it is, and frame it. */
+function goToMistake(found) {
+  const s = view.scale;
+  const [left, top, right, bottom] = uncovered();
+  const [x0, y0, x1, y1] = found.rect;
+  // Of one larger than the view, where it begins.
+  const fits = (x1 - x0) * s < right - left && (y1 - y0) * s < bottom - top;
+  const frame = fits ? found.rect : [found.x, found.y, found.x + 1, found.y + 1];
+  mistake = { ...found, frame, whole: fits, game: current, epoch: engine.epoch() };
+  lastMistake = mistake;
+  glide([(frame[0] + frame[2]) / 2 - (left + right) / 2 / s, (frame[1] + frame[3]) / 2 - (top + bottom) / 2 / s]);
+  requestRender();
+}
+
+/** After a move: the frame stays while its mistake is marked. */
+function checkMistake() {
+  if (!mistake) return;
+  if (mistake.game !== current) {
+    mistake = null;
+    return;
+  }
+  const epoch = engine.epoch();
+  if (epoch === mistake.epoch) return;
+  const now = engine.stillMistake(mistake);
+  mistake = now.state ? { ...mistake, ...now, frame: mistake.whole ? now.rect : mistake.frame, epoch } : null;
+}
+
+/** The frame: accent between two lines of the paper, to show on any fill, and never less than 14 pixels across. */
+function drawMistake(s) {
+  if (!mistake || mistake.game !== current) return;
+  const dpr = window.devicePixelRatio || 1;
+  const style = getComputedStyle(document.documentElement);
+  const [x0, y0, x1, y1] = mistake.frame;
+  const side = (a, b) => Math.max((b - a) * s + 10 * dpr, 20 * dpr);
+  const [w, h] = [side(x0, x1), side(y0, y1)];
+  const x = ((x0 + x1) / 2 - view.ox) * s - w / 2;
+  const y = ((y0 + y1) / 2 - view.oy) * s - h / 2;
+  for (const [width, name] of [[8, '--panel'], [4, '--accent']]) {
+    ctx.strokeStyle = style.getPropertyValue(name).trim();
+    ctx.lineWidth = width * dpr;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, 5 * dpr);
+    ctx.stroke();
+  }
 }
 
 /** The camera in terms that hold for another window: its centre and scale, or null for "fitted". */
@@ -942,6 +1076,8 @@ function showPuzzle() {
   if (iconsBegun) icons.make(isDark());
   $('blurb').textContent = puzzle.blurb;
   $('help').textContent = puzzle.help;
+  $('mistake').hidden = !puzzle.marksMistakes;
+  sayMistake('');
   for (const link of tiles()) {
     if (link.dataset.id === puzzle.id) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -1074,6 +1210,7 @@ function showGameStatus() {
 function refresh() {
   if (!current) return;
   noticeMove();
+  checkMistake();
   records.look(current, stroke !== null);
   const flags = engine.flags();
   $('undo').disabled = !flags.canUndo;
@@ -1130,6 +1267,7 @@ function edgePan(carried, then, now) {
   const dx = way(p.x, rect.left, rect.right);
   const dy = way(p.y, rect.top, rect.bottom);
   if (dx || dy) {
+    dropMistake();
     // A frame that came late does not jump.
     const step = EDGE_PAN.speed * Math.min(50, Math.max(0, now - then)) / 1000 / view.scale;
     view.ox += dx * step;
@@ -1246,6 +1384,7 @@ canvas.addEventListener('pointermove', (e) => {
 
   if (pinch) {
     if (pointers.size < 2) return;
+    dropMistake();
     const rect = canvas.getBoundingClientRect();
     const now = pinchState();
     view.scale = Math.min(MAX_SCALE, Math.max(minScale(), pinch.scale * now.d / pinch.d));
@@ -1271,6 +1410,7 @@ canvas.addEventListener('pointermove', (e) => {
     }
   }
   if (pan && pan.id === e.pointerId) {
+    dropMistake();
     view.ox -= (e.clientX - pan.x) / view.scale;
     view.oy -= (e.clientY - pan.y) / view.scale;
     pan.x = e.clientX;
@@ -1363,6 +1503,7 @@ const SHORTCUTS = [
   { keys: ['-'], does: 'Zoom out', run: () => zoomCentre(0.8) },
   { keys: ['0', 'f'], button: 'fit', does: 'Fit the board to the window', run: () => fit() },
   { keys: ['Shift+f'], button: 'full', does: 'Full screen: the board alone, with undo, redo and the way out', once: true, run: () => toggleFull() },
+  { keys: ['m'], button: 'mistake', does: 'Mistake: go to the next mistake the board marks, if any', once: true, run: () => nextMistake() },
   { keys: ['h'], button: 'hand', does: 'Hand: drag anywhere to move the view; taps and holds do nothing', once: true, run: () => setHand(!handOn) },
   {
     keys: ['Shift+ArrowLeft', 'Shift+ArrowUp', 'Shift+ArrowRight', 'Shift+ArrowDown'],
@@ -2274,6 +2415,10 @@ $('hand').addEventListener('click', (e) => {
   // A click or a tap goes on with the game; from the keyboard (no click count) the focus stays.
   if (e.detail) focusBoard();
 });
+$('mistake').addEventListener('click', (e) => {
+  nextMistake();
+  if (e.detail) focusBoard();
+});
 $('cancel').addEventListener('click', abandon);
 $('screenshot').addEventListener('click', saveScreenshot);
 
@@ -2362,7 +2507,7 @@ function gestures(list) {
     }
   }
   const held = document.activeElement;
-  showStatus(`focus: ${held.id || held.textContent}`);
+  showStatus(`focus: ${held === document.body ? 'none' : held.id || held.textContent}`);
 }
 
 /**

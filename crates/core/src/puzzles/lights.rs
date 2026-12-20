@@ -53,6 +53,10 @@ impl Puzzle for Lights {
     fn animated(&self) -> bool {
         true
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("5×5", "w=5,h=5"),

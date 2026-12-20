@@ -82,6 +82,10 @@ impl Puzzle for TubeSort {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("4 colours", "colours=4,cap=4,spare=2,rule=match"),

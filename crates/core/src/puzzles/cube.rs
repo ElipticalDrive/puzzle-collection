@@ -95,6 +95,10 @@ impl Puzzle for Cube {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("Cube 4x4", "solid=cube,w=4,h=4"),

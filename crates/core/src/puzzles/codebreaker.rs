@@ -48,6 +48,10 @@ impl Puzzle for CodeBreaker {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("Classic, 6 colours", "colours=6,pegs=4,guesses=10,dup=on,blank=off"),
@@ -254,6 +258,11 @@ fn label(k: usize) -> &'static str {
 
 impl Rules for Breaker {
     type Move = Move;
+
+    /// Its red says that the game is lost.
+    fn is_mistake(&self, _: [f32; 4]) -> bool {
+        false
+    }
 
     fn size(&self) -> (f32, f32) {
         (self.ax0() + self.aw() + 0.1, self.code_y() + 1.1)

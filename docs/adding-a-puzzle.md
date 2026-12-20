@@ -95,6 +95,11 @@ Pipes for an example.
 - If a drag with the right button does more than a right click, return `true`
   from `Puzzle::right_drags`: a long press by touch then holds the right
   button until the finger lifts. A test compares the answer with play.
+- The Mistake button goes to whatever is drawn in `err` or `err_bg`; marks
+  that touch are one mistake. Nothing to write, except where marks apart are one
+  mistake (equal digits in a row: `Rules::wrong_with`), where those colours
+  mean something else (`Rules::is_mistake`), or where nothing is ever marked
+  (`Puzzle::marks_mistakes` is then `false`). `tests/mistakes.rs` plays to see.
 - The undo tree lists moves as "Move 17", unless `Rules::label` says in a few
   words what a move changes (see `sudoku.rs`: "r3c4 = 5").
 - The middle button never reaches a puzzle (the page pans with it).

@@ -52,6 +52,10 @@ impl Puzzle for Sliding {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("4×4", "w=4,h=4"),

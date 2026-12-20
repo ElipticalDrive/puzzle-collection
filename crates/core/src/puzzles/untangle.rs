@@ -166,6 +166,10 @@ impl Puzzle for Untangle {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("10 points", "n=10,space=open"),
@@ -1792,6 +1796,11 @@ impl Rules for Tangle {
             (a, b) => format!("{a}-{b}"),
         };
         Some(format!("point {} {way}", i + 1))
+    }
+
+    /// Its red is for the crossings there are to undo: the board begins full of them.
+    fn is_mistake(&self, _: [f32; 4]) -> bool {
+        false
     }
 
     fn size(&self) -> (f32, f32) {

@@ -641,6 +641,21 @@ impl SkGame {
 impl Rules for SkGame {
     type Move = SkMove;
 
+    /// The equal heights it clashes with.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        if x < 1 || y < 1 {
+            return Vec::new();
+        }
+        let (x, y) = (x - 1, y - 1);
+        let (w, h) = (self.n, self.n);
+        let i = y * w + x;
+        if x >= w || y >= h || !self.clashes(i) {
+            return Vec::new();
+        }
+        let cells = (0..w).map(|k| y * w + k).chain((0..h).map(|k| k * w + x)).filter(|&j| self.val[j] == self.val[i]);
+        cells.map(|j| (j % w + 1, j / w + 1)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         ((self.n + 2) as f32, (self.n + 2) as f32)
     }

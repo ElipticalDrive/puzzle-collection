@@ -56,6 +56,10 @@ impl Puzzle for Shikaku {
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
+    fn marks_mistakes(&self) -> bool {
+        false
+    }
+
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("5 x 5", "w=5,h=5"),

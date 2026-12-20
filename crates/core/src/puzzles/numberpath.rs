@@ -777,6 +777,17 @@ impl PathGame {
 impl Rules for PathGame {
     type Move = Mv;
 
+    /// The other cell with its number; of three or more each is on its own.
+    fn wrong_with(&self, x: usize, y: usize) -> Vec<(usize, usize)> {
+        let (w, h) = (self.w, self.h);
+        let i = y * w + x;
+        if x >= w || y >= h || !(self.val[i] != 0 && self.uses[self.val[i] as usize] == 2) {
+            return Vec::new();
+        }
+        let cells = std::iter::once(self.at[self.val[i] as usize] as usize ^ i);
+        cells.map(|j| (j % w, j / w)).collect()
+    }
+
     fn size(&self) -> (f32, f32) {
         (self.w as f32, self.h as f32)
     }
