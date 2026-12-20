@@ -4,10 +4,16 @@
 //! Generation cuts the grid into rectangles by random splits with an explicit
 //! stack, then puts one number in a random cell of each. Up to
 //! [`PROVE_LIMIT`] cells a solver using the deductions a player would (a
-//! number with one rectangle left; a cell only one rectangle can cover) must
-//! finish the board alone: numbers of unresolved rectangles are moved within
-//! their rectangles, and failing that the grid is cut again. Above the limit
-//! any valid division wins.
+//! number with one rectangle left; a cell only one rectangle can cover) is
+//! asked to finish the board alone: numbers of unresolved rectangles are moved
+//! within their rectangles, and failing that the grid is cut again; if that
+//! does not do it, and above the limit, any valid division wins.
+//!
+//! With the setting `unique` on, [`build_unique`] gives a board the solver
+//! finishes at every size, which proves that it has one solution. That solver
+//! has one deduction more (a cell only one number can reach), and where it
+//! stops the board is mended on the spot: numbers move, and neighbouring
+//! rectangles are cut anew ([`mend`]).
 //!
 //! The player's state is a set of non-overlapping rectangles. Each is judged
 //! when placed in constant time, from prefix sums of the number count and of
@@ -31,8 +37,13 @@ const PROVE_LIMIT: usize = 10_000;
 const MAX_PIECE: usize = 12;
 const NONE: u32 = u32::MAX;
 
-static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7)];
+static UNIQUE: [&str; 2] = ["off", "on"];
+
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7),
+    ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
+];
 
 impl Puzzle for Shikaku {
     fn id(&self) -> &'static str {
@@ -47,9 +58,9 @@ impl Puzzle for Shikaku {
     fn help(&self) -> &'static str {
         "Press on one corner cell and drag to the opposite corner to place a rectangle; it replaces any it \
          overlaps. Click inside a rectangle, or right-click it, to remove it. A rectangle turns green when it \
-         holds exactly one number equal to its area. Up to 10000 cells the numbers allow exactly one \
-         division (the generator keeps trying until it can prove it, and in the rare case it cannot, any valid \
-         division wins); on larger boards any valid division wins. Keys: the arrows move a frame; Enter marks a \
+         holds exactly one number equal to its area. Any such division wins, not only the one the board \
+         was made from. With unique solution on there is exactly one, at any size, so every rectangle can be \
+         found by reasoning. Keys: the arrows move a frame; Enter marks a \
          corner, the arrows stretch the rectangle from it and Enter places it (Enter twice on one cell is a click); \
          X drops the marked corner, or else removes the rectangle under the frame."
     }
@@ -62,19 +73,19 @@ impl Puzzle for Shikaku {
 
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5 x 5", "w=5,h=5"),
-            ("7 x 7", "w=7,h=7"),
-            ("10 x 10", "w=10,h=10"),
-            ("15 x 15", "w=15,h=15"),
-            ("25 x 20", "w=25,h=20"),
-            ("100 x 70", "w=100,h=70"),
-            ("1000 x 700", "w=1000,h=700"),
+            ("5 x 5", "w=5,h=5,unique=on"),
+            ("7 x 7", "w=7,h=7,unique=on"),
+            ("10 x 10", "w=10,h=10,unique=on"),
+            ("15 x 15", "w=15,h=15,unique=on"),
+            ("25 x 20", "w=25,h=20,unique=on"),
+            ("100 x 70", "w=100,h=70,unique=on"),
+            ("1000 x 700", "w=1000,h=700,unique=on"),
         ]
     }
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let (defs, _) = build(w, h, rng);
+        let defs = if p.get("unique") == 1 { build_unique(w, h, rng) } else { build(w, h, rng).0 };
         let mut out = Writer::new();
         out.var(w as u64);
         out.var(h as u64);
@@ -228,6 +239,13 @@ struct Cand {
 /// Run the player's deductions. Returns the numbers (indices into `defs`)
 /// that the deductions do not settle; empty means the division is unique.
 fn unresolved(w: usize, h: usize, defs: &[Def]) -> Vec<u32> {
+    solve(w, h, defs, false, None)
+}
+
+/// [`unresolved`], with the choice of the third deduction (`strong`: a cell
+/// that only one number's rectangles can cover) and, for a board that is only
+/// part of its frame, the [`accumulate`]d count of the cells outside it.
+fn solve(w: usize, h: usize, defs: &[Def], strong: bool, outside: Option<&[u32]>) -> Vec<u32> {
     let n = defs.len();
     let mut cnt = vec![0u32; (w + 1) * (h + 1)];
     for d in defs {
@@ -250,7 +268,8 @@ fn unresolved(w: usize, h: usize, defs: &[Def]) -> Vec<u32> {
             for x in (nx + 1).saturating_sub(cw)..=nx.min(w - cw) {
                 for y in (ny + 1).saturating_sub(ch)..=ny.min(h - ch) {
                     crate::work::tick(1);
-                    if rect_sum(&cnt, w, x, y, cw, ch) == 1 {
+                    if rect_sum(&cnt, w, x, y, cw, ch) == 1 && outside.is_none_or(|o| rect_sum(o, w, x, y, cw, ch) == 0)
+                    {
                         cands.push(Cand { x: x as u32, y: y as u32, w: cw as u32, h: ch as u32, num: i as u32 });
                     }
                 }
@@ -296,6 +315,7 @@ fn unresolved(w: usize, h: usize, defs: &[Def]) -> Vec<u32> {
         left: (0..n).map(|i| start[i + 1] - start[i]).collect(),
         done: vec![false; n],
         queue: Vec::new(),
+        ends: strong.then(|| (off[..w * h].to_vec(), off[1..].to_vec())),
     };
     for i in 0..n {
         if s.left[i] == 1 {
@@ -303,7 +323,7 @@ fn unresolved(w: usize, h: usize, defs: &[Def]) -> Vec<u32> {
         }
     }
     for i in 0..w * h {
-        if s.cover[i] == 1 {
+        if s.cover[i] == 1 || (strong && s.cover[i] > 1) {
             s.queue.push((n + i) as u32);
         }
     }
@@ -321,6 +341,8 @@ fn unresolved(w: usize, h: usize, defs: &[Def]) -> Vec<u32> {
                 if !s.done[cands[c as usize].num as usize] {
                     s.assign(c);
                 }
+            } else if s.cover[cell] > 1 {
+                s.one_number(cell);
             }
         }
     }
@@ -341,6 +363,9 @@ struct Solver<'a> {
     done: Vec<bool>,
     /// Numbers `i < n`, and cells as `n + cell`, that may have become decided.
     queue: Vec<u32>,
+    /// With the third deduction: for each cell, the part of its list that
+    /// begins and ends with a live candidate, as far as it has been trimmed.
+    ends: Option<(Vec<u32>, Vec<u32>)>,
 }
 
 impl Solver<'_> {
@@ -360,9 +385,34 @@ impl Solver<'_> {
                 crate::work::tick(1);
                 let cell = y as usize * self.w + x as usize;
                 self.cover[cell] -= 1;
-                if self.cover[cell] == 1 {
+                if self.cover[cell] == 1 || (self.ends.is_some() && self.cover[cell] > 1) {
                     self.queue.push(n + cell as u32);
                 }
+            }
+        }
+    }
+
+    /// If only one number's candidates still cover `cell`, its rectangle does:
+    /// drop its candidates that do not. Without the deduction, nothing. (A
+    /// cell's list is in the order of the numbers, so its ends tell.)
+    fn one_number(&mut self, cell: usize) {
+        let Some((lo, hi)) = &mut self.ends else { return };
+        while !self.alive[self.list[lo[cell] as usize] as usize] {
+            lo[cell] += 1;
+        }
+        while !self.alive[self.list[hi[cell] as usize - 1] as usize] {
+            hi[cell] -= 1;
+        }
+        let num = |k: u32| self.cands[self.list[k as usize] as usize].num as usize;
+        let i = num(lo[cell]);
+        if i != num(hi[cell] - 1) || self.done[i] {
+            return;
+        }
+        let (x, y) = ((cell % self.w) as u32, (cell / self.w) as u32);
+        for d in self.start[i]..self.start[i + 1] {
+            let c = &self.cands[d as usize];
+            if x < c.x || x >= c.x + c.w || y < c.y || y >= c.y + c.h {
+                self.kill(d);
             }
         }
     }
@@ -438,6 +488,259 @@ fn build(w: usize, h: usize, rng: &mut Rng) -> (Vec<Def>, bool) {
         defs = divide(w, h, rng);
     }
     (best.map(|b| b.1).unwrap_or(defs), false)
+}
+
+/// Groups of stuck rectangles larger than this have numbers moved at random;
+/// smaller ones are mended in a window of their own.
+const WINDOW_GROUP: usize = 40;
+/// Changes tried in one window before the whole board is solved again.
+const WINDOW_TRIES: usize = 60;
+/// Passes over the whole board after which it is cut again from the start.
+const ROUNDS: usize = 200;
+
+/// A division whose numbers the solver (with the third deduction) finishes.
+fn build_unique(w: usize, h: usize, rng: &mut Rng) -> Vec<Def> {
+    loop {
+        let mut defs = divide(w, h, rng);
+        for _ in 0..ROUNDS {
+            let bad = solve(w, h, &defs, true, None);
+            if bad.is_empty() {
+                return defs;
+            }
+            mend(w, h, &mut defs, &bad, rng);
+        }
+    }
+}
+
+/// Put the number on another cell of its rectangle.
+fn move_number(d: &mut Def, rng: &mut Rng) {
+    let at = ((d.ny - d.y) * d.w + d.nx - d.x) as usize;
+    let k = ((at + 1 + rng.below(d.area() - 1)) % d.area()) as u32;
+    (d.nx, d.ny) = (d.x + k % d.w, d.y + k / d.w);
+}
+
+/// A rectangle with its number in a random cell.
+fn piece(x: u32, y: u32, w: u32, h: u32, rng: &mut Rng) -> Def {
+    Def { x, y, w, h, nx: x + rng.below(w as usize) as u32, ny: y + rng.below(h as usize) as u32 }
+}
+
+/// The rectangle that two make together, if they do.
+fn joined(a: &Def, b: &Def) -> Option<(u32, u32, u32, u32)> {
+    if a.y == b.y && a.h == b.h && (a.x + a.w == b.x || b.x + b.w == a.x) {
+        Some((a.x.min(b.x), a.y, a.w + b.w, a.h))
+    } else if a.x == b.x && a.w == b.w && (a.y + a.h == b.y || b.y + b.h == a.y) {
+        Some((a.x, a.y.min(b.y), a.w, a.h + b.h))
+    } else {
+        None
+    }
+}
+
+/// Cut the area of rectangle `i`, alone or with a neighbour that makes a
+/// rectangle with it, into one or two pieces anew. False if the draw gave
+/// nothing to do.
+fn recut(defs: &mut Vec<Def>, i: usize, rng: &mut Rng) -> bool {
+    let d = defs[i];
+    let mut with: Vec<usize> = (0..defs.len()).filter(|&j| j != i && joined(&d, &defs[j]).is_some()).collect();
+    // Itself: the rectangle is split where it stands.
+    with.push(i);
+    let j = with[rng.below(with.len())];
+    let (x, y, w, h) = joined(&d, &defs[j]).unwrap_or((d.x, d.y, d.w, d.h));
+    let area = (w * h) as usize;
+    let mut cuts = Vec::new();
+    for k in 1..w {
+        if k * h >= 2 && (w - k) * h >= 2 {
+            cuts.push([(x, y, k, h), (x + k, y, w - k, h)]);
+        }
+    }
+    for k in 1..h {
+        if k * w >= 2 && (h - k) * w >= 2 {
+            cuts.push([(x, y, w, k), (x, y + k, w, h - k)]);
+        }
+    }
+    let whole = j != i && area <= MAX_PIECE;
+    let choices = cuts.len() + usize::from(whole);
+    if choices == 0 {
+        return false;
+    }
+    let pick = rng.below(choices);
+    match cuts.get(pick) {
+        Some(&[a, b]) => {
+            defs[i] = piece(a.0, a.1, a.2, a.3, rng);
+            let b = piece(b.0, b.1, b.2, b.3, rng);
+            if j != i {
+                defs[j] = b;
+            } else {
+                defs.push(b);
+            }
+        }
+        None => {
+            defs[i] = piece(x, y, w, h, rng);
+            defs.swap_remove(j);
+        }
+    }
+    true
+}
+
+/// Change the division where the solver stopped, at the rectangles `bad`.
+/// Each group of them that touch is mended by itself: it and the rectangles
+/// around it are taken as a board of their own, and changed until the solver
+/// gets no worse, or finishes it. The next pass over the whole board is what
+/// proves the result.
+fn mend(w: usize, h: usize, defs: &mut Vec<Def>, bad: &[u32], rng: &mut Rng) {
+    let mut owner = vec![0u32; w * h];
+    for (i, d) in defs.iter().enumerate() {
+        for y in d.y..d.y + d.h {
+            let row = y as usize * w;
+            owner[row + d.x as usize..row + (d.x + d.w) as usize].fill(i as u32);
+        }
+    }
+    let around = |d: &Def, f: &mut dyn FnMut(u32)| {
+        let (x0, y0, x1, y1) = (d.x as usize, d.y as usize, (d.x + d.w) as usize, (d.y + d.h) as usize);
+        for y in y0..y1 {
+            crate::work::tick(1);
+            if x0 > 0 {
+                f(owner[y * w + x0 - 1]);
+            }
+            if x1 < w {
+                f(owner[y * w + x1]);
+            }
+        }
+        for x in x0..x1 {
+            crate::work::tick(1);
+            if y0 > 0 {
+                f(owner[(y0 - 1) * w + x]);
+            }
+            if y1 < h {
+                f(owner[y1 * w + x]);
+            }
+        }
+    };
+    let n = defs.len();
+    let mut stuck = vec![false; n];
+    for &i in bad {
+        stuck[i as usize] = true;
+    }
+    // Rectangles a group or window has taken: each is changed once a pass.
+    let mut taken = vec![false; n];
+    let mut inside = vec![NONE; n];
+    let mut new = Vec::new();
+    let mut gone = vec![false; n];
+    for (stamp, &first) in bad.iter().enumerate() {
+        if taken[first as usize] || gone[first as usize] {
+            continue;
+        }
+        taken[first as usize] = true;
+        inside[first as usize] = stamp as u32;
+        let mut group = vec![first];
+        let mut at = 0;
+        while at < group.len() && group.len() <= WINDOW_GROUP {
+            around(&defs[group[at] as usize], &mut |j| {
+                if stuck[j as usize] && !taken[j as usize] {
+                    taken[j as usize] = true;
+                    inside[j as usize] = stamp as u32;
+                    group.push(j);
+                }
+            });
+            at += 1;
+        }
+        if group.len() > WINDOW_GROUP {
+            for &i in &group {
+                if rng.below(2) == 0 {
+                    move_number(&mut defs[i as usize], rng);
+                }
+            }
+            continue;
+        }
+        // The window: the group and two to four rings of rectangles around it.
+        let mut from = 0;
+        for _ in 0..2 + rng.below(3) {
+            let to = group.len();
+            for k in from..to {
+                around(&defs[group[k] as usize], &mut |j| {
+                    if inside[j as usize] != stamp as u32 && !gone[j as usize] {
+                        inside[j as usize] = stamp as u32;
+                        group.push(j);
+                    }
+                });
+            }
+            from = to;
+        }
+        // Rectangles already mended in this pass stay as they are: `defs` has
+        // their old shapes, so they are left out of the window.
+        group.retain(|&i| !gone[i as usize]);
+        if !mend_window(defs, &group, &mut gone, &mut new, rng) {
+            // The window alone is finished: what stops the solver reaches further.
+            move_number(&mut defs[first as usize], rng);
+        }
+    }
+    let mut at = 0;
+    defs.retain(|_| {
+        at += 1;
+        !gone[at - 1]
+    });
+    defs.append(&mut new);
+}
+
+/// Mend the rectangles `ids` as a board of their own. False if the solver
+/// finishes it as it is; otherwise the changed rectangles go to `new` and
+/// their old ones are marked `gone`.
+fn mend_window(defs: &[Def], ids: &[u32], gone: &mut [bool], new: &mut Vec<Def>, rng: &mut Rng) -> bool {
+    let at = |i: &u32| defs[*i as usize];
+    let x0 = ids.iter().map(|i| at(i).x).min().unwrap();
+    let y0 = ids.iter().map(|i| at(i).y).min().unwrap();
+    let w = (ids.iter().map(|i| at(i).x + at(i).w).max().unwrap() - x0) as usize;
+    let h = (ids.iter().map(|i| at(i).y + at(i).h).max().unwrap() - y0) as usize;
+    let mut sub: Vec<Def> = ids
+        .iter()
+        .map(|i| {
+            let d = at(i);
+            Def { x: d.x - x0, y: d.y - y0, nx: d.nx - x0, ny: d.ny - y0, ..d }
+        })
+        .collect();
+    let mut outside = vec![0u32; (w + 1) * (h + 1)];
+    for y in 0..h {
+        outside[(y + 1) * (w + 1) + 1..(y + 2) * (w + 1)].fill(1);
+    }
+    for d in &sub {
+        for y in d.y..d.y + d.h {
+            for x in d.x..d.x + d.w {
+                outside[(y as usize + 1) * (w + 1) + x as usize + 1] = 0;
+            }
+        }
+    }
+    accumulate(&mut outside, w, h);
+    let mut bad = solve(w, h, &sub, true, Some(&outside));
+    if bad.is_empty() {
+        return false;
+    }
+    for _ in 0..WINDOW_TRIES {
+        let mut next = sub.clone();
+        let i = bad[rng.below(bad.len())] as usize;
+        if rng.below(2) == 0 {
+            if !recut(&mut next, i, rng) {
+                continue;
+            }
+        } else {
+            move_number(&mut next[i], rng);
+            for &j in &bad {
+                if j as usize != i && rng.below(4) == 0 {
+                    move_number(&mut next[j as usize], rng);
+                }
+            }
+        }
+        let now = solve(w, h, &next, true, Some(&outside));
+        if now.len() <= bad.len() {
+            (sub, bad) = (next, now);
+            if bad.is_empty() {
+                break;
+            }
+        }
+    }
+    for &i in ids {
+        gone[i as usize] = true;
+    }
+    new.extend(sub.iter().map(|d| Def { x: d.x + x0, y: d.y + y0, nx: d.nx + x0, ny: d.ny + y0, ..*d }));
+    true
 }
 
 /// A rectangle the player has placed.
@@ -1154,5 +1457,75 @@ mod tests {
         drag(6, 5, 4, 3);
         let hit = |d: &&Def| (d.x < 3 && d.y < 3) || (d.x + d.w > 6 && d.y + d.h > 5);
         solve_takes(&mut play, &desc, defs.iter().filter(hit).count());
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, seed, before) in [
+            ("", "s1", 0x9168_18D2u32),
+            ("w=2,h=5", "s2", 0x3A89_5459),
+            ("w=9,h=9", "s3", 0x27B7_6EF4),
+            ("w=25,h=20", "s4", 0x57A4_1A53),
+            ("w=100,h=100", "s5", 0x4E82_D010),
+            ("w=101,h=100", "s6", 0xE82E_60FF),
+            ("w=3,h=60", "s7", 0x9885_D732),
+            ("w=400,h=300", "s8", 0x062D_6D0F),
+        ] {
+            let hash = |params: &str| {
+                let d = generate("shikaku", params, seed).unwrap();
+                d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+            };
+            let and = if params.is_empty() { "" } else { "," };
+            assert_eq!(hash(params), before, "{params}");
+            assert_eq!(hash(&format!("{params}{and}unique=off")), before, "{params}");
+        }
+    }
+
+    fn unique_board(w: usize, h: usize, seed: &str) -> (usize, usize, Vec<Def>) {
+        parse(&generate("shikaku", &format!("w={w},h={h},unique=on"), seed).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        let sizes = [(2, 2), (2, 3), (3, 2), (3, 3), (4, 4), (5, 5), (6, 5), (5, 6), (3, 8), (10, 3), (2, 12), (12, 2)];
+        for (w, h) in sizes {
+            for seed in 0..60 {
+                let (_, _, defs) = unique_board(w, h, &format!("u{seed}"));
+                assert_eq!(count(w, h, &defs), 1, "{w}x{h} seed {seed}");
+            }
+        }
+    }
+
+    /// Above the size up to which a board without the setting is proved, and
+    /// on the narrowest boards, the player's deductions finish the board.
+    #[test]
+    fn a_large_unique_board_is_proved() {
+        for (w, h) in [(200, 150), (2, 2000), (2000, 3)] {
+            let ((_, _, defs), done) = crate::work::counted(|| unique_board(w, h, "big"));
+            assert!(solve(w, h, &defs, true, None).is_empty(), "{w}x{h}");
+            crate::work::within(done, 500, w * h);
+        }
+    }
+
+    /// Run with `--release -- --ignored --nocapture unique_clues`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn unique_clues() {
+        for (w, h) in [(5, 5), (10, 10), (25, 20), (100, 70), (1000, 700)] {
+            let mean = |unique: &str| {
+                let seeds = if w < 100 { 200 } else { 3 };
+                let (mut n, mut twos) = (0, 0);
+                for s in 0..seeds {
+                    let p = format!("w={w},h={h},unique={unique}");
+                    let defs = parse(&generate("shikaku", &p, &format!("c{s}")).unwrap()).unwrap().2;
+                    n += defs.len();
+                    twos += defs.iter().filter(|d| d.area() == 2).count();
+                }
+                let share = 100.0 * n as f64 / (seeds * w * h) as f64;
+                format!("{unique}: {share:.1}% of cells numbered, {:.0}% of them 2s", 100.0 * twos as f64 / n as f64)
+            };
+            println!("{w}x{h} {}; {}", mean("off"), mean("on"));
+        }
     }
 }
