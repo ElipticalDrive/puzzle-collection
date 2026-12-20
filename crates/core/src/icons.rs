@@ -64,7 +64,7 @@ pub const RECIPES: &[Recipe] = &[
     board("akari", FINDING, "w=5,h=5,black=20", "a", "solve").crop(0.9, 1.9, 2.2, 2.2),
     board("aquarium", SHADING, "w=4,h=4", "f", "solve").crop(1.0, 0.1, 2.0, 2.0),
     board("arrowpath", PATHS, "w=3,h=3,ends=corners", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
-    board("battleships", FINDING, "w=5,h=5,longest=3", "c", "solve").crop(0.0, 0.0, 5.0, 5.0),
+    board("battleships", FINDING, "w=5,h=5,longest=3,unique=off", "c", "solve").crop(0.0, 0.0, 5.0, 5.0),
     board("beamsums", FINDING, "w=4,h=4,diff=easy", "n", "solve").crop(0.0, 1.0, 3.0, 3.0),
     board("binairo", NUMBERS, "w=4,h=4,unique=off,diff=easy", "a", "solve"),
     board("boxpusher", MOVING, "w=6,h=6,boxes=2,depth=20", "i", "").crop(0.5, 0.5, 5.0, 5.0),

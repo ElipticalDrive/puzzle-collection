@@ -12,6 +12,12 @@
 //! ships, the places left for the longest missing ship, and one level of
 //! "suppose this cell is ...". Larger boards reveal a fixed share of cells and
 //! any arrangement that fits the clues and the fleet wins.
+//!
+//! With the setting `unique` on, larger boards are proved too: the local rules
+//! (line counts, diagonals, shapes of revealed cells) are applied as cells
+//! become known, and a ship cell that does not follow is revealed. Once every
+//! ship cell is known the line counts make the rest water, so this cannot fail
+//! and takes time in proportion to the board.
 
 use std::cell::Cell;
 
@@ -27,9 +33,10 @@ pub struct Battleships;
 const MIN_SIDE: usize = 5;
 const MAX_SIDE: usize = 2000;
 const MAX_LEN: usize = 8;
-/// Boards of at most this many cells are proven to have one solution.
+/// Boards of at most this many cells are proven to have one solution, whether
+/// or not it is asked for.
 const PROOF_LIMIT: usize = 750;
-/// Above the proof limit, this percentage of the cells is revealed.
+/// Above the proof limit and unless one solution is asked for, this percentage of the cells is revealed.
 const REVEAL_PERCENT: usize = 8;
 
 const UNKNOWN: u8 = 0;
@@ -39,10 +46,13 @@ const SHIP: u8 = 2;
 /// Neighbour directions; bit `d` of a shape mask is a ship cell in `DIRS[d]`.
 const DIRS: [(isize, isize); 4] = [(-1, 0), (0, -1), (1, 0), (0, 1)];
 
-static SPEC: [ParamSpec; 3] = [
+static UNIQUE: [&str; 2] = ["off", "on"];
+
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", MIN_SIDE as i64, MAX_SIDE as i64, 8),
     ParamSpec::int("h", "Height", MIN_SIDE as i64, MAX_SIDE as i64, 8),
     ParamSpec::int("longest", "Longest ship", 2, MAX_LEN as i64, 4),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 /// Number of ships of each length; index 0 is unused.
@@ -67,7 +77,9 @@ impl Puzzle for Battleships {
         "Click a cell to cycle unknown, ship, water; right-click to cycle the other way; drag to paint. \
          The numbers right and below count the ship cells of each line, and the fleet is listed under the board. \
          Ships are straight and do not touch, not even at a corner. Shaded cells are revealed. \
-         Boards up to 750 cells have exactly one solution; on larger ones any arrangement that fits \
+         With unique solution on there is exactly one solution at every size, so every cell can be found \
+         by reasoning; boards of more than 750 cells then show about three in five of their ship cells. With \
+         it off, boards up to 750 cells still have one; on larger ones any arrangement that fits \
          the numbers, the revealed cells and the fleet wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -75,13 +87,13 @@ impl Puzzle for Battleships {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("Tiny", "w=6,h=6,longest=3"),
-            ("Small", "w=8,h=8,longest=4"),
-            ("Classic", "w=10,h=10,longest=4"),
-            ("Large", "w=15,h=15,longest=5"),
-            ("Wide", "w=30,h=20,longest=4"),
-            ("Huge", "w=100,h=70,longest=4"),
-            ("Armada", "w=1000,h=700,longest=4"),
+            ("Tiny", "w=6,h=6,longest=3,unique=on"),
+            ("Small", "w=8,h=8,longest=4,unique=on"),
+            ("Classic", "w=10,h=10,longest=4,unique=on"),
+            ("Large", "w=15,h=15,longest=5,unique=on"),
+            ("Wide", "w=30,h=20,longest=4,unique=on"),
+            ("Huge", "w=100,h=70,longest=4,unique=on"),
+            ("Armada", "w=1000,h=700,longest=4,unique=on"),
         ]
     }
 
@@ -98,10 +110,13 @@ impl Puzzle for Battleships {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let longest = longest_that_fits(w, h, p.usize("longest"));
         let want = fleet_for(w, h, longest);
+        let unique = p.get("unique") == 1;
         loop {
             let (ship, fleet) = place(w, h, &want, rng);
             let revealed = if w * h <= PROOF_LIMIT {
                 proven_reveals(w, h, &ship, &fleet, rng)
+            } else if unique {
+                local_reveals(w, h, &ship, &fleet, rng)
             } else {
                 (0..w * h).map(|_| rng.below(100) < REVEAL_PERCENT).collect()
             };
@@ -230,6 +245,8 @@ struct State {
     dirty: Vec<usize>,
     unknown: usize,
     bad: bool,
+    /// The cells set since last looked at, kept only for [`State::settle`].
+    fresh: Option<Vec<usize>>,
 }
 
 impl State {
@@ -243,6 +260,7 @@ impl State {
             dirty: (0..c.h + c.w).collect(),
             unknown: c.w * c.h,
             bad: false,
+            fresh: None,
         };
         for &(i, shape) in &c.reveals {
             s.reveal(c, i, shape);
@@ -270,6 +288,9 @@ impl State {
         }
         self.cells[i] = v;
         self.unknown -= 1;
+        if let Some(fresh) = &mut self.fresh {
+            fresh.push(i);
+        }
         let (x, y) = (i % c.w, i / c.w);
         for line in [y, c.h + x] {
             self.free[line] -= 1;
@@ -329,6 +350,25 @@ impl State {
             }
             if self.dirty.is_empty() {
                 return true;
+            }
+        }
+    }
+
+    /// Apply the local rules (line counts, and the revealed middle pieces
+    /// marked in `middles`) until nothing more follows from the cells set
+    /// since the last call. The work is in proportion to what changed.
+    fn settle(&mut self, c: &Clues, middles: &[bool]) {
+        loop {
+            if let Some(l) = self.dirty.pop() {
+                self.line(c, l);
+            } else if let Some(i) = self.fresh.as_mut().and_then(Vec::pop) {
+                crate::work::tick(1);
+                let around = (0..4).filter_map(|d| step(c.w, c.h, i, d));
+                for j in around.chain([i]).filter(|&j| middles[j]) {
+                    self.middle(c, j);
+                }
+            } else {
+                return;
             }
         }
     }
@@ -568,6 +608,33 @@ fn proven_reveals(w: usize, h: usize, ship: &[bool], fleet: &Fleet, rng: &mut Rn
     for (i, _) in clues.reveals {
         out[i] = true;
     }
+    out
+}
+
+/// Reveals of ship cells that make the solution follow from line counts,
+/// water at the diagonals and the shapes shown, for boards of any size: the
+/// ship cells are gone through in random order, and each that does not yet
+/// follow is revealed. With all ship cells known the counts leave only water.
+fn local_reveals(w: usize, h: usize, ship: &[bool], fleet: &Fleet, rng: &mut Rng) -> Vec<bool> {
+    let clues = Clues::new(w, h, ship, *fleet);
+    let mut state = State::new(&clues);
+    state.fresh = Some(Vec::new());
+    let mut middles = vec![false; w * h];
+    let mut out = vec![false; w * h];
+    state.settle(&clues, &middles);
+    let mut order: Vec<usize> = (0..w * h).filter(|&i| ship[i]).collect();
+    rng.shuffle(&mut order);
+    for i in order {
+        if state.cells[i] != UNKNOWN {
+            continue;
+        }
+        out[i] = true;
+        let m = mask(w, h, i, |j| ship[j]);
+        middles[i] = m.count_ones() == 2;
+        state.reveal(&clues, i, Some(m));
+        state.settle(&clues, &middles);
+    }
+    assert!(state.unknown == 0 && !state.bad, "the ship cells and the counts settle every cell");
     out
 }
 
@@ -1143,20 +1210,62 @@ mod tests {
         }
     }
 
+    /// What a board shows.
+    fn clues(d: &Desc) -> Clues {
+        let mut c = Clues::new(d.w, d.h, &d.ship, d.fleet);
+        for i in (0..d.w * d.h).filter(|&i| d.revealed[i]) {
+            c.reveals.push((i, d.ship[i].then(|| mask(d.w, d.h, i, |j| d.ship[j]))));
+        }
+        c
+    }
+
+    /// How many arrangements fit what the board shows, up to 2.
+    fn solutions(d: &Desc) -> usize {
+        let sizes: Vec<usize> = (1..=MAX_LEN).rev().flat_map(|s| std::iter::repeat_n(s, d.fleet[s] as usize)).collect();
+        let mut found = 0;
+        brute(&clues(d), &mut vec![false; d.w * d.h], &sizes, 0, &mut found);
+        found
+    }
+
     #[test]
     fn small_boards_have_one_solution() {
         for params in ["w=5,h=5,longest=3", "w=6,h=6,longest=3", "w=7,h=6,longest=4"] {
             for seed in 0..8 {
-                let (_, d) = make(params, &seed.to_string());
-                let mut c = Clues::new(d.w, d.h, &d.ship, d.fleet);
-                for i in (0..d.w * d.h).filter(|&i| d.revealed[i]) {
-                    c.reveals.push((i, d.ship[i].then(|| mask(d.w, d.h, i, |j| d.ship[j]))));
+                for unique in ["off", "on"] {
+                    let (_, d) = make(&format!("{params},unique={unique}"), &seed.to_string());
+                    assert_eq!(solutions(&d), 1, "{params} seed {seed} unique={unique}");
                 }
-                let sizes: Vec<usize> =
-                    (1..=MAX_LEN).rev().flat_map(|s| std::iter::repeat_n(s, d.fleet[s] as usize)).collect();
-                let mut found = 0;
-                brute(&c, &mut vec![false; d.w * d.h], &sizes, 0, &mut found);
-                assert_eq!(found, 1, "{params} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_local_proof_leaves_one_solution_on_small_boards() {
+        // Boards this small are not given to it by the generator.
+        for (w, h, longest) in [(5, 5, 3), (6, 6, 3), (7, 6, 4), (5, 8, 4)] {
+            for seed in 0..40 {
+                let mut rng = Rng::new(seed);
+                let (ship, fleet) = place(w, h, &fleet_for(w, h, longest), &mut rng);
+                let revealed = local_reveals(w, h, &ship, &fleet, &mut rng);
+                let d = Desc { w, h, ship, revealed, fleet };
+                assert_eq!(solutions(&d), 1, "{w}x{h} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn unique_boards_above_the_limit_are_proved() {
+        for params in ["w=31,h=25,longest=4", "w=100,h=70,longest=6", "w=5,h=200,longest=8", "w=2000,h=5,longest=4"] {
+            for seed in 0..5 {
+                let (_, d) = make(&format!("{params},unique=on"), &seed.to_string());
+                // The solver of the small boards, without its supposing.
+                let c = clues(&d);
+                let mut s = State::new(&c);
+                assert!(s.propagate(&c) && s.unknown == 0, "{params} seed {seed}");
+                assert!(s.cells.iter().zip(&d.ship).all(|(&v, &ship)| (v == SHIP) == ship), "{params} seed {seed}");
+                let ships = d.ship.iter().filter(|&&s| s).count();
+                let shown = d.ship.iter().zip(&d.revealed).filter(|&(&s, &r)| s && r).count();
+                assert!(shown * 4 < ships * 3, "{params} seed {seed}: {shown} of {ships}");
             }
         }
     }
@@ -1226,6 +1335,28 @@ mod tests {
     }
 
     #[test]
+    fn boards_without_the_setting_are_as_before() {
+        // FNV-1a of boards made before there was a setting for one solution.
+        for (params, seed, before) in [
+            ("w=6,h=6,longest=3", "a", 0xf8bacc4a6dc7549bu64),
+            ("w=10,h=10,longest=4", "b", 0x788da026537f5227),
+            ("w=15,h=15,longest=5", "c", 0x34a24abb5a57d473),
+            ("w=30,h=25,longest=4", "d", 0x6fd1cd72e280307d),
+            ("w=31,h=25,longest=4", "e", 0x2d826757f630a92f),
+            ("w=100,h=70,longest=4", "f", 0x9b7ea0976ead8131),
+            ("w=1000,h=700,longest=4", "g", 0xcb02771ce9ba9ed5),
+        ] {
+            for p in [params.to_string(), format!("{params},unique=off")] {
+                let desc = crate::generate("battleships", &p, seed).unwrap();
+                let hash = desc
+                    .iter()
+                    .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+                assert_eq!(hash, before, "{p}");
+            }
+        }
+    }
+
+    #[test]
     fn largest_board_generates_and_solves() {
         let ((), done) = crate::work::counted(|| {
             let (desc, _) = make("w=1000,h=700,longest=4", "big");
@@ -1233,5 +1364,45 @@ mod tests {
             assert!(!game.solved() && game.solve() && game.solved());
         });
         crate::work::within(done, 2, 1000 * 700);
+    }
+
+    #[test]
+    fn largest_unique_board_is_proved_with_bounded_work() {
+        let ((), done) = crate::work::counted(|| {
+            let (desc, _) = make("w=1000,h=700,longest=4,unique=on", "big");
+            let mut game = crate::load("battleships", &desc).unwrap();
+            assert!(!game.solved() && game.solve() && game.solved());
+        });
+        crate::work::within(done, 6, 1000 * 700);
+    }
+
+    /// Run with `--release -- --ignored --nocapture unique_measures`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn unique_measures() {
+        let limit = [("", "w=30,h=25,longest=4,unique=on"), ("", "w=31,h=25,longest=4,unique=on")];
+        for (_, params) in Battleships.presets().iter().chain(&limit) {
+            for unique in ["off", "on"] {
+                let params = params.replace("unique=on", &format!("unique={unique}"));
+                let mut times = Vec::new();
+                let (mut shown, mut cells, mut shown_ship, mut ships) = (0, 0, 0, 0);
+                for seed in 0..5 {
+                    let start = std::time::Instant::now();
+                    let (_, d) = make(&params, &format!("t{seed}"));
+                    times.push(start.elapsed().as_secs_f64() * 1e3);
+                    cells += d.w * d.h;
+                    shown += d.revealed.iter().filter(|&&r| r).count();
+                    ships += d.ship.iter().filter(|&&s| s).count();
+                    shown_ship += d.ship.iter().zip(&d.revealed).filter(|&(&s, &r)| s && r).count();
+                }
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "{params}: {:.1} ms, {:.1}% of cells shown, {:.0}% of ship cells",
+                    times[2],
+                    100.0 * shown as f64 / cells as f64,
+                    100.0 * shown_ship as f64 / ships as f64
+                );
+            }
+        }
     }
 }
