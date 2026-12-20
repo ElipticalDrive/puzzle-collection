@@ -60,7 +60,7 @@ impl Puzzle for Slants {
         "Click a cell to cycle empty, \\, /, empty; right-click cycles the other way. Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. A number says how many \
          diagonals touch its grid point (grey when met, red when exceeded or out of reach). The diagonals must \
          never form a closed loop. With unique solution on a board of any size has exactly one, found by \
-         reasoning; hard then asks for trial and error in places (on boards of more than about 20000 cells in \
+         reasoning; hard then asks for trial and error in places (on boards of more than about 200000 cells in \
          some places only). With it off boards up to about 1200 cells (300 for hard) usually have one solution, \
          bigger ones show every number, and any valid answer wins."
     }
@@ -301,7 +301,7 @@ const RADIUS: usize = 3;
 /// Grid points followed to see a loop while doing that.
 const NEAR_LIMIT: usize = 24;
 /// Numbers per board that may be taken away by trial and error nearby.
-const TRIALS: usize = 20_000;
+const TRIALS: usize = 100_000;
 
 /// A proof by forced steps that a solution is the only one. Every decided cell
 /// has the time it was decided and the point whose number decided it; it
@@ -614,6 +614,9 @@ impl Proof {
 
     fn pass(&mut self, order: &[u32], mut trials: usize) {
         let trying = trials > 0;
+        // Only every so many numbers, so the trials spread over the board.
+        let every = if trying { self.shown.iter().filter(|&&s| s).count().div_ceil(trials) } else { 1 };
+        let mut failed = 0;
         let mut goals = Vec::new();
         let mut derived = Vec::new();
         for &p in order {
@@ -629,7 +632,8 @@ impl Proof {
             self.look += 1;
             derived.clear();
             let mut found = self.derive(p, &goals, t, &mut derived);
-            if !found && trials > 0 {
+            failed += usize::from(!found);
+            if !found && trials > 0 && failed % every == 0 {
                 trials -= 1;
                 found = self.derive_by_trial(p, &goals, t, &mut derived);
             }
