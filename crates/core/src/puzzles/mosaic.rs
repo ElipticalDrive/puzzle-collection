@@ -13,6 +13,12 @@
 //! trial of single cells. Above the limit every number stays and any picture
 //! that meets them wins.
 //!
+//! With `unique` on, the solver is run with all numbers shown and, where it is
+//! stuck, the picture is changed until one number there decides its cells
+//! ([`mend`]); changing undecided cells leaves every deduction made before
+//! valid. Numbers are then removed as above, or above the limit by giving each
+//! deduction another number that could have made it ([`thin`]).
+//!
 //! The game keeps, for each shown number, the black and undecided counts of
 //! its window, and two global counters (undecided cells, numbers not met),
 //! all adjusted in constant time per changed cell.
@@ -31,10 +37,11 @@ const MAX_SIDE: usize = 3000;
 const PRUNE_LIMIT: usize = 4000;
 const HIDDEN: u8 = 255;
 
-static SPEC: [ParamSpec; 3] = [
+static SPEC: [ParamSpec; 4] = [
     ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 10),
     ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 10),
     ParamSpec::choice("diff", "Difficulty", &["easy", "hard"], 0),
+    ParamSpec::choice("unique", "Unique solution", &["off", "on"], 0).added(),
 ];
 
 impl Puzzle for Mosaic {
@@ -51,23 +58,24 @@ impl Puzzle for Mosaic {
         "Each number says how many of the cells in the 3×3 block around it (itself included, fewer at the edge) \
          are black. Left click or tap cycles a cell from undecided to black to white and back; right click goes \
          the other way. Dragging paints the state the first cell got. Numbers turn green when met with every \
-         neighbour decided and red when they can no longer be met. Boards of up to 4000 cells have exactly one \
-         answer that logic finds (hard needs comparing two numbers and trying single cells); larger boards show \
-         every number, which need not force one picture, and any picture that meets them wins. Keys: the arrows move a \
-         frame, Enter clicks its cell, X right-clicks it."
+         neighbour decided and red when they can no longer be met. With unique solution on, exactly one picture \
+         meets the numbers and logic finds it at every size (hard may need comparing two numbers or trying \
+         single cells). With it off, boards of up to 4000 cells usually have only one answer and larger boards \
+         show every number, which need not force one picture. Any picture that meets the numbers wins. Keys: the \
+         arrows move a frame, Enter clicks its cell, X right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5×5", "w=5,h=5,diff=easy"),
-            ("10×10", "w=10,h=10,diff=easy"),
-            ("15×15 hard", "w=15,h=15,diff=hard"),
-            ("25×25", "w=25,h=25,diff=easy"),
-            ("50×40 hard", "w=50,h=40,diff=hard"),
-            ("300×200", "w=300,h=200,diff=easy"),
-            ("3000×2000", "w=3000,h=2000,diff=easy"),
+            ("5×5", "w=5,h=5,diff=easy,unique=on"),
+            ("10×10", "w=10,h=10,diff=easy,unique=on"),
+            ("15×15 hard", "w=15,h=15,diff=hard,unique=on"),
+            ("25×25", "w=25,h=25,diff=easy,unique=on"),
+            ("50×40 hard", "w=50,h=40,diff=hard,unique=on"),
+            ("300×200", "w=300,h=200,diff=easy,unique=on"),
+            ("3000×2000", "w=3000,h=2000,diff=easy,unique=on"),
         ]
     }
 
@@ -80,7 +88,15 @@ impl Puzzle for Mosaic {
         let n = w * h;
         let mut sol = picture(w, h, rng);
         let mut shown = vec![true; n];
-        if n <= PRUNE_LIMIT {
+        if p.get("unique") == 1 {
+            let mut s = mend(w, h, hard, &mut sol, rng);
+            if n <= PRUNE_LIMIT {
+                shown = prune(w, h, hard, &sol, rng).ok_or("the mended picture is not solvable")?;
+            } else {
+                thin(&mut s, rng);
+                shown = s.shown;
+            }
+        } else if n <= PRUNE_LIMIT {
             for _ in 0..40 {
                 if let Some(s) = prune(w, h, hard, &sol, rng) {
                     shown = s;
@@ -592,6 +608,141 @@ fn prune(w: usize, h: usize, hard: bool, sol: &[u8], rng: &mut Rng) -> Option<Ve
     Some(s.shown)
 }
 
+// ----------------------------------------------------------------- unique
+
+/// Solve with every number shown (without trials) and change `pic` where that
+/// gets stuck, until every cell is decided. A change touches only undecided
+/// cells. No deduction used the numbers that change, except a comparison of
+/// two that both see the cell, and their difference stays; so solving goes on
+/// from where it was. Cheapest changes come first.
+fn mend(w: usize, h: usize, hard: bool, pic: &mut [u8], rng: &mut Rng) -> Solver<'static> {
+    // `sol` is only for taking a removal back, which is not done here.
+    let mut s = Solver { sol: &[], ..Solver::new(w, h, hard, pic) };
+    for j in 0..w * h {
+        s.enqueue(j);
+    }
+    s.propagate(usize::MAX);
+    let mut stuck: Vec<u32> = (0..w * h).filter(|&j| s.u[j] > 0).map(|j| j as u32).collect();
+    rng.shuffle(&mut stuck);
+    // A number fires after at most four changes among its nine cells.
+    for limit in 1..=4 {
+        for &j in &stuck {
+            let j = j as usize;
+            let (r, u) = (s.tgt[j] - s.b[j], s.u[j]);
+            if u == 0 || r.min(u - r) > limit {
+                continue;
+            }
+            let black = r > u - r || (r == u - r && rng.below(2) == 0);
+            let (cells, k) = s.unknown_in(j);
+            for &c in &cells[..k] {
+                if pic[c] == black as u8 {
+                    continue;
+                }
+                pic[c] = black as u8;
+                let (x0, x1, y0, y1) = win(w, h, c);
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let q = y * w + x;
+                        s.tgt[q] = if black { s.tgt[q] + 1 } else { s.tgt[q] - 1 };
+                        s.enqueue(q);
+                    }
+                }
+            }
+            s.propagate(usize::MAX);
+        }
+    }
+    s
+}
+
+/// Take numbers away from a finished solve, in random order. A number goes if
+/// every cell it decided could have been decided, at that same moment, by a
+/// number that stays (hard: or by two compared), so the order of deductions
+/// still proves the board. The work per number does not grow with the board.
+fn thin(s: &mut Solver, rng: &mut Rng) {
+    let (w, h) = (s.w, s.h);
+    let mut rank = vec![0u32; w * h];
+    let mut why = vec![[NONE; 2]; w * h];
+    for (i, step) in s.trail.iter().enumerate() {
+        rank[step.cell as usize] = i as u32;
+        why[step.cell as usize] = step.by;
+    }
+    let mut order: Vec<u32> = (0..(w * h) as u32).collect();
+    rng.shuffle(&mut order);
+    let mut moved: Vec<(usize, [u32; 2])> = Vec::new();
+    for c in order {
+        let (c, cx, cy) = (c as usize, c as usize % w, c as usize / w);
+        s.shown[c] = false;
+        moved.clear();
+        // A number decides cells at most three steps away.
+        'cells: for y in cy.saturating_sub(3)..=(cy + 3).min(h - 1) {
+            for x in cx.saturating_sub(3)..=(cx + 3).min(w - 1) {
+                let cell = y * w + x;
+                if !why[cell].contains(&(c as u32)) {
+                    continue;
+                }
+                match s.another_reason(cell, &rank) {
+                    Some(by) => moved.push((cell, by)),
+                    None => {
+                        s.shown[c] = true;
+                        break 'cells;
+                    }
+                }
+            }
+        }
+        if !s.shown[c] {
+            for &(cell, by) in &moved {
+                why[cell] = by;
+            }
+        }
+    }
+}
+
+impl Solver<'_> {
+    /// Whether the cells of `a`'s window outside `but`'s that were decided no
+    /// earlier than rank `r` all have the value `v`.
+    fn later_all(&self, a: usize, but: Option<usize>, r: u32, v: u8, rank: &[u32]) -> bool {
+        let w = self.w;
+        let (x0, x1, y0, y1) = win(w, self.h, a);
+        (y0..=y1).all(|y| {
+            (x0..=x1).all(|x| {
+                let c = y * w + x;
+                but.is_some_and(|b| x.abs_diff(b % w) <= 1 && y.abs_diff(b / w) <= 1) || rank[c] < r || self.val[c] == v
+            })
+        })
+    }
+
+    /// Shown numbers that decide `cell` knowing only the cells of lower rank.
+    fn another_reason(&self, cell: usize, rank: &[u32]) -> Option<[u32; 2]> {
+        let (w, h) = (self.w, self.h);
+        let (r, v) = (rank[cell], self.val[cell]);
+        let (x0, x1, y0, y1) = win(w, h, cell);
+        let near = (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| y * w + x)).filter(|&a| self.shown[a]);
+        if let Some(a) = near.clone().find(|&a| self.later_all(a, None, r, v, rank)) {
+            return Some([a as u32, NONE]);
+        }
+        if !self.hard {
+            return None;
+        }
+        for a in near {
+            let (ax, ay) = (a % w, a / w);
+            for by in ay.saturating_sub(2)..=(ay + 2).min(h - 1) {
+                for bx in ax.saturating_sub(2)..=(ax + 2).min(w - 1) {
+                    let b = by * w + bx;
+                    let sees = bx.abs_diff(cell % w) <= 1 && by.abs_diff(cell / w) <= 1;
+                    if self.shown[b]
+                        && !sees
+                        && self.later_all(a, Some(b), r, v, rank)
+                        && self.later_all(b, Some(a), r, 3 - v, rank)
+                    {
+                        return Some([a as u32, b as u32]);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 // ------------------------------------------------------------------- game
 
 #[derive(Debug)]
@@ -1037,5 +1188,98 @@ mod tests {
         let mut game = load("mosaic", &d).unwrap();
         println!("loaded in {:?}", t.elapsed());
         assert!(game.solve() && game.solved());
+    }
+
+    fn hash(params: &str) -> u64 {
+        let mut x = 0xcbf2_9ce4_8422_2325u64;
+        for seed in ["a", "b", "c"] {
+            for b in generate("mosaic", params, seed).unwrap() {
+                x = (x ^ b as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        x
+    }
+
+    #[test]
+    fn boards_without_unique_are_the_ones_of_before() {
+        for (params, before) in [
+            ("w=3,h=3,diff=easy", 0xb27397fc0384d6de),
+            ("w=5,h=5,diff=easy", 0xc062d9e6f037089f),
+            ("w=10,h=10,diff=hard", 0xe1a4e41dfbb304c7),
+            ("w=15,h=15,diff=hard", 0x3ce9eaa133e9d233),
+            ("w=50,h=40,diff=hard", 0xc6bb3dd2c0123ee3),
+            ("w=80,h=50,diff=easy", 0x92fcb4e491dfd0ea),
+            ("w=81,h=50,diff=easy", 0x6c40e2aa43f68eb5),
+            ("w=100,h=70,diff=hard", 0x73f28271a7f259a0),
+            ("w=300,h=200,diff=easy", 0x40ef16a988d4dd29),
+        ] {
+            assert_eq!(hash(params), before, "{params}");
+            assert_eq!(hash(&format!("{params},unique=off")), before, "{params}");
+        }
+    }
+
+    /// Pictures meeting every shown number, up to two, deciding cell by cell.
+    fn search(g: &MosaicGame, cell: usize, pic: &mut Vec<u8>, found: &mut usize) {
+        if *found > 1 {
+            return;
+        }
+        if cell == g.w * g.h {
+            *found += 1;
+            return;
+        }
+        for v in [0, 1] {
+            pic.push(v);
+            let (x0, x1, y0, y1) = win(g.w, g.h, cell);
+            let fits = (y0..=y1).all(|y| {
+                (x0..=x1).all(|x| {
+                    let j = y * g.w + x;
+                    let (a0, a1, b0, b1) = win(g.w, g.h, j);
+                    let seen = (b0..=b1).flat_map(|y| (a0..=a1).map(move |x| y * g.w + x));
+                    let black = seen.clone().filter(|&c| c <= cell && pic[c] == 1).count();
+                    let open = seen.filter(|&c| c > cell).count();
+                    g.t[j] == HIDDEN || (black <= g.t[j] as usize && black + open >= g.t[j] as usize)
+                })
+            });
+            if fits {
+                search(g, cell + 1, pic, found);
+            }
+            pic.pop();
+        }
+    }
+
+    #[test]
+    fn small_unique_boards_have_exactly_one_picture() {
+        for size in ["w=3,h=3", "w=4,h=3", "w=5,h=5", "w=6,h=5", "w=3,h=10", "w=7,h=4"] {
+            for diff in ["easy", "hard"] {
+                for seed in 0..40 {
+                    let (_, g) = parsed(&format!("{size},diff={diff},unique=on"), &format!("u{seed}"));
+                    let mut found = 0;
+                    search(&g, 0, &mut Vec::new(), &mut found);
+                    assert_eq!(found, 1, "{size} {diff} seed {seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_unique_boards_are_proved_and_not_full_of_numbers() {
+        for (params, hard) in [
+            ("w=81,h=50,diff=easy", false),
+            ("w=81,h=50,diff=hard", true),
+            ("w=200,h=150,diff=easy", false),
+            ("w=200,h=150,diff=hard", true),
+            ("w=3,h=2000,diff=hard", true),
+        ] {
+            let (_, g) = parsed(&format!("{params},unique=on"), "big");
+            let pic = unpack(&g.sol, g.w * g.h);
+            let mut s = Solver::new(g.w, g.h, hard, &pic);
+            s.shown = g.t.iter().map(|&t| t != HIDDEN).collect();
+            assert!(s.full_solve(), "{params}");
+            assert!(s.trail.iter().all(|step| s.val[step.cell as usize] == 2 - pic[step.cell as usize]), "{params}");
+            let shown = g.t.iter().filter(|&&t| t != HIDDEN).count();
+            let black = pic.iter().filter(|&&b| b == 1).count();
+            println!("{params}: {}% shown, {}% black", 100 * shown / pic.len(), 100 * black / pic.len());
+            assert!(shown * 2 < pic.len(), "{params}");
+        }
     }
 }
