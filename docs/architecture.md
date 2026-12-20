@@ -158,7 +158,7 @@ journal too. The harness replays random play of every puzzle.
 
 ## The bridge (crates/wasm)
 
-A plain C ABI, about forty functions, no binding generator. Text and bytes
+A plain C ABI, about fifty functions, no binding generator. Text and bytes
 cross through buffers the caller allocates; results sit in an output buffer.
 `web/engine.js` is the only JavaScript that touches it. The crate also
 builds natively, where its tests drive a whole game through the same ABI.
@@ -391,3 +391,27 @@ Panned frames in the page (1280x457 canvas) and the engine's share natively (for
 The relief is of the page, not of the game: `Canvas::plain` leaves it out,
 `efpc_relief` sets that, and the page keeps the player's choice (localStorage
 `efpc.relief`; `?relief=off` for one visit). So it is in no seed, save or record.
+
+The same boards can be shown as that body (the switch 3D, `map_body.rs`): both faces,
+the rounded rims and the holes' tunnels, in perspective, turned about two axes. The
+core makes the picture itself, pixel by pixel with a depth, as it does for boards of
+tiles; the page puts it on its canvas with one `putImageData` and replays the letters
+over it as commands. That was chosen over quads painted back to front on the canvas
+(up to 210,000 paths a frame, with seams between them) and over WebGL (a second
+renderer that native tests cannot run). A game offers its body through
+`Rules::solid` (`solid.rs`); what is clicked is found by a ray to the body's triangles.
+A press there is played as the press on the flat board that does the same: at that cell,
+or, where the underside has another region than the top, on that region's first cell on
+top. So moves, journals and saves are the flat board's. While it is turned or zoomed the
+picture has at most 360,000 pixels, at rest up to four for each of the screen's.
+Boards of more than 200,000 cells refuse, and say so. The switch (`efpc.solid` in
+localStorage, `?solid=on` for one visit) and the turn are the page's, in no seed,
+address, save or record.
+
+A turned frame in the page (headless Chromium, 2026-12-20), and the WebAssembly
+engine's share of it:
+
+| Board | 1280x460 canvas | 1920x900 canvas |
+|---|---|---|
+| 60x40, 8 colours | 3.6, 2.6 ms | 5.6, 3.0 ms |
+| 375x282, 64 colours | 12.4, 11.5 ms | 15.7, 13.0 ms |

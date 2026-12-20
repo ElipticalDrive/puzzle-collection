@@ -18,7 +18,8 @@ leaves and opens again without an address: the picture shows what was saved). Sa
 not pass from one run to the next: each serves at another port, which is another site.
 `gesture=%23board,wheel:%23bar,key:u` (after `open`: presses, wheel turns and keys on the page; the
 status line then names what has the focus), `find=loopy` (that is typed in the puzzle search),
-`zoom=20` (CSS pixels a cell, about the centre), `relief=off` (Map Coloring's surfaces without net and shading).
+`zoom=20` (CSS pixels a cell, about the centre), `relief=off` (Map Coloring's surfaces without net and shading),
+`solid=on` (those as a solid) and with it `turn=30:20` (turned so many degrees about its upright axis, then the level one).
 --time takes no picture but runs in real time with `frames=60`, and prints what that many frames of
 the view took, panning: `shot.py t pipes/w=1000,h=1000/demo --time --query zoom=20`.
 A --size narrower than 500 is taken over DevTools as a phone's screen (needs `websockets`).

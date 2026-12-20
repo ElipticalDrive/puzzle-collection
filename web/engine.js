@@ -29,6 +29,8 @@ export class Engine {
 
   /** How many of the engine's mixed colours `paint.js` has been told of. */
   #tints = 0;
+  /** The board is shown as a solid. */
+  #solid = false;
 
   constructor(exports) {
     this.#x = exports;
@@ -87,6 +89,7 @@ export class Engine {
 
   /** Show the puzzle generated from these three; a save will name them. */
   load(id, params, seed, desc) {
+    this.#solid = false;
     this.#call(this.#x.efpc_load, id, params, seed, desc);
   }
 
@@ -112,6 +115,7 @@ export class Engine {
 
   /** Show a saved game as it was left; `desc` is the description of the puzzle it names. */
   resume(save, desc) {
+    this.#solid = false;
     this.#call(this.#x.efpc_resume, save, desc);
   }
 
@@ -154,17 +158,54 @@ export class Engine {
 
   /** kind: 0 down, 1 drag, 2 up. button: 0 left, 1 right, 2 middle. True if the display changed. */
   pointer(kind, button, x, y) {
-    return this.#x.efpc_input(kind, button, x, y) !== 0;
+    return this.#input(kind, button, x, y) !== 0;
   }
 
   /** The pointer is at (x, y) with no button held, or has left the board. True if the display changed. */
   hover(x = NaN, y = NaN) {
-    return this.#x.efpc_hover(x, y) !== 0;
+    return (this.#solid ? this.#x.efpc_solid_input(4, 0, x, y) : this.#x.efpc_hover(x, y)) !== 0;
   }
 
   key(code) {
-    return this.#x.efpc_input(3, code, 0, 0) !== 0;
+    return this.#input(3, code, 0, 0) !== 0;
   }
+
+  #input(...what) {
+    return this.#solid ? this.#x.efpc_solid_input(...what) : this.#x.efpc_input(...what);
+  }
+
+  // A board that is the top of a body can be shown as that solid (crates/core/src/solid.rs). While
+  // it is, the points `pointer` and `hover` take are the screen's, in world units.
+
+  /** Whether the board can be shown so: { can } and, if it is such a board but cannot, `why`. Null: it is none. */
+  solid() {
+    const state = this.#x.efpc_solid();
+    return state === 0 ? null : state === 1 ? { can: true } : { can: false, why: this.#outText() };
+  }
+
+  showSolid(on) {
+    this.#solid = on;
+    this.#x.efpc_solid_show(on ? 1 : 0);
+  }
+
+  turnSolid(yaw, pitch) { this.#x.efpc_solid_turn(yaw, pitch); }
+
+  solidAt(x, y) { return this.#x.efpc_solid_at(x, y) !== 0; }
+
+  /** Where a point of the flat board is on the screen, [x, y] in world units. */
+  solidPlace(x, y) {
+    return Array.from(new Float32Array(this.#x.memory.buffer, this.#x.efpc_solid_place(x, y), 2));
+  }
+
+  /** Paint it as `paintTiles` does, in the shared colours given (in the order of `palette`). */
+  paintSolid(x, y, scale, width, height, dark, t, shades) {
+    shades.forEach((colour, k) => this.#x.efpc_solid_shade(k, colour));
+    const ptr = this.#x.efpc_solid_paint(x, y, scale, width, height, dark ? 1 : 0, t);
+    return new Uint8ClampedArray(this.#x.memory.buffer, ptr, width * height * 4);
+  }
+
+  /** The commands for what goes over the solid painted last, at `scale` device pixels per unit. */
+  drawOverSolid(scale, dark) { return this.#commands(this.#x.efpc_solid_over(scale, dark ? 1 : 0)); }
 
   undo() { return this.#x.efpc_command(0) !== 0; }
   redo() { return this.#x.efpc_command(1) !== 0; }

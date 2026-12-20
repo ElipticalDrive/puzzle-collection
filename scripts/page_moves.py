@@ -315,6 +315,101 @@ async def relief(board):
     return "Map Coloring's relief switched off and on: the game, its address and clock stay, a reload keeps the choice"
 
 
+async def solid(board):
+    """The switch 3D: a surface with holes as a solid, turned by the right button; a click on its
+    underside colours a region, on top too; upright again and switched off all is as before."""
+    page, params = board.page, "w=23,h=15,n=43,c=5,s=0,surface=round-holes"
+    checked = "document.getElementById('solid')?.getAttribute('aria-checked')"
+    await board.open("map", params, "demo")
+    # An offer of the game saved before goes with the first save here, and the canvas would grow by its line.
+    await page.js("document.getElementById('versions').style.display = 'none'")
+    await board.settle()
+    await board.fitted(23, 15)
+    await board.mouse("mouseMoved", [5, 5])
+    start, address = await board.status(), await page.js("location.hash")
+    flat = await board.picture()
+    check(await page.js(checked) == "false", "the solid is shown before it is asked for")
+    # A picture at rest: while it moves the solid is painted in fewer pixels.
+    async def rested():
+        await asyncio.sleep(0.2)
+        return await board.picture()
+    await board.button("solid")
+    upright = await rested()
+    check(upright != flat and await page.js(checked) == "true", "the switch changed nothing")
+    left, top, w, h = await board.rect()
+    middle = (left + w / 2, top + h / 2)
+    corner = (left + 8, top + 8)
+    async def turn(dx, dy):
+        await board.drag([middle, (middle[0] + dx, middle[1] + dy)], "right")
+        await board.mouse("mouseMoved", [5, 5])
+        return await rested()
+    for theme in ("light", "dark"):
+        await page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": theme}])
+        await rested()
+        await board.shot(f"solid-upright-{theme}")
+    await page.call("Emulation.setEmulatedMedia", features=[])
+    tilted = await turn(90, -80)
+    check(tilted != upright, "a drag with the right button did not turn the solid")
+    await board.shot("solid-tilted")
+    # On to the underside: half a turn in all, at 0.008 a pixel.
+    under = await turn(math.pi / 0.008 - 90, 80)
+    check(under not in (tilted, upright), "the solid did not turn on")
+    check(await board.status() == start, "turning changed the game")
+    for dx, dy in [(x, y) for y in (-200, 0, 200, 100, -100) for x in (-300, -200, -100, 100, 200, 300)]:
+        await board.mouse("mouseMoved", (middle[0] + dx, middle[1] + dy))
+        for kind in ("mousePressed", "mouseReleased"):
+            await board.mouse(kind, (middle[0] + dx, middle[1] + dy), button="left", clickCount=1)
+        await board.settle()
+        if await board.status() != start:
+            break
+    played = await board.status()
+    check(int(played.split()[0]) == int(start.split()[0]) + 1, f"no click on the underside coloured a region: {played}")
+    await rested()
+    await board.shot("solid-below")
+    # Two clicks beside it: upright.
+    for count in (1, 2):
+        for kind in ("mousePressed", "mouseReleased"):
+            await board.mouse(kind, corner, button="left", clickCount=count)
+    await board.mouse("mouseMoved", [5, 5])
+    again = await rested()
+    check(again not in (upright, under), "upright again the top does not show the region coloured underneath")
+    await board.button("undo")
+    await board.mouse("mouseMoved", [5, 5])
+    check(await rested() == upright, "after a double click and Undo it is not the upright picture")
+    await board.button("redo")
+    await board.button("solid")
+    await board.mouse("mouseMoved", [5, 5])
+    coloured = await rested()
+    check(coloured != flat and await board.status() == played, "the flat board lost what was coloured underneath")
+    await board.button("undo")
+    await board.mouse("mouseMoved", [5, 5])
+    check(await rested() == flat, "switched off it is not the flat picture of before")
+    check(await page.js("location.hash") == address, "the switch is in the address")
+    # Two fingers turn it; the choice of the solid is kept over a reload, the turn is not.
+    await board.button("solid")
+    async def fingers(kind, *points):
+        await page.call("Input.dispatchTouchEvent", type=kind, touchPoints=[{"x": x, "y": y} for x, y in points])
+    pair = lambda by: [(middle[0] - 40 + by, middle[1]), (middle[0] + 40 + by, middle[1])]
+    before = await rested()
+    await fingers("touchStart", pair(0)[0])
+    await fingers("touchStart", *pair(0))
+    for by in range(10, 81, 10):
+        await fingers("touchMove", *pair(by))
+    await fingers("touchEnd")
+    check(await rested() != before and await board.status() == start, "two fingers did not turn the solid, or played")
+    await board.reload()
+    check(await page.js(checked) == "true", "a reload lost the choice of the solid")
+    # A board too large to turn says so, and is shown flat.
+    await board.open("map", "w=500,h=401,n=2000,c=5,s=0,surface=round-holes", "large")
+    check(await page.js(checked) == "false", "a board too large is shown as a solid")
+    await board.button("solid")
+    check("200000 cells" in await board.status() and await page.js(checked) == "false", "a board too large does not say why")
+    await board.open("map", "w=8,h=8,n=10,c=7", "flat")
+    check(await page.js(checked) is None, "a flat map has the switch")
+    await page.js("localStorage.removeItem('efpc.solid')")
+    return "Map Coloring as a solid: turned by the right button, a click underneath colours the region on top too, upright and flat again as before"
+
+
 async def greys(board):
     await board.open("map", "w=8,h=8,n=10,c=4", "greys")
     start = await board.picture()
@@ -1711,7 +1806,7 @@ async def true_chips(board):
 
 
 PARTS = [("true chips", true_chips), ("records", records), ("renamed setting", renamed_setting), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("right drag by touch", right_drag_by_touch), ("narrow screens", narrow_screens),
-         ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("mistakes", mistakes), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("surface", surface), ("relief", relief), ("greys", greys), ("grey tints", grey_tints),
+         ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("mistakes", mistakes), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("surface", surface), ("relief", relief), ("solid", solid), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),
          ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),

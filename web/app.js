@@ -137,6 +137,80 @@ function setRelief(on) {
   requestRender();
 }
 
+/** `?solid=on` or `off` forces the setting without remembering it. */
+let solidChoice = new URLSearchParams(location.search).get('solid') || null;
+/**
+ * A board that is the top of a body, shown as that solid: whether this one is (`on`), how it is turned (radians,
+ * as `Turn` in crates/core/src/solid.rs), and whether it moves (`coarse`: painted in fewer pixels until it rests).
+ * Like the relief a matter of the view. The camera is the flat board's: upright both are in the same place.
+ */
+const solid = { on: false, yaw: 0, pitch: 0, coarse: false, timer: 0, picture: null };
+/**
+ * The most pixels a frame has while the solid moves, and at rest, where up to two for each of the
+ * screen's, both ways, make edges smooth; and how far it turns for a CSS pixel.
+ */
+const SOLID = { moving: 360000, resting: 6e6, rest: 120, turn: 0.008 };
+
+function solidWanted() {
+  return (solidChoice ?? store.get('efpc.solid')) === 'on';
+}
+
+/** Show the current board as a solid, upright, or flat again. */
+function showSolid(on) {
+  engine.hover();
+  solid.on = on && engine.solid()?.can === true;
+  solid.yaw = solid.pitch = 0;
+  engine.showSolid(solid.on);
+  engine.turnSolid(0, 0);
+  canvas.classList.toggle('solid', solid.on);
+  requestRender();
+}
+
+function turnTo(yaw, pitch) {
+  dropMistake();
+  [solid.yaw, solid.pitch] = [yaw, pitch];
+  engine.turnSolid(yaw, pitch);
+  solidMoves();
+  requestRender();
+}
+
+/** The pointer went so many CSS pixels: what is in front goes with it. */
+function turnBy(dx, dy) {
+  const side = Math.cos(solid.pitch) < 0 ? -1 : 1;
+  turnTo(solid.yaw + side * dx * SOLID.turn, solid.pitch + dy * SOLID.turn);
+}
+
+/** The solid is turned, moved or zoomed: it is painted in fewer pixels until that is over. */
+function solidMoves() {
+  if (!solid.on) return;
+  solid.coarse = true;
+  clearTimeout(solid.timer);
+  solid.timer = setTimeout(() => {
+    solid.coarse = false;
+    requestRender();
+  }, SOLID.rest);
+}
+
+function paintSolid(s, dark) {
+  const pixels = canvas.width * canvas.height;
+  const fine = solid.coarse ? Math.min(1, Math.sqrt(SOLID.moving / pixels)) : 4 * pixels <= SOLID.resting ? 2 : 1;
+  const w = Math.ceil(canvas.width * fine);
+  const h = Math.ceil(canvas.height * fine);
+  const shades = engine.palette().map(shownColour);
+  const data = new ImageData(engine.paintSolid(-view.ox * s * fine, -view.oy * s * fine, s * fine, w, h, dark, motionNow(), shades), w, h);
+  if (fine === 1) {
+    ctx.putImageData(data, 0, 0);
+  } else {
+    solid.picture ??= document.createElement('canvas').getContext('2d', { alpha: false });
+    const { canvas: picture } = solid.picture;
+    if (picture.width !== w || picture.height !== h) [picture.width, picture.height] = [w, h];
+    solid.picture.putImageData(data, 0, 0);
+    ctx.drawImage(picture, 0, 0, w / fine, h / fine);
+  }
+  const { cmds, text } = engine.drawOverSolid(s, dark);
+  paint(ctx, cmds, text, s, -view.ox * s, -view.oy * s);
+}
+
 /** The scale to ask the engine for, showing the world rectangle up to (x1, y1) at `s`. */
 function engineScale(s, x1, y1) {
   const [w, h] = engine.size();
@@ -193,6 +267,13 @@ function render() {
   ctx.fillStyle = css(engine.background(dark));
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   if (!current) return;
+  if (solid.on) {
+    noteTooMany(false);
+    paintSolid(s, dark);
+    drawMistake(s);
+    saveSoon();
+    return;
+  }
   const x1 = view.ox + canvas.width / s;
   const y1 = view.oy + canvas.height / s;
   const { cmds, text } = engine.draw(view.ox, view.oy, x1, y1, engineScale(s, x1, y1), dark, motionNow(), view.scale);
@@ -226,6 +307,12 @@ function fit() {
   requestRender();
 }
 
+/** The button: a solid is turned back as well. */
+function fitUpright() {
+  if (solid.on) turnTo(0, 0);
+  fit();
+}
+
 /** Point the camera at the whole board, for the canvas as it is. */
 function fitView() {
   const [x0, y0, x1, y1] = shownRect();
@@ -242,6 +329,7 @@ function fitView() {
 
 function zoomAt(clientX, clientY, factor) {
   dropMistake();
+  solidMoves();
   const rect = canvas.getBoundingClientRect();
   const px = clientX - rect.left;
   const py = clientY - rect.top;
@@ -262,6 +350,7 @@ function zoomCentre(factor) {
 /** Move the view by a fifth of itself; its centre stays on a board with edges. */
 function panStep(dx, dy) {
   dropMistake();
+  solidMoves();
   const [w, h] = engine.size();
   const vw = canvas.clientWidth / view.scale;
   const vh = canvas.clientHeight / view.scale;
@@ -430,8 +519,9 @@ function nextMistake() {
   return true;
 }
 
-/** Bring a mistake to the middle of what is seen of the canvas, at the scale as it is, and frame it. */
+/** Bring a mistake to the middle of what is seen of the canvas, at the scale as it is, and frame it. On a solid it is on top. */
 function goToMistake(found) {
+  if (solid.on) turnTo(0, 0);
   const s = view.scale;
   const [left, top, right, bottom] = uncovered();
   const [x0, y0, x1, y1] = found.rect;
@@ -465,8 +555,10 @@ function drawMistake(s) {
   const [x0, y0, x1, y1] = mistake.frame;
   const side = (a, b) => Math.max((b - a) * s + 10 * dpr, 20 * dpr);
   const [w, h] = [side(x0, x1), side(y0, y1)];
-  const x = ((x0 + x1) / 2 - view.ox) * s - w / 2;
-  const y = ((y0 + y1) / 2 - view.oy) * s - h / 2;
+  const middle = [(x0 + x1) / 2, (y0 + y1) / 2];
+  const [mx, my] = solid.on ? engine.solidPlace(...middle) : middle;
+  const x = (mx - view.ox) * s - w / 2;
+  const y = (my - view.oy) * s - h / 2;
   for (const [width, name] of [[8, '--panel'], [4, '--accent']]) {
     ctx.strokeStyle = style.getPropertyValue(name).trim();
     ctx.lineWidth = width * dpr;
@@ -1141,6 +1233,37 @@ function fitTools() {
 }
 
 /** The line that says what this puzzle is: parameters, preset, seed. */
+/** The switch between the flat board and the solid it is the top of; the solid is always shaded. */
+function showSolidChip(box, relief) {
+  const { can, why } = engine.solid();
+  const chip = document.createElement('button');
+  chip.type = 'button';
+  chip.id = 'solid';
+  chip.className = 'chip switch';
+  chip.textContent = '3D';
+  chip.title = can ? 'See the surface as a solid. Drag with the right button (or two fingers) to turn it,'
+    + ' double-click beside it to set it upright' : why;
+  chip.setAttribute('role', 'switch');
+  const say = () => {
+    chip.setAttribute('aria-checked', String(solid.on));
+    relief.disabled = solid.on;
+  };
+  chip.setAttribute('aria-disabled', String(!can));
+  chip.addEventListener('click', () => {
+    if (!can) {
+      showStatus(why);
+      return;
+    }
+    solidChoice = solid.on ? 'off' : 'on';
+    store.set('efpc.solid', solidChoice);
+    showSolid(!solid.on);
+    say();
+  });
+  showSolid(solidWanted());
+  say();
+  box.append(chip);
+}
+
 function showChips() {
   const { puzzle, params, seed } = current;
   const box = $('chips');
@@ -1187,6 +1310,8 @@ function showChips() {
   box.append(detail);
 
   engine.setRelief(reliefOn());
+  solid.on = false;
+  canvas.classList.remove('solid');
   if (['holes', 'round-holes'].includes(valuesOf(params).surface)) {
     const relief = document.createElement('button');
     relief.type = 'button';
@@ -1201,6 +1326,7 @@ function showChips() {
       relief.setAttribute('aria-checked', String(reliefOn()));
     });
     box.append(relief);
+    showSolidChip(box, relief);
   }
 
   if (!puzzle.animated) return;
@@ -1271,6 +1397,8 @@ const pointers = new Map();
 let stroke = null;
 /** A camera drag: { id, x, y }. */
 let pan = null;
+/** The right button held on a solid: { id, x, y, moved }. It turns it; a click of it is the game's. */
+let turning = null;
 /** The hand switch: every left or one-finger drag moves the view, and no press reaches the game. */
 let handOn = false;
 /** Two fingers down: the gesture's starting state. */
@@ -1331,6 +1459,7 @@ const EDGE_REACH = 0.25;
 /** A press beside the board never reaches the game; a drag from there moves the view. */
 function onBoard(clientX, clientY) {
   const [x, y] = worldAt(clientX, clientY);
+  if (solid.on) return engine.solidAt(x, y);
   const [x0, y0, x1, y1] = shownRect();
   const r = EDGE_REACH;
   return x >= x0 - r && x <= x1 + r && y >= y0 - r && y <= y1 + r;
@@ -1384,7 +1513,8 @@ canvas.addEventListener('pointerdown', (e) => {
         t.fired = true;
         if (navigator.vibrate) navigator.vibrate(12);
         send(0, 1, t.x, t.y);
-        if (current.puzzle.rightDrags) stroke = { id: t.id, button: 1 };
+        // On a solid the regions a drag passes are not the ones between on the flat board.
+        if (current.puzzle.rightDrags && !solid.on) stroke = { id: t.id, button: 1 };
         else send(2, 1, t.x, t.y);
         refresh();
       }, 450);
@@ -1396,6 +1526,10 @@ canvas.addEventListener('pointerdown', (e) => {
   if (e.button === 1 || (e.button === 0 && (spaceHeld || handOn))) {
     startPan(e.pointerId, e.clientX, e.clientY);
     e.preventDefault();
+    return;
+  }
+  if (e.button === 2 && solid.on && !handOn && !stroke && !held) {
+    turning = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
     return;
   }
   if (stroke || held || (e.button !== 0 && e.button !== 2) || (e.button === 2 && handOn)) return;
@@ -1422,11 +1556,29 @@ canvas.addEventListener('pointermove', (e) => {
     dropMistake();
     const rect = canvas.getBoundingClientRect();
     const now = pinchState();
+    if (solid.on) {
+      // Two fingers turn it as they go, and zoom as they part, about the place between them.
+      turnBy(now.mx - pinch.mx, now.my - pinch.my);
+      const [px, py] = [now.mx - rect.left, now.my - rect.top];
+      const [wx, wy] = [view.ox + px / view.scale, view.oy + py / view.scale];
+      view.scale = Math.min(MAX_SCALE, Math.max(minScale(), view.scale * now.d / pinch.d));
+      [view.ox, view.oy] = [wx - px / view.scale, wy - py / view.scale];
+      view.fitted = false;
+      Object.assign(pinch, now);
+      return;
+    }
     view.scale = Math.min(MAX_SCALE, Math.max(minScale(), pinch.scale * now.d / pinch.d));
     view.ox = pinch.wx - (now.mx - rect.left) / view.scale;
     view.oy = pinch.wy - (now.my - rect.top) / view.scale;
     view.fitted = false;
     requestRender();
+    return;
+  }
+  if (turning && turning.id === e.pointerId) {
+    const [dx, dy] = [e.clientX - turning.x, e.clientY - turning.y];
+    if (!turning.moved && Math.hypot(dx, dy) < 4) return;
+    turning = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: true };
+    turnBy(dx, dy);
     return;
   }
   if (held && held.id === e.pointerId && !held.moved) {
@@ -1446,6 +1598,7 @@ canvas.addEventListener('pointermove', (e) => {
   }
   if (pan && pan.id === e.pointerId) {
     dropMistake();
+    solidMoves();
     view.ox -= (e.clientX - pan.x) / view.scale;
     view.oy -= (e.clientY - pan.y) / view.scale;
     pan.x = e.clientX;
@@ -1480,6 +1633,15 @@ function pointerEnd(e) {
     endStroke();
     dropHeld();
   }
+  if (turning && turning.id === e.pointerId) {
+    const { x, y, moved } = turning;
+    turning = null;
+    if (!moved && e.type === 'pointerup' && onBoard(x, y)) {
+      send(0, 1, x, y);
+      send(2, 1, x, y);
+      refresh();
+    }
+  }
   pointers.delete(e.pointerId);
   if (pinch) {
     if (pointers.size === 0) pinch = null;
@@ -1506,6 +1668,10 @@ canvas.addEventListener('pointerup', pointerEnd);
 canvas.addEventListener('pointercancel', pointerEnd);
 canvas.addEventListener('pointerleave', () => {
   if (current && engine.hover()) requestRender();
+});
+// On the solid itself two quick clicks are the game's.
+canvas.addEventListener('dblclick', (e) => {
+  if (solid.on && !onBoard(e.clientX, e.clientY)) turnTo(0, 0);
 });
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('auxclick', (e) => e.preventDefault());
@@ -1539,7 +1705,7 @@ const SHORTCUTS = [
   { keys: ['t'], button: 'tree', does: 'Undo tree: every branch of your moves, to go back to', once: true, run: () => openTree() },
   { keys: ['+', '='], does: 'Zoom in', run: () => zoomCentre(1.25) },
   { keys: ['-'], does: 'Zoom out', run: () => zoomCentre(0.8) },
-  { keys: ['0', 'f'], button: 'fit', does: 'Fit the board to the window', run: () => fit() },
+  { keys: ['0', 'f'], button: 'fit', does: 'Fit the board to the window (a solid is set upright too)', run: () => fitUpright() },
   { keys: ['Shift+f'], button: 'full', does: 'Full screen: the board alone, with undo, redo and the way out', once: true, run: () => toggleFull() },
   { keys: ['m'], button: 'mistake', does: 'Mistake: go to the next mistake the board marks, if any', once: true, run: () => nextMistake() },
   { keys: ['h'], button: 'hand', does: 'Hand: drag anywhere to move the view; taps and holds do nothing', once: true, run: () => setHand(!handOn) },
@@ -1698,7 +1864,7 @@ window.addEventListener('keydown', (e) => {
         e.preventDefault();
         refresh();
         const at = engine.cursor();
-        if (at && String(at) !== before) followCursor(at);
+        if (at && !solid.on && String(at) !== before) followCursor(at);
         return;
       }
       if (claimed.has(kind) && !engine.flags().solved) {
@@ -2447,7 +2613,7 @@ $('undo').addEventListener('click', () => command('undo'));
 $('redo').addEventListener('click', () => command('redo'));
 $('restart').addEventListener('click', () => command('restart'));
 $('solve').addEventListener('click', () => command('solve'));
-$('fit').addEventListener('click', fit);
+$('fit').addEventListener('click', fitUpright);
 $('hand').addEventListener('click', (e) => {
   setHand(!handOn);
   // A click or a tap goes on with the game; from the keyboard (no click count) the focus stays.
@@ -2549,13 +2715,14 @@ function gestures(list) {
 }
 
 /**
- * `?frames=60` times that many frames of the view, each panned a little further, and puts the mean
+ * `?frames=60` times that many frames of the view, each panned a little further (a solid is turned too), and puts the mean
  * milliseconds in the status line and the console: the engine's part, and the rest up to the
  * finished pixels (one is read back). Needs a real clock: `scripts/shot.py --time`.
  */
 function timeFrames(count) {
   let inEngine = 0;
-  for (const name of ['draw', 'paintTiles', 'drawOver']) {
+  const parts = ['draw', 'paintTiles', 'drawOver', 'paintSolid', 'drawOverSolid'];
+  for (const name of parts) {
     const real = engine[name];
     if (!real) continue;
     engine[name] = (...args) => {
@@ -2577,9 +2744,10 @@ function timeFrames(count) {
   for (let i = 0; i < count; i++) {
     view.ox += (i % 20 < 10 ? 1.3 : -1.3) / view.scale;
     view.oy += (i % 14 < 7 ? 0.7 : -0.7) / view.scale;
+    if (solid.on) turnBy(5, 2);
     all.push(frame());
   }
-  for (const name of ['draw', 'paintTiles', 'drawOver']) delete engine[name];
+  for (const name of parts) delete engine[name];
   const mean = all.reduce((a, b) => a + b, 0) / count;
   const e = inEngine / count;
   const line = `frames: ${mean.toFixed(1)} ms (engine ${e.toFixed(1)}, painting ${(mean - e).toFixed(1)}), longest `
@@ -2628,6 +2796,7 @@ async function boot() {
     return;
   }
   await marks;
+  if (query.has('turn') && solid.on) turnTo(...query.get('turn').split(':').map((degrees) => Number(degrees) * Math.PI / 180));
   if (query.has('zoom') && current) {
     zoomCentre(Number(query.get('zoom')) / view.scale);
     render();

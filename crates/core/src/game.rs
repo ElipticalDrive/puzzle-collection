@@ -3,7 +3,7 @@
 
 use crate::history::{Entry, NONE, ROOT, Row, Tree};
 use crate::mistakes::{self, Look, Mistake};
-use crate::{Canvas, ParamSpec, Params, Rng, Theme, Tiles, View};
+use crate::{Canvas, ParamSpec, Params, Rng, Solid, Theme, Tiles, View};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Button {
@@ -125,6 +125,12 @@ pub trait Rules: 'static {
         None
     }
 
+    /// For a board that is the top of a body: that body, to be seen from all
+    /// sides where the player asks for it.
+    fn solid(&self) -> Option<&dyn Solid> {
+        None
+    }
+
     fn tools(&self) -> Vec<Tool> {
         Vec::new()
     }
@@ -220,6 +226,8 @@ pub trait Game {
     fn draw_anim(&self, view: &View, theme: &Theme, canvas: &mut Canvas, t: f32);
     /// See [`Rules::tiles`].
     fn tiles(&self) -> Option<&dyn Tiles>;
+    /// See [`Rules::solid`].
+    fn solid(&self) -> Option<&dyn Solid>;
     /// Counts applied moves (wrapping): if it differs, the board changed.
     fn epoch(&self) -> u32;
     fn tools(&self) -> Vec<Tool>;
@@ -606,6 +614,10 @@ impl<R: Rules> Game for Session<R> {
 
     fn tiles(&self) -> Option<&dyn Tiles> {
         self.rules.tiles()
+    }
+
+    fn solid(&self) -> Option<&dyn Solid> {
+        self.rules.solid()
     }
 
     fn epoch(&self) -> u32 {

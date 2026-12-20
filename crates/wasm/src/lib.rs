@@ -16,7 +16,9 @@
 //! dropped. The crate also builds natively so
 //! the same entry points are covered by ordinary tests.
 
-use efpc_core::{Button, Canvas, Command, Frame, Game, Input, Look, Mistake, Play, Saved, Theme, TilePainter, View};
+use efpc_core::{
+    Button, Canvas, Command, Frame, Game, Input, Look, Mistake, Play, Saved, Theme, TilePainter, Turn, View,
+};
 use std::sync::Mutex;
 
 struct State {
@@ -25,6 +27,13 @@ struct State {
     /// Made when a board of tiles is first painted.
     painter: Option<TilePainter>,
     out: Vec<u8>,
+    /// How a board that is shown as a solid is turned, the shared colours it is
+    /// painted in and the pixels.
+    turn: Turn,
+    shades: Vec<u32>,
+    pixels: Vec<u32>,
+    /// What `efpc_solid_place` last answered.
+    place: [f32; 2],
     /// What `efpc_extent` last answered.
     extent: [f32; 4],
     /// What `efpc_cursor` last answered.
@@ -43,6 +52,10 @@ static STATE: Shared = Shared(Mutex::new(State {
     canvas: Canvas { shown: 0.0, plain: false, cmds: Vec::new(), text: Vec::new() },
     painter: None,
     out: Vec::new(),
+    turn: Turn { yaw: 0.0, pitch: 0.0 },
+    shades: Vec::new(),
+    pixels: Vec::new(),
+    place: [0.0; 2],
     extent: [0.0; 4],
     cursor: [0.0; 4],
     mistake: [0.0; 8],
@@ -443,6 +456,115 @@ pub extern "C" fn efpc_relief(on: u32) {
     state().canvas.plain = on == 0;
 }
 
+/// Whether the current board can be shown as a solid: 0 it is none, 1 yes, 2 no,
+/// and the output buffer says why.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_solid() -> u32 {
+    let mut s = state();
+    let Some(solid) = s.game().and_then(Game::solid) else { return 0 };
+    let Some(reason) = solid.refusal() else { return 1 };
+    s.out = reason.into_bytes();
+    2
+}
+
+/// The board is shown as a solid from now on, or no longer.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_solid_show(on: u32) {
+    if let Some(solid) = state().game().and_then(Game::solid) {
+        solid.show(on != 0);
+    }
+}
+
+/// How the solid is turned from now on, in radians (see `efpc_core::Turn`).
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_solid_turn(yaw: f32, pitch: f32) {
+    state().turn = Turn { yaw, pitch };
+}
+
+/// The player's own colour for shared colour `k` ([`efpc_palette`]), for the solid.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_solid_shade(k: usize, colour: u32) {
+    let mut s = state();
+    while s.shades.len() <= k.min(efpc_core::draw::COLOURS - 1) {
+        let next = s.shades.len();
+        s.shades.push(efpc_core::draw::colour(next));
+    }
+    if let Some(shade) = s.shades.get_mut(k) {
+        *shade = colour;
+    }
+}
+
+/// Paint the solid; arguments and result as for [`efpc_paint_tiles`].
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_solid_paint(
+    x: f64,
+    y: f64,
+    scale: f64,
+    width: usize,
+    height: usize,
+    dark: u32,
+    t: f32,
+) -> *const u32 {
+    let mut s = state();
+    let s = &mut *s;
+    let Some(game) = s.play.as_ref().map(Play::game) else { return std::ptr::null() };
+    let Some(solid) = game.solid() else { return std::ptr::null() };
+    let t = if game.anim_ms() > 0 { t } else { 1.0 };
+    let frame = Frame { width, height, scale, x, y };
+    solid.paint(&s.turn, &frame, theme(dark), &s.shades, t, &mut s.pixels);
+    s.pixels.as_ptr()
+}
+
+/// Draw what goes over the solid painted last, a world unit of which is `scale`
+/// pixels on the screen; the result is as for [`efpc_draw`].
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_solid_over(scale: f32, dark: u32) -> usize {
+    let mut s = state();
+    let s = &mut *s;
+    s.canvas.clear();
+    if let Some(solid) = s.play.as_ref().and_then(|p| p.game().solid()) {
+        solid.draw_over(&s.turn, scale, theme(dark), &mut s.canvas);
+    }
+    s.canvas.cmds.len()
+}
+
+/// Whether the solid is at this point of the screen's plane (in world units).
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_solid_at(x: f32, y: f32) -> u32 {
+    let s = state();
+    s.game().and_then(Game::solid).is_some_and(|b| b.hit(&s.turn, x, y, false).is_some()) as u32
+}
+
+/// Where a point of the flat board is on the screen's plane: x and y, valid until the next call.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_solid_place(x: f32, y: f32) -> *const f32 {
+    let mut s = state();
+    let (x, y) = s.game().and_then(Game::solid).map_or((x, y), |b| b.place(&s.turn, x, y));
+    s.place = [x, y];
+    s.place.as_ptr()
+}
+
+/// As [`efpc_input`], on the solid: a point is one of the screen's plane.
+/// `kind` 4: the pointer is there with no button held, as for [`efpc_hover`].
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_solid_input(kind: u32, button: u32, x: f32, y: f32) -> u32 {
+    let mut s = state();
+    let s = &mut *s;
+    let Some(play) = s.play.as_mut() else { return 0 };
+    let b = match button {
+        1 => Button::Right,
+        2 => Button::Middle,
+        _ => Button::Left,
+    };
+    let changed = match kind {
+        0..=2 => play.solid_pointer(&s.turn, kind, b, x, y),
+        3 => play.solid_key(&s.turn, button),
+        4 => play.solid_hover(&s.turn, (!x.is_nan() && !y.is_nan()).then_some((x, y))),
+        _ => false,
+    };
+    changed as u32
+}
+
 fn theme(dark: u32) -> &'static Theme {
     if dark != 0 { &Theme::DARK } else { &Theme::LIGHT }
 }
@@ -796,11 +918,42 @@ mod tests {
             )
         );
 
+        // A board that is the top of a body, shown as that solid from behind.
+        assert_eq!(efpc_solid(), 0, "a flat map is no solid");
+        let kind = "w=23,h=15,n=43,c=5,surface=round-holes";
+        let body = efpc_core::generate("map", kind, "abi").unwrap();
+        state().play = Some(Play::new("map", kind, "abi", &body).unwrap());
+        assert_eq!(efpc_solid(), 1);
+        efpc_solid_show(1);
+        efpc_solid_turn(std::f32::consts::PI, 0.0);
+        efpc_solid_shade(0, 0x123456);
+        let pixels = |dark| {
+            let at = efpc_solid_paint(0.0, 0.0, 10.0, 230, 150, dark, 1.0);
+            unsafe { std::slice::from_raw_parts(at, 230 * 150) }.to_vec()
+        };
+        let (light, dark) = (pixels(0), pixels(1));
+        assert!(light != dark && light.iter().all(|p| p >> 24 == 255));
+        assert!(efpc_solid_over(10.0, 0) > 0, "no letters");
+        assert_eq!((efpc_solid_at(3.0, 3.0), efpc_solid_at(-9.0, 3.0)), (1, 0));
+        let place = unsafe { std::slice::from_raw_parts(efpc_solid_place(2.0, 3.0), 2) }.to_vec();
+        assert!(place[0] > 15.0 && place[1] < 6.0, "from behind left is right: {place:?}");
+        let coloured = (0..23).any(|x| {
+            let down = efpc_solid_input(0, 0, x as f32 + 0.5, 3.5);
+            down | efpc_solid_input(2, 0, x as f32 + 0.5, 3.5) != 0 && efpc_flags() & 2 != 0
+        });
+        assert!(coloured && pixels(0) != light, "no click on the underside coloured a region");
+        assert_eq!((efpc_solid_input(3, 1, 0.0, 0.0), efpc_solid_input(9, 0, 0.0, 0.0)), (1, 0));
+        efpc_solid_show(0);
+
         *state() = State {
             play: None,
             canvas: Canvas::default(),
             painter: None,
             out: Vec::new(),
+            turn: Turn::default(),
+            shades: Vec::new(),
+            pixels: Vec::new(),
+            place: [0.0; 2],
             extent: [0.0; 4],
             cursor: [0.0; 4],
             mistake: [0.0; 8],
