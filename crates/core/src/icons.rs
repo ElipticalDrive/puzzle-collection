@@ -109,7 +109,7 @@ pub const RECIPES: &[Recipe] = &[
     board("ripple", NUMBERS, "w=5,h=5,k=5", "j", "").crop(2.0, 0.0, 3.0, 3.0),
     board("rowshift", MOVING, "w=3,h=3,moves=0", "a", "").crop(0.0, 0.0, 2.0, 2.0),
     board("samegame", MOVING, "w=5,h=5,c=3,soluble=on", "a", ""),
-    board("shikaku", DIVIDING, "w=4,h=4", "a", "solve").crop(1.0, 0.0, 2.0, 2.0),
+    board("shikaku", DIVIDING, "w=4,h=4,unique=off", "a", "solve").crop(1.0, 0.0, 2.0, 2.0),
     board("sidelengths", DIVIDING, "w=4,h=4,diff=easy", "da", "solve").crop(0.0, 1.0, 3.0, 3.0),
     board("skyscrapers", NUMBERS, "n=3,diff=easy", "b", "solve").crop(1.0, 0.0, 2.0, 2.0),
     board("slants", PATHS, "w=3,h=3,diff=easy", "l", "solve").crop(1.0, 1.0, 2.0, 2.0),
