@@ -31,12 +31,20 @@ const MAX_SIDE: usize = 2000;
 const PRUNE_LIMIT: usize = 1600;
 /// Above the limit: the share of white cells that keeps its number.
 const CLUE_PERCENT: usize = 40;
+/// Unique above the limit: the share of white cells numbered at the start.
+const START_PERCENT: usize = 15;
+/// Unique above the limit: no two numbers shown for one stuck state are nearer than this.
+const SPACING: usize = 6;
 const BLACK: u8 = 1;
 const DOT: u8 = 2;
 const NO_STROKE: u8 = 255;
 
-static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7)];
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7),
+    ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
+];
 
 impl Puzzle for Kurodoko {
     fn id(&self) -> &'static str {
@@ -54,21 +62,22 @@ impl Puzzle for Kurodoko {
          included, up to the nearest black cells; numbered cells cannot be blackened. Black cells must not touch \
          by a side and the white cells must form one connected region. Keys: the arrows move a frame, Enter clicks its cell, \
          X right-clicks it. Numbers turn green when right and red when \
-         they cannot be right any more. Up to 1600 cells the solution is unique and can be found by logic; \
-         above that numbers are sparser and any valid answer wins."
+         they cannot be right any more. With Unique solution on there is exactly one solution at every size, \
+         and it can be found by logic. With it off that holds up to 1600 cells; above that numbers are sparser \
+         and any valid answer wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5x5", "w=5,h=5"),
-            ("7x7", "w=7,h=7"),
-            ("9x9", "w=9,h=9"),
-            ("12x12", "w=12,h=12"),
-            ("20x15", "w=20,h=15"),
-            ("100x70", "w=100,h=70"),
-            ("600x400", "w=600,h=400"),
+            ("5x5", "w=5,h=5,unique=on"),
+            ("7x7", "w=7,h=7,unique=on"),
+            ("9x9", "w=9,h=9,unique=on"),
+            ("12x12", "w=12,h=12,unique=on"),
+            ("20x15", "w=20,h=15,unique=on"),
+            ("100x70", "w=100,h=70,unique=on"),
+            ("600x400", "w=600,h=400,unique=on"),
         ]
     }
 
@@ -79,6 +88,7 @@ impl Puzzle for Kurodoko {
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
         let n = w * h;
+        let unique = p.get("unique") == 1;
         for _ in 0..3000 {
             let sol = gen_blacks(w, h, rng);
             let mut num = view_lens(w, h, &sol);
@@ -96,6 +106,8 @@ impl Puzzle for Kurodoko {
                         num[i as usize] = keep;
                     }
                 }
+            } else if unique {
+                num = unique_clues(w, h, &sol, num, rng);
             } else {
                 for &i in &whites {
                     if rng.below(100) >= CLUE_PERCENT {
@@ -425,6 +437,215 @@ fn clue_pass(w: usize, h: usize, num: &[u16], list: &[u32], st: &mut [u8]) -> Op
     Some(changed)
 }
 
+// ---------------------------------------------------------------------------
+// Unique boards above the limit: the same deductions, queue driven, so that
+// numbers can be added where they stop and solving goes on from there.
+
+struct Local<'a> {
+    w: usize,
+    h: usize,
+    /// The number every white cell of the solution would show.
+    views: &'a [u16],
+    /// The longest view: no number is affected by a cell farther away.
+    reach: usize,
+    clue: Vec<bool>,
+    st: Vec<u8>,
+    unknown: usize,
+    queued: Vec<bool>,
+    queue: Vec<u32>,
+    cut: CutCells,
+}
+
+impl<'a> Local<'a> {
+    fn new(w: usize, h: usize, views: &'a [u16]) -> Self {
+        let n = w * h;
+        Local {
+            w,
+            h,
+            views,
+            reach: views.iter().copied().max().unwrap_or(0) as usize,
+            clue: vec![false; n],
+            st: vec![0; n],
+            unknown: n,
+            queued: vec![false; n],
+            queue: Vec::new(),
+            cut: CutCells::new(n),
+        }
+    }
+
+    fn show(&mut self, i: usize) {
+        self.clue[i] = true;
+        self.set(i, 2);
+        self.push(i);
+    }
+
+    fn push(&mut self, i: usize) {
+        if self.clue[i] && !self.queued[i] {
+            self.queued[i] = true;
+            self.queue.push(i as u32);
+        }
+    }
+
+    fn set(&mut self, i: usize, v: u8) {
+        if self.st[i] == 0 {
+            self.st[i] = v;
+            self.changed(i);
+        } else {
+            debug_assert_eq!(self.st[i], v, "a deduction against the solution");
+        }
+    }
+
+    /// Queues the numbers that see cell `i`, just decided; a black cell's neighbours are white.
+    fn changed(&mut self, i: usize) {
+        self.unknown -= 1;
+        self.push(i);
+        let (w, x, y) = (self.w, i % self.w, i / self.w);
+        let lim = [x, w - 1 - x, y, self.h - 1 - y];
+        let step: [isize; 4] = [-1, 1, -(w as isize), w as isize];
+        for d in 0..4 {
+            let mut p = i as isize;
+            for _ in 0..lim[d].min(self.reach) {
+                p += step[d];
+                crate::work::tick(1);
+                if self.st[p as usize] == BLACK {
+                    break;
+                }
+                self.push(p as usize);
+            }
+        }
+        if self.st[i] == BLACK {
+            for d in 0..4 {
+                if lim[d] > 0 {
+                    self.set((i as isize + step[d]) as usize, 2);
+                }
+            }
+        }
+    }
+
+    /// The reach bounds of one number, as in `clue_pass`.
+    fn look(&mut self, ci: usize) {
+        let w = self.w;
+        let need = self.views[ci] as usize - 1;
+        let (x, y) = (ci % w, ci / w);
+        let lim = [x, w - 1 - x, y, self.h - 1 - y];
+        let step: [isize; 4] = [-1, 1, -(w as isize), w as isize];
+        let (mut mn, mut mx) = ([0usize; 4], [0usize; 4]);
+        for d in 0..4 {
+            let (mut p, mut k, mut known) = (ci as isize, 0, true);
+            // Seeing further than `need` in one direction says nothing more.
+            while k < lim[d].min(need + 1) {
+                p += step[d];
+                crate::work::tick(1);
+                let v = self.st[p as usize];
+                if v == BLACK {
+                    break;
+                }
+                k += 1;
+                if known {
+                    if v == 2 {
+                        mn[d] = k;
+                    } else {
+                        known = false;
+                    }
+                }
+            }
+            mx[d] = k;
+        }
+        let (smin, smax): (usize, usize) = (mn.iter().sum(), mx.iter().sum());
+        for d in 0..4 {
+            let hi = mx[d].min((need + mn[d]).saturating_sub(smin));
+            let lo = mn[d].max(need.saturating_sub(smax - mx[d]));
+            let mut p = ci as isize;
+            for _ in 1..=lo {
+                p += step[d];
+                self.set(p as usize, 2);
+            }
+            if lo == hi && hi < mx[d] {
+                self.set((ci as isize + step[d] * (hi as isize + 1)) as usize, BLACK);
+            }
+        }
+    }
+
+    /// Deduces until nothing more follows.
+    fn run(&mut self) {
+        loop {
+            while let Some(c) = self.queue.pop() {
+                self.queued[c as usize] = false;
+                self.look(c as usize);
+            }
+            if self.unknown == 0 || !self.cut.pass(self.w, self.h, &mut self.st) {
+                return;
+            }
+            for k in 0..self.cut.found.len() {
+                let i = self.cut.found[k] as usize;
+                self.changed(i);
+            }
+        }
+    }
+
+    /// Shows numbers where the solver is stuck until the whole board follows.
+    /// It ends: with every white cell numbered every black cell follows.
+    fn finish(&mut self, rng: &mut Rng) {
+        let (w, h) = (self.w, self.h);
+        let mut taken = vec![0u32; w * h];
+        let mut round = 0;
+        self.run();
+        while self.unknown > 0 {
+            round += 1;
+            let mut stuck: Vec<u32> = (0..(w * h) as u32).filter(|&i| self.st[i as usize] == 0).collect();
+            rng.shuffle(&mut stuck);
+            let mut shown = false;
+            for &u in &stuck {
+                let u = u as usize;
+                if taken[u] == round || self.st[u] != 0 {
+                    continue;
+                }
+                // A white cell shows its own number, a black one a neighbour's.
+                let (x, y) = (u % w, u / w);
+                let cell = if self.views[u] > 0 {
+                    Some(u)
+                } else {
+                    let mut near = [
+                        (x > 0).then(|| u - 1),
+                        (x + 1 < w).then(|| u + 1),
+                        (y > 0).then(|| u - w),
+                        (y + 1 < h).then(|| u + w),
+                    ]
+                    .map(|v| v.filter(|&v| !self.clue[v]));
+                    rng.shuffle(&mut near);
+                    near.into_iter().flatten().next()
+                };
+                let Some(cell) = cell.filter(|&c| !self.clue[c]) else { continue };
+                self.show(cell);
+                shown = true;
+                for ty in y.saturating_sub(SPACING)..(y + SPACING + 1).min(h) {
+                    for tx in x.saturating_sub(SPACING)..(x + SPACING + 1).min(w) {
+                        taken[ty * w + tx] = round;
+                    }
+                }
+            }
+            if !shown {
+                let Some(c) = (0..w * h).find(|&c| self.views[c] > 0 && !self.clue[c]) else { return };
+                self.show(c);
+            }
+            self.run();
+        }
+    }
+}
+
+/// The numbers of a board above the limit that has no other solution.
+fn unique_clues(w: usize, h: usize, sol: &[u8], views: Vec<u16>, rng: &mut Rng) -> Vec<u16> {
+    let mut solver = Local::new(w, h, &views);
+    for (i, &v) in sol.iter().enumerate() {
+        if v != BLACK && rng.below(100) < START_PERCENT {
+            solver.show(i);
+        }
+    }
+    solver.finish(rng);
+    let clue = solver.clue;
+    (0..w * h).map(|i| if clue[i] { views[i] } else { 0 }).collect()
+}
+
 /// Cut cells of the graph of non-black cells: an unknown cell whose
 /// blackening would split the white cells into two parts must be white.
 struct CutCells {
@@ -437,6 +658,8 @@ struct CutCells {
     it: Vec<u8>,
     stack: Vec<u32>,
     tree: Vec<u32>,
+    /// The cells the last pass marked.
+    found: Vec<u32>,
 }
 
 impl CutCells {
@@ -451,6 +674,7 @@ impl CutCells {
             it: vec![0; n],
             stack: Vec::new(),
             tree: Vec::new(),
+            found: Vec::new(),
         }
     }
 
@@ -460,7 +684,9 @@ impl CutCells {
         self.disc.fill(0);
         let mut timer = 0u32;
         let mut changed = false;
+        self.found.clear();
         for r in 0..n {
+            crate::work::tick(1);
             if st[r] == BLACK || self.disc[r] != 0 {
                 continue;
             }
@@ -506,6 +732,7 @@ impl CutCells {
                 let u = u as usize;
                 if st[u] == 0 && self.parts[u] + (total > self.sep[u]) as u32 >= 2 {
                     st[u] = 2;
+                    self.found.push(u as u32);
                     changed = true;
                 }
             }
@@ -945,6 +1172,68 @@ mod tests {
                 let (w, h, _, num) = numbers(&desc);
                 assert_eq!(count_solutions(w, h, &num), 1, "{w}x{h} seed {seed}");
             }
+        }
+    }
+
+    #[test]
+    fn unique_small_boards_have_exactly_one_solution() {
+        for (w, h) in [(3, 3), (3, 10), (4, 7), (5, 5), (6, 5), (5, 6)] {
+            for seed in 0..25 {
+                // The setting as a player gets it.
+                let desc = make_desc(&format!("w={w},h={h},unique=on"), &format!("u{seed}"));
+                assert_eq!(count_solutions(w, h, &numbers(&desc).3), 1, "{w}x{h} seed {seed}");
+                // The maker of boards above the limit, at a size that can be counted.
+                let mut rng = Rng::new(seed);
+                let sol = gen_blacks(w, h, &mut rng);
+                let num = unique_clues(w, h, &sol, view_lens(w, h, &sol), &mut rng);
+                assert_eq!(count_solutions(w, h, &num), 1, "{w}x{h} queue solver, seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn unique_boards_above_the_limit_are_proved() {
+        for (w, h) in [(41, 40), (100, 70), (3, 600), (900, 3)] {
+            for seed in ["a", "b", "c"] {
+                let desc = make_desc(&format!("w={w},h={h},unique=on"), seed);
+                let (w, h, sol, num) = numbers(&desc);
+                assert_eq!(count_pairs(w, h, &sol), 0);
+                assert!(connected(w, h, &sol));
+                // The whole-board solver, which did not make the board.
+                let list: Vec<u32> = (0..(w * h) as u32).collect();
+                assert!(solve(w, h, &num, &list), "{w}x{h} seed {seed}");
+                let shown = num.iter().filter(|&&v| v > 0).count();
+                assert!(shown * 100 < 45 * sol.iter().filter(|&&v| v != BLACK).count(), "{w}x{h}: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn largest_unique_preset_generates_quickly() {
+        let (desc, done) = crate::work::counted(|| make_desc("w=600,h=400,unique=on", "big"));
+        assert!(numbers(&desc).3.iter().any(|&v| v > 0));
+        crate::work::within(done, 500, 600 * 400);
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, seed, before) in [
+            ("", "s1", 0x8DEA_C415u32),
+            ("w=5,h=5", "s2", 0x2A58_3363),
+            ("w=12,h=12", "s3", 0x430D_AC21),
+            ("w=40,h=40", "s4", 0xF5F0_A1FC),
+            ("w=41,h=40", "s5", 0xDD29_8207),
+            ("w=100,h=70", "s6", 0xF2EB_244F),
+            ("w=600,h=400", "s7", 0xA915_B1C6),
+        ] {
+            let hash = |params: &str| {
+                let d = make_desc(params, seed);
+                d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+            };
+            assert_eq!(hash(params), before, "{params}");
+            let off = if params.is_empty() { "unique=off".into() } else { format!("{params},unique=off") };
+            assert_eq!(hash(&off), before, "{off}");
         }
     }
 

@@ -88,7 +88,7 @@ pub const RECIPES: &[Recipe] = &[
     board("kakuro", NUMBERS, "w=4,h=4,diff=easy", "a", "solve").crop(1.0, 1.0, 2.0, 2.0),
     board("killer", NUMBERS, "bw=2,bh=2,diff=easy", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
     board("knightstour", PATHS, "w=5,h=5,closed=off,holes=0,given=start", "l", "solve").crop(0.0, 0.0, 2.0, 2.0),
-    board("kurodoko", SHADING, "w=4,h=4", "b", "solve").crop(1.0, 1.0, 2.0, 2.0),
+    board("kurodoko", SHADING, "w=4,h=4,unique=off", "b", "solve").crop(1.0, 1.0, 2.0, 2.0),
     board("lights", MOVING, "w=3,h=3", "a", ""),
     board("lits", SHADING, "w=5,h=5", "l", "solve"),
     board("longestrun", SHADING, "w=4,h=4,diff=easy", "k", "solve").crop(0.0, 0.0, 3.0, 3.0),
