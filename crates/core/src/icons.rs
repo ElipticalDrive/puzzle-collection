@@ -121,7 +121,7 @@ pub const RECIPES: &[Recipe] = &[
     board("sudoku", NUMBERS, "bw=3,bh=3,diff=easy", "e", "solve").crop(2.0, 2.0, 2.0, 2.0),
     board("suguru", NUMBERS, "w=4,h=4,k=5", "h", "click:0.5:0.5 4 click:0.5:1.5 1 click:2.5:1.5 5 click:0.5:2.5 3 click:2.5:0.5"),
     board("tapa", SHADING, "w=4,h=4,diff=easy", "h", "solve").crop(0.35, 0.35, 2.3, 2.3),
-    board("tents", FINDING, "w=4,h=4,diff=easy", "j", "solve").crop(0.0, 1.9, 2.0, 2.0),
+    board("tents", FINDING, "w=4,h=4,diff=easy,unique=off", "j", "solve").crop(0.0, 1.9, 2.0, 2.0),
     board("thermometers", SHADING, "w=4,h=4,bent=off,unique=off", "a", "solve").crop(2.9, 0.1, 2.0, 2.0),
     board("tracks", PATHS, "w=4,h=4,diff=easy", "b", "solve").crop(0.85, 0.95, 4.2, 4.2),
     board("tubesort", MOVING, "colours=3,cap=4,spare=1,rule=match", "c", ""),
