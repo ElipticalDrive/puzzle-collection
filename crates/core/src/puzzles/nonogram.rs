@@ -9,6 +9,13 @@
 //! unresolved cells of the picture are flipped and it is tried again, for a
 //! bounded number of rounds. Above the limit, or when the rounds run out,
 //! any grid that matches all clues wins.
+//!
+//! With `unique` on (up to [`UNIQUE_LIMIT`] cells) the line solver must
+//! finish from nothing, which proves the solution is the only one. [`mend`]
+//! flips cells the solver could not decide, preferring those beside decided
+//! ones, and goes on from the solver's state with the lines that changed. The
+//! flips are steered so that the share of filled cells and of like neighbours
+//! stay those of the picture. A picture that cannot be mended is replaced.
 
 use crate::game::cell_at;
 use crate::{
@@ -23,13 +30,30 @@ const MAX_SIDE: usize = 2000;
 const SOLVE_LIMIT: usize = 4_000;
 /// Rounds of "solve, flip unresolved cells" before giving up.
 const ROUNDS: usize = 400;
+/// Largest board (in cells) with a unique solution: beyond it mending rarely
+/// ends without changing the look of the picture.
+const UNIQUE_LIMIT: usize = 4_800;
+/// Longest side with a unique solution: looking again at a long line is dear,
+/// and a board 2000 by 2 takes many seconds.
+const UNIQUE_SIDE: usize = 1_000;
+/// Flips for each cell after which [`mend`] gives the picture up.
+const FLIPS: usize = 40;
+
+static UNIQUE: [&str; 2] = ["off", "on"];
+
+fn can_be_unique(w: usize, h: usize) -> bool {
+    w * h <= UNIQUE_LIMIT && w.max(h) <= UNIQUE_SIDE
+}
 
 const UNKNOWN: u8 = 0;
 const FILLED: u8 = 1;
 const EMPTY: u8 = 2;
 
-static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 10), ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 10)];
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 10),
+    ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 10),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
+];
 
 impl Puzzle for Nonogram {
     fn id(&self) -> &'static str {
@@ -45,8 +69,9 @@ impl Puzzle for Nonogram {
         "The numbers beside a row or above a column give the lengths of its runs of filled cells, in order. \
          Left-click or drag fills cells, right-click or drag marks them empty; clicking a cell already in that \
          state clears it, and a drag applies the state set by its first cell. Satisfied lines turn grey. \
-         Up to 4000 cells a puzzle can be solved by reasoning on single lines; above that, and when the \
-         generator gives up, several grids may match the clues and any of them wins. \
+         Any grid that matches all the numbers wins. With unique solution on there is exactly one, found by \
+         reasoning on one line at a time; it is offered up to 4800 cells (80 x 60) and 1000 a side. With it off, puzzles of up \
+         to 4000 cells are usually like that too, but several grids may match. \
          Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -58,13 +83,13 @@ impl Puzzle for Nonogram {
 
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5 x 5", "w=5,h=5"),
-            ("10 x 10", "w=10,h=10"),
-            ("15 x 15", "w=15,h=15"),
-            ("20 x 20", "w=20,h=20"),
-            ("30 x 25", "w=30,h=25"),
-            ("100 x 80", "w=100,h=80"),
-            ("500 x 400", "w=500,h=400"),
+            ("5 x 5", "w=5,h=5,unique=on"),
+            ("10 x 10", "w=10,h=10,unique=on"),
+            ("15 x 15", "w=15,h=15,unique=on"),
+            ("20 x 20", "w=20,h=20,unique=on"),
+            ("30 x 25", "w=30,h=25,unique=on"),
+            ("100 x 80", "w=100,h=80,unique=off"),
+            ("500 x 400", "w=500,h=400,unique=off"),
         ]
     }
 
@@ -72,8 +97,17 @@ impl Puzzle for Nonogram {
         true
     }
 
+    fn adjust(&self, p: &mut Params) {
+        if !can_be_unique(p.usize("w"), p.usize("h")) {
+            p.set("unique", 0);
+        }
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
+        if p.get("unique") == 1 && can_be_unique(w, h) {
+            return Ok(encode(w, h, &unique_picture(w, h, rng)));
+        }
         let mut sol = picture(w, h, rng);
         if w * h <= SOLVE_LIMIT {
             for round in 0..ROUNDS {
@@ -181,6 +215,12 @@ impl Clues {
             c.push_line((0..h).map(|y| sol[y * w + x]));
         }
         c
+    }
+
+    fn runs(cells: impl Iterator<Item = u8>) -> Vec<u32> {
+        let mut c = Clues { flat: Vec::new(), off: Vec::new() };
+        c.push_line(cells);
+        c.flat
     }
 
     fn push_line(&mut self, cells: impl Iterator<Item = u8>) {
@@ -302,33 +342,159 @@ impl LineSolver {
     }
 }
 
-/// Solve by single lines only; returns the cell states reached.
-fn solve(w: usize, h: usize, clues: &Clues) -> Vec<u8> {
-    let mut cur = vec![UNKNOWN; w * h];
-    let mut queued = vec![true; w + h];
-    let mut stack: Vec<u32> = (0..(w + h) as u32).rev().collect();
-    let mut ls = LineSolver::default();
-    let mut line: Vec<u8> = Vec::new();
-    while let Some(l) = stack.pop() {
-        let l = l as usize;
-        queued[l] = false;
-        let (len, base, step) = if l < h { (w, l * w, 1) } else { (h, l - h, w) };
-        line.clear();
-        line.extend((0..len).map(|t| cur[base + t * step]));
-        let before = line.clone();
-        ls.run(&mut line, clues.line(l));
-        for t in 0..len {
-            if line[t] != before[t] {
-                cur[base + t * step] = line[t];
-                let other = if l < h { h + t } else { t };
-                if !queued[other] {
-                    queued[other] = true;
-                    stack.push(other as u32);
+/// The line solver and what it knows so far.
+struct Solver {
+    w: usize,
+    h: usize,
+    cur: Vec<u8>,
+    /// Lines to look at again.
+    stack: Vec<u32>,
+    queued: Vec<bool>,
+    ls: LineSolver,
+    line: Vec<u8>,
+    before: Vec<u8>,
+}
+
+impl Solver {
+    /// Nothing known and every line to be looked at.
+    fn new(w: usize, h: usize) -> Solver {
+        Solver {
+            w,
+            h,
+            cur: vec![UNKNOWN; w * h],
+            stack: (0..(w + h) as u32).rev().collect(),
+            queued: vec![true; w + h],
+            ls: LineSolver::default(),
+            line: Vec::new(),
+            before: Vec::new(),
+        }
+    }
+
+    fn queue(&mut self, l: usize) {
+        if !self.queued[l] {
+            self.queued[l] = true;
+            self.stack.push(l as u32);
+        }
+    }
+
+    /// Look at the queued lines, and at those they touch, until none learns
+    /// anything more.
+    fn run<'a>(&mut self, clue: impl Fn(usize) -> &'a [u32]) {
+        let (w, h) = (self.w, self.h);
+        while let Some(l) = self.stack.pop() {
+            let l = l as usize;
+            self.queued[l] = false;
+            let (len, base, step) = if l < h { (w, l * w, 1) } else { (h, l - h, w) };
+            self.line.clear();
+            self.line.extend((0..len).map(|t| self.cur[base + t * step]));
+            self.before.clone_from(&self.line);
+            self.ls.run(&mut self.line, clue(l));
+            for t in 0..len {
+                if self.line[t] != self.before[t] {
+                    self.cur[base + t * step] = self.line[t];
+                    self.queue(if l < h { h + t } else { t });
                 }
             }
         }
     }
-    cur
+}
+
+/// Solve by single lines only; returns the cell states reached.
+fn solve(w: usize, h: usize, clues: &Clues) -> Vec<u8> {
+    let mut s = Solver::new(w, h);
+    s.run(|l| clues.line(l));
+    s.cur
+}
+
+/// The neighbours of cell `i` on a board of `w` columns and `n` cells.
+fn around(i: usize, w: usize, n: usize) -> impl Iterator<Item = usize> {
+    let x = i % w;
+    [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), i.checked_sub(w), (i + w < n).then(|| i + w)]
+        .into_iter()
+        .flatten()
+}
+
+/// Neighbours of cell `i`, and how many of them are like it.
+fn likeness(sol: &[u8], i: usize, w: usize) -> (i64, i64) {
+    around(i, w, sol.len()).fold((0, 0), |(all, same), j| (all + 1, same + (sol[j] == sol[i]) as i64))
+}
+
+/// A picture that the line solver finishes from nothing.
+fn unique_picture(w: usize, h: usize, rng: &mut Rng) -> Vec<u8> {
+    loop {
+        let mut sol = picture(w, h, rng);
+        if mend(w, h, &mut sol, rng) && sol.contains(&1) {
+            return sol;
+        }
+    }
+}
+
+/// Change `sol` until the line solver finishes it from nothing; false if that
+/// takes too many flips. Cells are only flipped while undecided. What the
+/// solver decided earlier may rest on a clue that changed since, so at the end
+/// it starts again from nothing, until one such run needs no flip.
+fn mend(w: usize, h: usize, sol: &mut [u8], rng: &mut Rng) -> bool {
+    let n = w * h;
+    let filled_wanted = sol.iter().filter(|&&c| c == 1).count();
+    // Over all cells: neighbours like the cell.
+    let like_wanted: i64 = (0..n).map(|i| likeness(sol, i, w).1).sum::<i64>() / 2;
+    let (mut filled, mut like) = (filled_wanted, like_wanted);
+    let mut flips = 0;
+    let mut open: Vec<u32> = Vec::new();
+    loop {
+        let of = Clues::of(sol, w, h);
+        let mut clues: Vec<Vec<u32>> = (0..w + h).map(|l| of.line(l).to_vec()).collect();
+        let mut s = Solver::new(w, h);
+        let mut proved = true;
+        loop {
+            s.run(|l| &clues[l]);
+            open.clear();
+            open.extend((0..n as u32).filter(|&i| s.cur[i as usize] == UNKNOWN));
+            crate::work::tick(n);
+            if open.is_empty() {
+                break;
+            }
+            proved = false;
+            if flips > FLIPS * n {
+                return false;
+            }
+            for _ in 0..(open.len() / 64).max(1) {
+                // The best of a few undecided cells: beside a decided one
+                // first, then towards the picture's two shares.
+                let mut best = (i64::MIN, 0);
+                for _ in 0..12 {
+                    let i = open[rng.below(open.len())] as usize;
+                    let (all, same) = likeness(sol, i, w);
+                    let gain = all - 2 * same;
+                    let edge = all < 4 || around(i, w, n).any(|j| s.cur[j] != UNKNOWN);
+                    let score = 100 * edge as i64
+                        + 2 * if like > like_wanted { -gain } else { gain }
+                        + 3 * (sol[i] == (filled > filled_wanted) as u8) as i64;
+                    if score > best.0 {
+                        best = (score, i);
+                    }
+                }
+                let i = best.1;
+                let (all, same) = likeness(sol, i, w);
+                like += all - 2 * same;
+                if sol[i] == 1 {
+                    filled -= 1;
+                } else {
+                    filled += 1;
+                }
+                sol[i] ^= 1;
+                flips += 1;
+                let (x, y) = (i % w, i / w);
+                clues[y] = Clues::runs((0..w).map(|x| sol[y * w + x]));
+                clues[h + x] = Clues::runs((0..h).map(|y| sol[y * w + x]));
+                s.queue(y);
+                s.queue(h + x);
+            }
+        }
+        if proved {
+            return true;
+        }
+    }
 }
 
 struct NonoGame {
@@ -791,6 +957,102 @@ mod tests {
         assert!(game.undo());
         assert!(game.solve());
         assert!(game.solved());
+    }
+
+    /// Grids matching the clues, counted up to 2: every picture row by row.
+    fn count(w: usize, h: usize, sol: &[u8]) -> usize {
+        fn runs(cells: impl Iterator<Item = bool>) -> Vec<usize> {
+            let all: Vec<bool> = cells.collect();
+            all.split(|&f| !f).map(|r| r.len()).filter(|&n| n > 0).collect()
+        }
+        let rows: Vec<_> = (0..h).map(|y| runs((0..w).map(|x| sol[y * w + x] == 1))).collect();
+        let cols: Vec<_> = (0..w).map(|x| runs((0..h).map(|y| sol[y * w + x] == 1))).collect();
+        let fitting: Vec<Vec<u32>> = rows
+            .iter()
+            .map(|c| (0..1u32 << w).filter(|m| runs((0..w).map(|x| m >> x & 1 == 1)) == *c).collect())
+            .collect();
+        fn go(fitting: &[Vec<u32>], cols: &[Vec<usize>], grid: &mut Vec<u32>, found: &mut usize) {
+            if grid.len() == fitting.len() {
+                let ok = (0..cols.len()).all(|x| runs(grid.iter().map(|m| m >> x & 1 == 1)) == cols[x]);
+                *found += ok as usize;
+                return;
+            }
+            for &m in &fitting[grid.len()] {
+                if *found < 2 {
+                    grid.push(m);
+                    go(fitting, cols, grid, found);
+                    grid.pop();
+                }
+            }
+        }
+        let mut found = 0;
+        go(&fitting, &cols, &mut Vec::new(), &mut found);
+        found
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        // The count does find a second solution where there is one.
+        assert_eq!(count(2, 2, &[1, 0, 0, 1]), 2);
+        for (w, h) in [(2, 2), (3, 2), (4, 4), (5, 5), (6, 5), (2, 12), (12, 2)] {
+            for seed in 0..25 {
+                let params = format!("w={w},h={h},unique=on");
+                let (_, _, sol) = decode(&generate("nonogram", &params, &format!("u{seed}")).unwrap());
+                assert!(sol.contains(&1), "{params} seed {seed}");
+                assert_eq!(count(w, h, &sol), 1, "{params} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_unique_boards_are_proved_and_look_alike() {
+        // The share of filled cells and of neighbours that are alike.
+        let shares = |w: usize, sol: &[u8]| {
+            let (all, same) = (0..sol.len()).map(|i| likeness(sol, i, w)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            (sol.iter().filter(|&&c| c == 1).count() as f64 / sol.len() as f64, same as f64 / all as f64)
+        };
+        for (w, h) in [(50, 40), (80, 60), (60, 80), (480, 10), (10, 480), (1000, 4), (4, 1000)] {
+            let params = format!("w={w},h={h},unique=on");
+            let (desc, done) = crate::work::counted(|| generate("nonogram", &params, "large").unwrap());
+            let (_, _, sol) = decode(&desc);
+            let state = solve(w, h, &Clues::of(&sol, w, h));
+            assert!((0..w * h).all(|i| state[i] == if sol[i] == 1 { FILLED } else { EMPTY }), "{params}");
+            let (filled, same) = shares(w, &sol);
+            let (_, _, off) = decode(&generate("nonogram", &format!("w={w},h={h}"), "large").unwrap());
+            println!("{params}: {done} work, filled {filled:.3}, alike {same:.3} (off {:?})", shares(w, &off));
+            assert!((0.4..0.6).contains(&filled), "{params}: {filled}");
+            assert!(same < 0.8, "{params}: {same}");
+        }
+    }
+
+    #[test]
+    fn unique_is_switched_off_above_its_cap() {
+        let norm = |p: &str| crate::normalize("nonogram", p).unwrap();
+        assert_eq!(norm("w=80,h=60,unique=on"), "w=80,h=60,unique=on");
+        assert_eq!(norm("w=81,h=60,unique=on"), "w=81,h=60,unique=off");
+        assert_eq!(norm("w=1000,h=4,unique=on"), "w=1000,h=4,unique=on");
+        assert_eq!(norm("w=1001,h=4,unique=on"), "w=1001,h=4,unique=off");
+    }
+
+    #[test]
+    fn boards_with_unique_off_are_unchanged() {
+        for (params, seed, before) in [
+            ("w=2,h=2", "a", 0xeaa6d61875e4f6c5u64),
+            ("w=5,h=5", "b", 0x70165ed32ac3fa8b),
+            ("w=10,h=10", "c", 0xeac44bbfdb26f63c),
+            ("w=30,h=25", "a", 0x074811ac0b61e927),
+            ("w=80,h=50", "a", 0xa537a39da81f2430),
+            ("w=80,h=50", "c", 0x3bc8e243501200f1),
+            ("w=81,h=50", "b", 0x6970c3b5db1b40db),
+            ("w=100,h=80", "c", 0xd057d491088a5763),
+            ("w=500,h=400", "a", 0x2666121c5f129633),
+        ] {
+            for p in [params.to_string(), format!("{params},unique=off")] {
+                let desc = generate("nonogram", &p, seed).unwrap();
+                let hash = desc.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+                assert_eq!(hash, before, "{p} {seed}");
+            }
+        }
     }
 
     #[test]

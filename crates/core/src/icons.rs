@@ -98,7 +98,7 @@ pub const RECIPES: &[Recipe] = &[
     board("mines", FINDING, "w=4,h=4,mines=20", "h", "solve").crop(0.0, 0.0, 2.0, 2.0),
     board("mosaic", SHADING, "w=4,h=4,diff=easy,unique=off", "a", "solve").crop(1.0, 1.0, 2.0, 2.0),
     board("nearestcorner", PATHS, "w=5,h=5,diff=easy", "d", "solve").crop(0.0, 0.0, 3.0, 3.0),
-    board("nonogram", SHADING, "w=4,h=4", "a", "solve").crop(1.95, 0.1, 2.0, 2.0),
+    board("nonogram", SHADING, "w=4,h=4,unique=off", "a", "solve").crop(1.95, 0.1, 2.0, 2.0),
     board("norinori", SHADING, "w=5,h=5", "a", "solve"),
     board("numberlink", PATHS, "w=5,h=5,fill=on", "a", "solve").crop(3.0, 0.0, 2.0, 2.0),
     board("numberpath", PATHS, "w=4,h=4,mode=king,unique=off", "a", "solve").crop(0.0, 0.0, 2.0, 2.0),
