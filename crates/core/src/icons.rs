@@ -116,7 +116,7 @@ pub const RECIPES: &[Recipe] = &[
     board("slidepipes", MOVING, "w=3,h=3,wrap=off,moves=0", "f", "").crop(0.4, 0.4, 4.2, 4.2),
     board("sliding", MOVING, "w=3,h=3", "a", "").crop(1.0, 0.0, 2.0, 2.0),
     board("slidingblocks", MOVING, "w=5,h=5,style=lanes,moves=6", "a", ""),
-    board("slither", PATHS, "w=4,h=4", "c", "solve").crop(0.0, 2.0, 2.0, 2.0),
+    board("slither", PATHS, "w=4,h=4,unique=off", "c", "solve").crop(0.0, 2.0, 2.0, 2.0),
     board("starbattle", FINDING, "n=5,k=1", "a", "solve"),
     board("sudoku", NUMBERS, "bw=3,bh=3,diff=easy", "e", "solve").crop(2.0, 2.0, 2.0, 2.0),
     board("suguru", NUMBERS, "w=4,h=4,k=5", "h", "click:0.5:0.5 4 click:0.5:1.5 1 click:2.5:1.5 5 click:0.5:2.5 3 click:2.5:0.5"),

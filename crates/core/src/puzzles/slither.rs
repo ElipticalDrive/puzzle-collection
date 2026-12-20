@@ -19,6 +19,11 @@
 //! a board has exactly one solution. Larger boards show every number and any
 //! single loop meeting them wins.
 //!
+//! With `unique` on every board is proved. Up to [`PRUNE_LIMIT`] cells it is
+//! made as above, growing again for as long as it takes. Larger boards start
+//! with no number; [`reveal`] shows one wherever the solver, going on from
+//! where it is, still has an open edge (0s first, then 3s, 1s and 2s).
+//!
 //! Play keeps counters (unmet numbers, vertices of degree 1, 3 or 4, lines)
 //! and walks the loop only when no vertex is bad and the lines changed.
 //!
@@ -55,8 +60,12 @@ const VERTEX_HIT: f32 = 0.3;
 const DETAIL_SCALE: f32 = 5.0;
 const LINE_WIDTH: f32 = 0.11;
 
-static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7)];
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("w", "Width", 2, MAX_SIDE as i64, 7),
+    ParamSpec::int("h", "Height", 2, MAX_SIDE as i64, 7),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
+];
 
 impl Puzzle for Slither {
     fn id(&self) -> &'static str {
@@ -70,9 +79,10 @@ impl Puzzle for Slither {
     }
     fn help(&self) -> &'static str {
         "Click an edge between two dots to draw a line, again to remove it; right-click to mark it with a cross \
-         (no line). Drag from dot to dot to draw several. The loop may not cross or branch. Up to 2500 cells \
-         there is exactly one loop and it can be found by reasoning alone; larger boards show every number \
-         and any single loop that meets them all wins. \
+         (no line). Drag from dot to dot to draw several. The loop may not cross or branch. Any single loop \
+         that meets every number wins. With unique solution on there is exactly one, at any size, and it \
+         can be found by reasoning alone. With it off that holds for boards of up to 2500 cells (but for \
+         a rare board that could not be proved); larger boards show every number and may have several. \
          Keys: the arrows move a frame; W, A, S and D draw or remove the line on that side of its cell, Enter \
          does as D and X as S. Crosses and drags need the pointer."
     }
@@ -81,13 +91,13 @@ impl Puzzle for Slither {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5x5", "w=5,h=5"),
-            ("7x7", "w=7,h=7"),
-            ("10x10", "w=10,h=10"),
-            ("15x15", "w=15,h=15"),
-            ("30x20", "w=30,h=20"),
-            ("100x70", "w=100,h=70"),
-            ("700x500", "w=700,h=500"),
+            ("5x5", "w=5,h=5,unique=on"),
+            ("7x7", "w=7,h=7,unique=on"),
+            ("10x10", "w=10,h=10,unique=on"),
+            ("15x15", "w=15,h=15,unique=on"),
+            ("30x20", "w=30,h=20,unique=on"),
+            ("100x70", "w=100,h=70,unique=on"),
+            ("700x500", "w=700,h=500,unique=on"),
         ]
     }
 
@@ -98,12 +108,22 @@ impl Puzzle for Slither {
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let g = G { w: p.usize("w"), h: p.usize("h") };
         let n = g.w * g.h;
+        let unique = p.get("unique") == 1;
         let mut inside = grow(&g, rng);
         let mut shown = vec![true; n];
-        if n <= PRUNE_LIMIT {
+        if unique && n > PRUNE_LIMIT {
+            // With all numbers shown the solver has finished every loop tried;
+            // one it cannot finish is grown again.
+            shown = loop {
+                if let Some(shown) = reveal(&g, &numbers(&g, &inside), rng) {
+                    break shown;
+                }
+                inside = grow(&g, rng);
+            };
+        } else if n <= PRUNE_LIMIT {
             let mut clue = numbers(&g, &inside);
             let mut tries = 1;
-            while !solves(&g, &clue) && tries < ATTEMPTS {
+            while !solves(&g, &clue) && (unique || tries < ATTEMPTS) {
                 inside = grow(&g, rng);
                 clue = numbers(&g, &inside);
                 tries += 1;
@@ -357,11 +377,35 @@ fn solves(g: &G, clue: &[u8]) -> bool {
     s.unknown == 0
 }
 
+/// Which numbers of `full` to show so that the solver finishes: none at first,
+/// then, in random order with the most telling first, each cell that still has
+/// an open edge when its turn comes. `None` if all of them would not do.
+fn reveal(g: &G, full: &[u8], rng: &mut Rng) -> Option<Vec<bool>> {
+    let mut order: Vec<u32> = (0..g.cells() as u32).collect();
+    rng.shuffle(&mut order);
+    // 0, 3, 1, 2.
+    order.sort_by_key(|&c| [0, 2, 3, 1, 0][full[c as usize] as usize]);
+    let mut s = Solver::new(*g, &vec![NONE; g.cells()]);
+    s.run();
+    let mut shown = vec![false; g.cells()];
+    for c in order.into_iter().map(|c| c as usize) {
+        if g.cell_edges(c).iter().any(|&e| s.e[e] == UNK) {
+            shown[c] = true;
+            s.reveal(c, full[c]);
+            s.drain();
+        }
+    }
+    // Every cell with an open edge now shows its number; what is left to find
+    // are loops that would close early.
+    s.run();
+    (s.unknown == 0).then_some(shown)
+}
+
 /// Deduction by the rules a player uses; every step is sound, so finishing
 /// proves the solution unique.
-struct Solver<'a> {
+struct Solver {
     g: G,
-    clue: &'a [u8],
+    clue: Vec<u8>,
     e: Vec<u8>,
     /// Lines around each cell, and at each vertex.
     cnt: Vec<u8>,
@@ -378,12 +422,12 @@ struct Solver<'a> {
     queued: Vec<bool>,
 }
 
-impl<'a> Solver<'a> {
-    fn new(g: G, clue: &'a [u8]) -> Self {
+impl Solver {
+    fn new(g: G, clue: &[u8]) -> Self {
         let (nc, nv) = (g.cells(), g.verts());
         let mut s = Solver {
             g,
-            clue,
+            clue: clue.to_vec(),
             e: vec![UNK; g.edges()],
             cnt: vec![0; nc],
             deg: vec![0; nv],
@@ -457,18 +501,34 @@ impl<'a> Solver<'a> {
         }
     }
 
+    /// Show one more number; what has been deduced stays true.
+    fn reveal(&mut self, c: usize, k: u8) {
+        self.clue[c] = k;
+        self.cnt[c] = self.g.cell_edges(c).iter().filter(|&&e| self.e[e] == LINE).count() as u8;
+        self.unmet += (self.cnt[c] != k) as usize;
+        self.push(c);
+        for v in self.g.cell_verts(c) {
+            self.push_vert(v);
+        }
+    }
+
+    /// Follow up everything queued.
+    fn drain(&mut self) {
+        while let Some(item) = self.queue.pop() {
+            let item = item as usize;
+            self.queued[item] = false;
+            if item < self.g.cells() {
+                self.cell(item);
+            } else {
+                self.vertex(item - self.g.cells());
+            }
+        }
+    }
+
     fn run(&mut self) {
         let mut scanned = usize::MAX;
         loop {
-            while let Some(item) = self.queue.pop() {
-                let item = item as usize;
-                self.queued[item] = false;
-                if item < self.g.cells() {
-                    self.cell(item);
-                } else {
-                    self.vertex(item - self.g.cells());
-                }
-            }
+            self.drain();
             if self.unknown == 0 || self.unknown == scanned {
                 return;
             }
@@ -1073,6 +1133,95 @@ mod tests {
                 }
                 assert_eq!(found, 1, "{w}x{h} seed {seed}");
             }
+        }
+    }
+
+    /// Loops meeting `clue`, up to 2, by trying each cell inside and outside in
+    /// turn; a number is checked once the cell below its own is set.
+    fn count_loops(g: &G, clue: &[u8], inside: &mut Vec<bool>, c: usize) -> usize {
+        if c == g.cells() {
+            let fits = numbers(g, inside).iter().zip(clue).all(|(&k, &want)| want == NONE || k == want);
+            return (fits && single_loop(g, inside)) as usize;
+        }
+        let mut found = 0;
+        for b in [false, true] {
+            inside[c] = b;
+            // The cell above has all its neighbours now.
+            let fits = c.checked_sub(g.w).is_none_or(|d| {
+                let (x, y) = (d % g.w, d / g.w);
+                let side = |ok: bool, i: usize| ok && inside[i];
+                let around = [
+                    side(x > 0, d.wrapping_sub(1)),
+                    side(x + 1 < g.w, d + 1),
+                    side(y > 0, d.wrapping_sub(g.w)),
+                    side(true, c),
+                ];
+                clue[d] == NONE || around.iter().filter(|&&a| a != inside[d]).count() == clue[d] as usize
+            });
+            if fits {
+                found += count_loops(g, clue, inside, c + 1);
+            }
+            if found > 1 {
+                break;
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        for (w, h) in [(2, 2), (2, 3), (3, 3), (4, 4), (5, 5), (6, 5), (5, 6), (2, 14), (14, 2), (3, 9)] {
+            for seed in 0..12 {
+                let desc = generate("slither", &format!("w={w},h={h},unique=on"), &format!("u{seed}")).unwrap();
+                let (g, _, clue) = decode(&desc);
+                assert_eq!(count_loops(&g, &clue, &mut vec![false; w * h], 0), 1, "{w}x{h} seed {seed}");
+            }
+        }
+        // The counter does find a second loop.
+        assert!(count_loops(&G { w: 3, h: 3 }, &[NONE; 9], &mut vec![false; 9], 0) > 1);
+    }
+
+    /// Above [`PRUNE_LIMIT`], where the numbers are revealed: the whole-board
+    /// solver, from scratch, finishes and finds the loop.
+    #[test]
+    fn large_unique_boards_are_proved() {
+        for (w, h) in [(51, 50), (100, 70), (2, 1300), (1300, 2), (3, 900), (200, 150)] {
+            for seed in 0..3 {
+                let desc = generate("slither", &format!("w={w},h={h},unique=on"), &format!("l{seed}")).unwrap();
+                let (g, inside, clue) = decode(&desc);
+                assert!(single_loop(&g, &inside), "{w}x{h} seed {seed}");
+                let mut s = Solver::new(g, &clue);
+                s.run();
+                assert_eq!(s.unknown, 0, "{w}x{h} seed {seed}");
+                assert!((0..g.edges()).all(|e| (s.e[e] == LINE) == g.boundary(&inside, e)), "{w}x{h}");
+                let shown = clue.iter().filter(|&&k| k != NONE).count();
+                println!("{w}x{h}: {}% of numbers shown", shown * 100 / (w * h));
+                // A strip has little room to say anything twice.
+                assert!(shown * 10 < w * h * if w.min(h) > 3 { 6 } else { 8 }, "{w}x{h}: {shown} numbers shown");
+            }
+        }
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, seed, before) in [
+            ("", "s1", 0x6E549300),
+            ("w=2,h=2", "s2", 0xB7AF88A4),
+            ("w=3,h=9", "s3", 0xB96315CB),
+            ("w=15,h=15", "s4", 0x8C240B78),
+            ("w=30,h=20", "s5", 0x86D467FD),
+            ("w=50,h=50", "s6", 0xDE8E324A),
+            ("w=51,h=50", "s7", 0x48AF1B81),
+            ("w=100,h=70", "s8", 0xEC1E06EF),
+            ("w=300,h=200", "s9", 0x5642927B),
+        ] {
+            let hash = |params: &str| {
+                let d = generate("slither", params, seed).unwrap();
+                d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+            };
+            assert_eq!(hash(params), before, "{params}");
+            assert_eq!(hash(&format!("{params},unique=off")), before, "{params}");
         }
     }
 
