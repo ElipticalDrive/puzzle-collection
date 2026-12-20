@@ -10,6 +10,12 @@
 //! retried. After [`MAX_FLIPS`] flips whole open lines are shaded or cleared
 //! instead; such a line is forced by its sum alone, so this ends. Larger
 //! boards are left as drawn and any picture with the right sums wins.
+//!
+//! With `unique` on, larger boards come from [`peel`] instead: rows and
+//! columns are taken away in a random order, and what is left of each line
+//! when it goes is shaded (or left clear) but for a few light cells whose sum
+//! no other cells make. Line reasoning in that order solves it, which the
+//! generator checks with [`Solver::solves_in_order`].
 
 use crate::cursor::{Cursor, Keyed};
 use crate::game::cell_at;
@@ -32,9 +38,14 @@ const UNKNOWN: u8 = 0;
 const SHADED: u8 = 1;
 const CLEAR: u8 = 2;
 
-static SPEC: [ParamSpec; 2] = [
+/// The largest sum of the cells of a peeled line that differ from the rest.
+const ODD_SUM: usize = 127;
+
+static UNIQUE: [&str; 2] = ["off", "on"];
+static SPEC: [ParamSpec; 3] = [
     ParamSpec::int("w", "Width", MIN_SIDE as i64, MAX_SIDE as i64, 5),
     ParamSpec::int("h", "Height", MIN_SIDE as i64, MAX_SIDE as i64, 5),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 impl Puzzle for Kakurasu {
@@ -51,8 +62,10 @@ impl Puzzle for Kakurasu {
         "Columns are worth 1, 2, 3, ... from the left and rows 1, 2, 3, ... from the top. The values of the \
          shaded columns in a row must add up to the number at its right; the values of the shaded rows in a \
          column to the number below it. Click to shade or clear a cell, right-click to cross out a cell that \
-         is surely clear; drag to repeat. Boards of up to 169 cells have exactly one solution; on larger ones \
-         any shading with the right sums wins. Keys: the arrows move a frame, Enter clicks its cell, X \
+         is surely clear; drag to repeat. Boards of up to 169 cells have exactly one solution. With unique \
+         solution on every size has exactly one, which can be reasoned out line by line; larger boards then \
+         look woven, as long runs of a line are shaded or clear alike. With it off, any shading with the \
+         right sums wins on boards of more than 169 cells. Keys: the arrows move a frame, Enter clicks its cell, X \
          right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -60,14 +73,14 @@ impl Puzzle for Kakurasu {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("4×4", "w=4,h=4"),
-            ("5×5", "w=5,h=5"),
-            ("6×6", "w=6,h=6"),
-            ("8×8", "w=8,h=8"),
-            ("10×10", "w=10,h=10"),
-            ("20×15", "w=20,h=15"),
-            ("100×70", "w=100,h=70"),
-            ("400×300", "w=400,h=300"),
+            ("4×4", "w=4,h=4,unique=on"),
+            ("5×5", "w=5,h=5,unique=on"),
+            ("6×6", "w=6,h=6,unique=on"),
+            ("8×8", "w=8,h=8,unique=on"),
+            ("10×10", "w=10,h=10,unique=on"),
+            ("20×15", "w=20,h=15,unique=on"),
+            ("100×70", "w=100,h=70,unique=on"),
+            ("400×300", "w=400,h=300,unique=on"),
         ]
     }
 
@@ -77,10 +90,15 @@ impl Puzzle for Kakurasu {
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let mut pic = picture(w, h, rng);
-        if w * h <= PROVEN_CELLS {
-            make_unique(w, h, &mut pic, rng);
-        }
+        let pic = if p.get("unique") == 1 && w * h > PROVEN_CELLS {
+            unique_by_peeling(w, h, rng)
+        } else {
+            let mut pic = picture(w, h, rng);
+            if w * h <= PROVEN_CELLS {
+                make_unique(w, h, &mut pic, rng);
+            }
+            pic
+        };
         Ok(encode(w, h, &pic))
     }
 
@@ -152,6 +170,73 @@ fn make_unique(w: usize, h: usize, pic: &mut [bool], rng: &mut Rng) {
             pic[y * w..(y + 1) * w].fill(on);
         }
     }
+}
+
+/// A picture that line reasoning solves, so it has no other. The check
+/// cannot fail; a picture that is blank or did fail it is never handed out.
+fn unique_by_peeling(w: usize, h: usize, rng: &mut Rng) -> Vec<bool> {
+    let mut solver = Solver::new(w, h);
+    loop {
+        let (pic, order) = peel(w, h, rng);
+        if pic.contains(&true) && solver.solves_in_order(&pic, &order) {
+            return pic;
+        }
+    }
+}
+
+/// A picture and the order of lines in which line reasoning solves it.
+fn peel(w: usize, h: usize, rng: &mut Rng) -> (Vec<bool>, Vec<usize>) {
+    let mut pic = vec![false; w * h];
+    let mut order = Vec::new();
+    // The lines not yet taken away, rows first as in `Solver`.
+    let mut open = vec![true; h + w];
+    let (mut rows, mut cols) = (h, w);
+    while rows > 0 && cols > 0 {
+        let is_row = rng.below(rows + cols) < rows;
+        let (first, len, left) = if is_row { (0, h, &mut rows) } else { (h, w, &mut cols) };
+        let pick = rng.below(*left);
+        let line = (first..first + len).filter(|&l| open[l]).nth(pick).expect("a line is left");
+        *left -= 1;
+        open[line] = false;
+        order.push(line);
+        // The positions of the line's cells that are still open.
+        let cross: Vec<usize> =
+            if is_row { (0..w).filter(|&x| open[h + x]).collect() } else { (0..h).filter(|&y| open[y]).collect() };
+        let at = |k: usize| if is_row { line * w + k } else { k * w + line - h };
+        let shade = rng.below(2) == 0;
+        for &k in &cross {
+            pic[at(k)] = shade;
+        }
+        for k in odd_cells(&cross, rng) {
+            pic[at(k)] = !shade;
+        }
+    }
+    (pic, order)
+}
+
+/// Some of the lightest of the positions `open` (ascending, each worth one
+/// more than itself) such that no other positions in `open` have their sum.
+fn odd_cells(open: &[usize], rng: &mut Rng) -> Vec<usize> {
+    let light = &open[..open.len().min(6)];
+    for _ in 0..4 {
+        let mask = rng.below(1 << light.len());
+        let some: Vec<usize> = (0..light.len()).filter(|&j| mask >> j & 1 != 0).map(|j| light[j]).collect();
+        let sum: usize = some.iter().map(|&k| k + 1).sum();
+        if sum > ODD_SUM {
+            continue;
+        }
+        // Bit `s`: some subset sums to `s`; in `twice`, more than one does.
+        let (mut once, mut twice) = (1u128, 0u128);
+        for &k in open.iter().take_while(|&&k| k < sum) {
+            let v = k + 1;
+            twice |= twice << v | (once & once << v);
+            once |= once << v;
+        }
+        if twice >> sum & 1 == 0 {
+            return some;
+        }
+    }
+    Vec::new()
 }
 
 enum Proof {
@@ -255,7 +340,10 @@ impl Solver {
         if rest < 0 || rest > free {
             return false;
         }
-        let (rest, m) = (rest as usize, self.open.len());
+        // Look for the shaded cells or for the clear ones, whichever have the
+        // smaller sum: the answer is the same and the bitsets are shorter.
+        let flip = rest > free - rest;
+        let (rest, m) = (rest.min(free - rest) as usize, self.open.len());
         let n = rest / 64 + 1;
         // prefix[k]: sums reachable with the first k open cells.
         self.prefix.clear();
@@ -290,10 +378,11 @@ impl Solver {
             let after = &self.back[(k + 1) * n..(k + 2) * n];
             let clear = (0..n).any(|j| before[j] & after[j] != 0);
             let shade = (0..n).any(|j| shifted_up(before, j, v) & after[j] != 0);
+            let (taken, left) = if flip { (CLEAR, SHADED) } else { (SHADED, CLEAR) };
             match (shade, clear) {
                 (true, true) => {}
-                (true, false) => self.set(i, SHADED),
-                (false, true) => self.set(i, CLEAR),
+                (true, false) => self.set(i, taken),
+                (false, true) => self.set(i, left),
                 (false, false) => return false,
             }
         }
@@ -337,6 +426,20 @@ impl Solver {
         for i in self.trail.drain(mark..) {
             self.cells[i] = UNKNOWN;
         }
+    }
+
+    /// Does line reasoning, one line at a time as listed, decide every cell
+    /// as `pic` has it? Then no other picture has its sums.
+    fn solves_in_order(&mut self, pic: &[bool], order: &[usize]) -> bool {
+        self.target = sums(self.w, self.h, |i| pic[i]);
+        self.cells.fill(UNKNOWN);
+        self.trail.clear();
+        for &line in order {
+            if !self.line(line) {
+                return false;
+            }
+        }
+        self.cells.iter().zip(pic).all(|(&c, &on)| c == if on { SHADED } else { CLEAR })
     }
 
     /// Is `pic` the only picture with its sums? Depth-first search that tries
@@ -667,6 +770,30 @@ mod tests {
         (0u32..1 << (w * h)).filter(|&m| sums(w, h, |i| m >> i & 1 != 0) == target).count()
     }
 
+    /// The same count row by row, over the patterns each row's sum allows.
+    fn count_by_rows(w: usize, h: usize, target: &[u32]) -> usize {
+        fn go(rows: &[Vec<u32>], y: usize, left: &mut [i64]) -> usize {
+            if y == rows.len() {
+                return left.iter().all(|&l| l == 0) as usize;
+            }
+            let mut n = 0;
+            for &m in &rows[y] {
+                let value = y as i64 + 1;
+                if left.iter().enumerate().all(|(x, &l)| m >> x & 1 == 0 || l >= value) {
+                    left.iter_mut().enumerate().for_each(|(x, l)| *l -= value * (m >> x & 1) as i64);
+                    n += go(rows, y + 1, left);
+                    left.iter_mut().enumerate().for_each(|(x, l)| *l += value * (m >> x & 1) as i64);
+                }
+            }
+            n
+        }
+        let rows: Vec<Vec<u32>> = (0..h)
+            .map(|y| (0u32..1 << w).filter(|&m| sums(w, 1, |x| m >> x & 1 != 0)[0] == target[y]).collect())
+            .collect();
+        let mut left: Vec<i64> = target[h..].iter().map(|&t| t.into()).collect();
+        go(&rows, 0, &mut left)
+    }
+
     fn click(game: &mut dyn Game, w: usize, i: usize, button: Button) {
         let (x, y) = ((i % w) as f32 + 1.5, (i / w) as f32 + 1.5);
         game.input(&Input::Down { x, y, button });
@@ -783,5 +910,73 @@ mod tests {
         assert!(game.undo());
         assert!(game.undo());
         assert!(!game.can_undo());
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, seed, before) in [
+            ("", "s1", 0xE0B3_C723u32),
+            ("w=4,h=4", "s2", 0x2730_4810),
+            ("w=10,h=10", "s3", 0x0CBF_151D),
+            ("w=13,h=13", "s4", 0x31DA_A987),
+            ("w=56,h=3", "s5", 0xC411_6602),
+            ("w=17,h=10", "s6", 0xC639_62F4),
+            ("w=20,h=15", "s7", 0x42BF_7717),
+            ("w=100,h=70", "s8", 0xCA16_EDEA),
+            ("w=400,h=300", "s9", 0x545E_51D4),
+        ] {
+            let hash = |params: &str| {
+                let d = generate("kakurasu", params, seed).unwrap();
+                d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+            };
+            assert_eq!(hash(params), before, "{params}");
+            assert_eq!(hash(&format!("{params},unique=off")), before, "{params}");
+        }
+    }
+
+    /// Counted over all pictures, for the peeled boards (at sizes where the
+    /// generator would search instead) and for boards asked for as unique.
+    #[test]
+    fn a_unique_board_has_one_solution() {
+        let mut rng = Rng::new(7);
+        for (w, h) in [(3, 3), (4, 4), (5, 3), (3, 5), (5, 5), (9, 3), (3, 9), (6, 5)] {
+            for seed in 0..10 {
+                let pic = unique_by_peeling(w, h, &mut rng);
+                assert_eq!(count_by_rows(w, h, &sums(w, h, |i| pic[i])), 1, "peeled {w}x{h} {seed}");
+                let desc = generate("kakurasu", &format!("w={w},h={h},unique=on"), &seed.to_string()).unwrap();
+                let pic = decode(&desc).2;
+                assert_eq!(count_by_rows(w, h, &sums(w, h, |i| pic[i])), 1, "{w}x{h} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_unique_boards_are_proved() {
+        for (w, h) in [(14, 13), (57, 3), (3, 57), (20, 15), (100, 70), (200, 9)] {
+            for seed in 0..3 {
+                let desc = generate("kakurasu", &format!("w={w},h={h},unique=on"), &seed.to_string()).unwrap();
+                let pic = decode(&desc).2;
+                // No guess allowed: line reasoning alone, in any order.
+                let proof = Solver::new(w, h).prove(&pic, 0);
+                assert!(matches!(proof, Proof::Unique), "{w}x{h} seed {seed}");
+                let shaded = pic.iter().filter(|&&on| on).count();
+                assert!((w * h / 5..=w * h * 4 / 5).contains(&shaded), "{w}x{h} seed {seed}: {shaded} shaded");
+            }
+        }
+    }
+
+    /// Run with `--release -- --ignored --nocapture shading`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn shading() {
+        for (_, params) in Kakurasu.presets().iter().chain(&[("", "w=1000,h=1000,unique=on")]) {
+            for params in [params.replace("unique=on", "unique=off"), params.to_string()] {
+                let start = std::time::Instant::now();
+                let pic = decode(&generate("kakurasu", &params, "m").unwrap()).2;
+                let shaded = pic.iter().filter(|&&on| on).count() * 100 / pic.len();
+                println!("{params}: {shaded}% shaded, {:.2?}", start.elapsed());
+            }
+        }
     }
 }
