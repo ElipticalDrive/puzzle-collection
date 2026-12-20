@@ -99,6 +99,14 @@ impl Puzzle for BoxPusher {
         p.set("boxes", p.get("boxes").min(most_boxes(p.usize("w"), p.usize("h")) as i64));
     }
 
+    fn actual(&self, desc: &[u8], p: &Params) -> Params {
+        let mut p = p.clone();
+        if let Ok(level) = Level::decode(desc) {
+            p.set("boxes", level.boxes.len() as i64);
+        }
+        p
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let level = make(p.usize("w"), p.usize("h"), p.usize("boxes"), p.usize("depth"), rng)
             .ok_or("no level found; try another seed")?;

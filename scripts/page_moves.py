@@ -1537,7 +1537,33 @@ async def renamed_setting(board):
     return "a Map Coloring game begun before its setting was renamed keeps its clock, and the best time of then is shown"
 
 
-PARTS = [("records", records), ("renamed setting", renamed_setting), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("right drag by touch", right_drag_by_touch), ("narrow screens", narrow_screens),
+async def true_chips(board):
+    """A board that has less than was asked for: the chip says what it has, the address what was asked."""
+    page = board.page
+    asked = "w=6,h=6,style=lanes,moves=40"
+    chips = ("[...document.querySelectorAll('#chips .chip')].map((c) => [c.textContent, c.title])"
+             ".find(([text]) => text.startsWith('Moves'))")
+
+    async def told(when):
+        chip = await page.js(chips)
+        check(chip == ["Moves at least 30", "Moves at least: asked 40"], f"the chip {when}: {chip}")
+        address = await page.js("location.hash")
+        check(address == f"#slidingblocks/{asked}/0", f"the address {when}: {address}")
+
+    await board.open("slidingblocks", asked, "0")
+    await told("of a new board")
+    await board.shot("true-chips")
+    start = await board.picture()
+    await board.reload()
+    await told("after a reload")
+    check(await board.picture() == start, "another board after a reload")
+    await board.open("slidingblocks", "w=6,h=6,style=lanes,moves=8", "0")
+    chip = await page.js(chips)
+    check(chip == ["Moves at least 8", "Moves at least"], f"the chip where nothing differs: {chip}")
+    return "a board with fewer moves than asked: the chip says so, the address and a reload keep what was asked"
+
+
+PARTS = [("true chips", true_chips), ("records", records), ("renamed setting", renamed_setting), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("right drag by touch", right_drag_by_touch), ("narrow screens", narrow_screens),
          ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),

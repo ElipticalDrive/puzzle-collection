@@ -119,6 +119,24 @@ pub unsafe extern "C" fn efpc_normalize(id: *const u8, id_len: usize, params: *c
     finish(&mut state(), r.map(String::into_bytes))
 }
 
+/// The parameters the board `desc` really has, where `params` were asked for,
+/// into the output buffer (see `efpc_core::actual`).
+///
+/// # Safety
+/// The pointer/length pairs must be valid (see [`efpc_alloc`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn efpc_actual(
+    id: *const u8,
+    id_len: usize,
+    params: *const u8,
+    params_len: usize,
+    desc: *const u8,
+    desc_len: usize,
+) -> u32 {
+    let r = (|| unsafe { efpc_core::actual(text(id, id_len)?, text(params, params_len)?, bytes(desc, desc_len)) })();
+    finish(&mut state(), r.map(String::into_bytes))
+}
+
 /// Generate a puzzle description into the output buffer.
 ///
 /// # Safety

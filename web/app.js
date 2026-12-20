@@ -710,6 +710,8 @@ async function show(game, record) {
   }
   $('busy').hidden = true;
 
+  // What the board really has, where its generator did not keep to what was asked; only the chips show it.
+  game.actual = engine.actual(puzzle.id, game.params, desc);
   current = game;
   current.desc = desc.length <= KEEP_DESC ? desc : undefined;
   // What is saved of this game: how long its journal was then, when that was and the first time, and the camera.
@@ -900,9 +902,13 @@ function valuesOf(params) {
   return Object.fromEntries(params.split(',').filter(Boolean).map((kv) => kv.split('=')));
 }
 
-/** The parameters in words, size first: [{ label, value, title }]. */
-function describe({ puzzle, params }) {
-  const values = valuesOf(params);
+/**
+ * The parameters in words, size first: [{ label, value, title }]. Given `actual`, the values are the board's,
+ * and a title says what was asked where that differs.
+ */
+function describe({ puzzle, params, actual = params }) {
+  const asked = valuesOf(params);
+  const values = valuesOf(actual);
   // The catalogue's size text, "{bw*bh}×{bw*bh}": sums of products of keys and numbers.
   const alone = new Set();
   const size = puzzle.size.replace(/\{(.*?)\}/g, (_, expr) => {
@@ -910,17 +916,20 @@ function describe({ puzzle, params }) {
     return expr.split('+').reduce((sum, term) =>
       sum + term.split('*').reduce((product, f) => product * Number(values[f] ?? f), 1), 0);
   });
-  const out = [{ label: '', value: size, title: 'Size' }];
+  const sizeAsked = [...alone].filter((key) => values[key] !== asked[key]).map((key) => asked[key]);
+  const wanted = sizeAsked.length ? describe({ puzzle, params })[0].value : null;
+  const out = [{ label: '', value: size, title: wanted ? `Size (asked ${wanted})` : 'Size' }];
   for (const spec of puzzle.params) {
     if (alone.has(spec.key)) continue;
     // A label may end in a note on its unit or on what 0 means: "Mines (% of cells)", "Moves (0 = automatic)".
     const [, name, note = ''] = spec.label.match(/^(.*?)\s*(?:\((.*)\))?$/);
     const percent = name.endsWith('%') || note.startsWith('%');
     const zero = note.match(/^0\s*[=:]\s*(.+)$/);
-    let value = values[spec.key];
-    if (zero && value === '0') value = zero[1];
-    else if (percent) value += '%';
-    out.push({ label: name.replace(/\s*%$/, ''), value, title: spec.label });
+    const word = (value) => (zero && value === '0' ? zero[1] : percent ? `${value}%` : value);
+    const value = word(values[spec.key]);
+    const differs = values[spec.key] !== asked[spec.key];
+    const title = differs ? `${spec.label}: asked ${word(asked[spec.key])}` : spec.label;
+    out.push({ label: name.replace(/\s*%$/, ''), value, title });
   }
   return out;
 }
@@ -1004,7 +1013,7 @@ function showChips() {
   // A preset's name is shown only where it says something the chips before it do not.
   const words = (text) => text.toLowerCase().replace(/(\d) ?x ?(?=\d)/g, '$1×')
     .split(/[^\p{L}\p{N}×]+/u).filter(Boolean).map((word) => word.replace(/s$/, ''));
-  const said = new Set(words(parts.map((p) => `${p.label} ${p.value}`).join(' ')));
+  const said = new Set(words(describe({ puzzle, params }).map((p) => `${p.label} ${p.value}`).join(' ')));
   const news = preset && words(preset.name).some((word) => !said.has(word));
   if (news) fill(document.createElement('span'), { label: 'Preset', value: preset.name, title: 'The preset with these settings' });
   const chip = document.createElement('button');

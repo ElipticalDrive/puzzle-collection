@@ -122,6 +122,15 @@ impl Puzzle for Cube {
         p.set("h", h as i64);
     }
 
+    fn actual(&self, desc: &[u8], p: &Params) -> Params {
+        let mut p = p.clone();
+        if let Ok(game) = parse(desc) {
+            p.set("w", game.w as i64);
+            p.set("h", game.h as i64);
+        }
+        p
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let kind = p.usize("solid");
         let s = Solid::build(kind);

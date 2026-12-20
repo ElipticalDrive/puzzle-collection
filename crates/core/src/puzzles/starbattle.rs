@@ -85,6 +85,15 @@ impl Puzzle for StarBattle {
         true
     }
 
+    fn actual(&self, desc: &[u8], p: &Params) -> Params {
+        let mut p = p.clone();
+        let mut r = Reader::new(desc);
+        if let (Ok(_), Ok(k)) = (r.range(MIN_N, MAX_N), r.range(1, MAX_K)) {
+            p.set("k", k as i64);
+        }
+        p
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let n = p.usize("n");
         let board = build(n, p.usize("k").min(most_stars(n)), rng)?;

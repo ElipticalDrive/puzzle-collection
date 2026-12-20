@@ -73,6 +73,12 @@ export class Engine {
     return this.#outText();
   }
 
+  /** The parameters the board `desc` really has, where `params` were asked for. */
+  actual(id, params, desc) {
+    this.#call(this.#x.efpc_actual, id, params, desc);
+    return this.#outText();
+  }
+
   /** A new puzzle description (a copy, safe to transfer). */
   generate(id, params, seed) {
     this.#call(this.#x.efpc_generate, id, params, seed);

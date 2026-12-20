@@ -214,6 +214,12 @@ pub trait Puzzle: Sync {
     /// must change nothing more. [`Puzzle::generate`] is seeded and called
     /// with the parameters as they were before this, and keeps the bound itself.
     fn adjust(&self, _params: &mut Params) {}
+    /// The parameters as the board in `desc` really has them, where its
+    /// generator could not keep to `params` (which are [`Puzzle::adjust`]ed).
+    /// Only shown: addresses, seeds and saves keep what was asked.
+    fn actual(&self, _desc: &[u8], params: &Params) -> Params {
+        params.clone()
+    }
     /// Named parameter strings offered in the client's menu.
     fn presets(&self) -> &'static [(&'static str, &'static str)];
     /// Whether moves of this kind are animated (see [`Rules::anim_ms`]).

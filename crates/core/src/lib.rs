@@ -67,6 +67,15 @@ pub fn normalize(id: &str, params: &str) -> Result<String, String> {
     Ok(params.encode())
 }
 
+/// The parameters the loaded board `desc` really has ([`Puzzle::actual`]),
+/// where `params` were asked for; in canonical form.
+pub fn actual(id: &str, params: &str, desc: &[u8]) -> Result<String, String> {
+    let puzzle = find(id).ok_or_else(|| format!("unknown puzzle '{id}'"))?;
+    let mut params = Params::parse(puzzle.params(), params)?;
+    puzzle.adjust(&mut params);
+    Ok(puzzle.actual(desc, &params).encode())
+}
+
 /// Other names a puzzle goes by, keyed by id and sorted: words for the client's search, never a
 /// puzzle's title. A puzzle without an entry has none.
 const AKA: &[(&str, &[&str])] = &[

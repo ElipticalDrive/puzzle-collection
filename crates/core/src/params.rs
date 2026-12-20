@@ -45,6 +45,7 @@ impl ParamSpec {
     }
 }
 
+#[derive(Clone)]
 pub struct Params {
     spec: &'static [ParamSpec],
     vals: Vec<i64>,

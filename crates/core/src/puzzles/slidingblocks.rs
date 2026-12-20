@@ -126,6 +126,16 @@ impl Puzzle for SlidingBlocks {
         true
     }
 
+    fn actual(&self, desc: &[u8], p: &Params) -> Params {
+        let mut p = p.clone();
+        // The stored solution is shorter than asked only where the generator
+        // did not get there; it is then the shortest it knows.
+        if let Ok(board) = Blocks::read(desc) {
+            p.set("moves", p.get("moves").min(board.path.len() as i64));
+        }
+        p
+    }
+
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h, lanes, moves) = (p.usize("w"), p.usize("h"), p.usize("style") == 0, p.usize("moves"));
         let small = w * h <= if lanes { EXACT_LANES } else { EXACT_FREE };
