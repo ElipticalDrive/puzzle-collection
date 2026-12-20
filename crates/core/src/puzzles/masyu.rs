@@ -39,8 +39,17 @@
 //! `MasyuGame::bump`). Only the way back tells a dip from a slanted stroke, an
 //! off-centre one or a rounded corner, which stay as they are.
 //!
+//! What is wrong whatever is drawn next is shown in the error colour: the lines
+//! at a cell with three or four, a circle whose rule the lines at it and beside
+//! it already break (see [`breaks`]) with the lines that do, and the lines of a
+//! closed loop that leaves out a line or a circle. The closed loops are kept as
+//! lines are added and removed (`MasyuGame::close`), the cells with a mistake in
+//! a set; which lines they are follows from the lines around them.
+//!
 //! Edges are numbered `2 * cell + 0` (to the right) and `2 * cell + 1`
 //! (downwards); directions are 0 right, 1 down, 2 left, 3 up.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::draw::tint;
 use crate::game::cell_at;
@@ -212,7 +221,6 @@ fn parse(desc: &[u8]) -> Result<MasyuGame, String> {
         return Err(CORRUPT.into());
     }
     let ncirc = circ.iter().filter(|&&k| k != 0).count();
-    let first = circ.iter().position(|&k| k != 0);
     Ok(MasyuGame {
         g,
         circ,
@@ -221,11 +229,14 @@ fn parse(desc: &[u8]) -> Result<MasyuGame, String> {
         deg: vec![0; n],
         ok: vec![false; n],
         ncirc,
-        first,
         bad_deg: 0,
         bad_circ: ncirc,
         lines: 0,
         one_loop: false,
+        loops: BTreeMap::new(),
+        walked: vec![0; n],
+        walks: 0,
+        faults: BTreeSet::new(),
         press: None,
         last: (0.0, 0.0),
         tip: 0,
@@ -320,6 +331,70 @@ fn holds(g: Grid, c: usize, kind: u8, line: impl Fn(usize) -> bool) -> bool {
         BLACK => !straight && through(legs[0]) && through(legs[1]),
         _ => straight && (turns(legs[0]) || turns(legs[1])),
     }
+}
+
+/// Whether the circle of `kind` at cell `c` is broken whatever lines are added
+/// to those for which `line` is true; `hit` is told the lines that break it.
+fn breaks(g: Grid, c: usize, kind: u8, line: impl Fn(usize) -> bool, mut hit: impl FnMut(usize)) -> bool {
+    let on = |i: usize, d: usize| g.edge(i, d).is_some_and(&line);
+    // Callers only name sides with a line.
+    let mut mark = |i: usize, d: usize| hit(g.edge(i, d).expect("a line is on the board"));
+    let legs = (0..4).filter(|&d| on(c, d));
+    let mut broken = false;
+    if kind == BLACK {
+        for d in 0..2 {
+            if on(c, d) && on(c, d + 2) {
+                broken = true;
+                mark(c, d);
+                mark(c, d + 2);
+            }
+        }
+        for d in legs {
+            let n = g.step(c, d).expect("a line leads to a neighbour");
+            // The next cell has to go on the same way.
+            if g.step(n, d).is_none() || on(n, (d + 1) % 4) || on(n, (d + 3) % 4) {
+                broken = true;
+                mark(c, d);
+                for side in [(d + 1) % 4, (d + 3) % 4] {
+                    if on(n, side) {
+                        mark(n, side);
+                    }
+                }
+            }
+        }
+    } else if (on(c, 0) || on(c, 2)) && (on(c, 1) || on(c, 3)) {
+        broken = true;
+        legs.for_each(|d| mark(c, d));
+    } else {
+        for d in legs {
+            // At the side of the board there is no going straight through.
+            if g.step(c, (d + 2) % 4).is_none() {
+                broken = true;
+                mark(c, d);
+            }
+        }
+        for d in 0..2 {
+            if on(c, d) && on(c, d + 2) {
+                let n = |d: usize| g.step(c, d).expect("a line leads to a neighbour");
+                if on(n(d), d) && on(n(d + 2), d + 2) {
+                    broken = true;
+                    mark(c, d);
+                    mark(c, d + 2);
+                    mark(n(d), d);
+                    mark(n(d + 2), d + 2);
+                }
+            }
+        }
+    }
+    broken
+}
+
+/// A closed loop of lines.
+struct Loop {
+    /// One of its cells.
+    at: usize,
+    cells: usize,
+    circles: usize,
 }
 
 /// A loop (per cell: bit 0 a line to the right, bit 1 a line downwards) and
@@ -852,13 +927,20 @@ struct MasyuGame {
     /// Per circle cell: its condition holds.
     ok: Vec<bool>,
     ncirc: usize,
-    first: Option<usize>,
     /// Cells whose degree is neither 0 nor 2.
     bad_deg: usize,
     /// Circles whose condition fails.
     bad_circ: usize,
     lines: usize,
     one_loop: bool,
+    /// The closed loops, each under a number never used again.
+    loops: BTreeMap<u32, Loop>,
+    /// Per cell the number of the last walk through it: the cell is on a closed
+    /// loop if that is in `loops`.
+    walked: Vec<u32>,
+    walks: u32,
+    /// Cells with three or four lines, and broken circles.
+    faults: BTreeSet<usize>,
     // Input state, not part of the position.
     press: Option<(f32, f32, Button)>,
     /// Where the pointer was last.
@@ -908,7 +990,10 @@ impl MasyuGame {
         if (old == LINE) != (s == LINE) {
             let (a, b) = self.g.ends(e);
             let bad = |d: u8| (d != 0 && d != 2) as usize;
+            // A loop through either cell is one no longer: its new line branches
+            // off it, or its removed line was part of it.
             for c in [a, b] {
+                self.loops.remove(&self.walked[c]);
                 self.bad_deg -= bad(self.deg[c]);
                 self.deg[c] = if s == LINE { self.deg[c] + 1 } else { self.deg[c] - 1 };
                 self.bad_deg += bad(self.deg[c]);
@@ -918,7 +1003,23 @@ impl MasyuGame {
             } else {
                 self.lines -= 1;
             }
+            // A loop can appear only where a cell has come to have two lines.
+            if s == LINE {
+                if self.deg[a] == 2 && self.deg[b] == 2 {
+                    self.close(a);
+                }
+            } else {
+                for c in [a, b] {
+                    if self.deg[c] == 2 {
+                        self.close(c);
+                    }
+                }
+            }
             self.g.near(a, |c| {
+                // Only the line's own cells can have come to branch or ceased to.
+                if self.circ[c] == 0 && c != a && c != b {
+                    return;
+                }
                 if self.circ[c] != 0 {
                     let now = holds(self.g, c, self.circ[c], |e| self.e[e] == LINE);
                     if now != self.ok[c] {
@@ -930,32 +1031,102 @@ impl MasyuGame {
                         }
                     }
                 }
+                let line = |e: usize| self.e[e] == LINE;
+                if self.deg[c] > 2 || self.circ[c] != 0 && !self.ok[c] && breaks(self.g, c, self.circ[c], line, |_| {})
+                {
+                    self.faults.insert(c);
+                } else {
+                    self.faults.remove(&c);
+                }
             });
         }
         old
     }
 
-    /// The length of the loop through the first circle (all degrees are 0 or 2).
-    fn walk(&self) -> usize {
-        let start = match self.first {
-            Some(c) => c,
-            None => match (0..self.deg.len()).find(|&i| self.deg[i] > 0) {
-                Some(c) => c,
-                None => return 0,
-            },
-        };
-        let (mut cur, mut from, mut len) = (start, usize::MAX, 0);
-        loop {
-            let Some(d) = (0..4).find(|&d| self.line(cur, d) && self.g.step(cur, d) != Some(from)) else {
-                return len;
-            };
-            from = cur;
-            cur = self.g.step(cur, d).expect("a line leads to a neighbour");
-            len += 1;
-            if cur == start || len > self.lines {
-                return len;
-            }
+    /// The line out of cell `i` that is not on side `back`: the cell it leads to
+    /// and its side. The walks over long loops are made of this.
+    fn onward(&self, i: usize, back: usize) -> Option<(usize, usize)> {
+        let (e, w) = (&self.e, self.g.w);
+        // No edge off the board is ever a line, so that the one before a row's
+        // first cell is none.
+        if back != 0 && e[2 * i] == LINE {
+            Some((i + 1, 0))
+        } else if back != 1 && e[2 * i + 1] == LINE {
+            Some((i + w, 1))
+        } else if back != 2 && i > 0 && e[2 * i - 2] == LINE {
+            Some((i - 1, 2))
+        } else if back != 3 && i >= w && e[2 * (i - w) + 1] == LINE {
+            Some((i - w, 3))
+        } else {
+            None
         }
+    }
+
+    /// Note the closed loop through cell `x`, which has two lines, if there is
+    /// one. Both ways round are walked in turn, so that lines that are no loop
+    /// cost only twice the way to their nearer end.
+    fn close(&mut self, x: usize) {
+        if self.loops.contains_key(&self.walked[x]) {
+            return;
+        }
+        self.walks += 1;
+        let id = self.walks;
+        self.walked[x] = id;
+        let mut found = Loop { at: x, cells: 1, circles: (self.circ[x] != 0) as usize };
+        // The two walkers: the cell each has reached and the side it came in by.
+        // Each takes the other's way out of `x` for the one it came by.
+        let mut ends = [(x, 4); 2];
+        for (k, d) in (0..4).filter(|&d| self.line(x, d)).enumerate() {
+            ends[1 - k].1 = d;
+        }
+        for k in [0, 1].into_iter().cycle() {
+            let (cur, back) = ends[k];
+            let Some((n, d)) = self.onward(cur, back) else { return };
+            if n == ends[1 - k].0 && cur != x {
+                break;
+            }
+            if self.deg[n] != 2 {
+                return;
+            }
+            self.walked[n] = id;
+            found.cells += 1;
+            found.circles += (self.circ[n] != 0) as usize;
+            ends[k] = (n, d ^ 2);
+        }
+        self.loops.insert(id, found);
+    }
+
+    /// Whether the closed loops are wrong: all but one that has every line and circle.
+    fn loops_wrong(&self) -> bool {
+        match self.loops.first_key_value() {
+            Some((_, l)) => self.loops.len() > 1 || l.cells != self.lines || l.circles != self.ncirc,
+            None => false,
+        }
+    }
+
+    /// Whether the line on edge `e` is a mistake.
+    fn wrong(&self, e: usize) -> bool {
+        let (a, b) = self.g.ends(e);
+        if self.loops.contains_key(&self.walked[a]) && self.loops_wrong() {
+            return true;
+        }
+        if self.faults.is_empty() {
+            return false;
+        }
+        if self.deg[a] > 2 || self.deg[b] > 2 {
+            return true;
+        }
+        // The circles that the edge can break are on its cells or beside them.
+        let line = |e: usize| self.e[e] == LINE;
+        [a, b].into_iter().any(|end| {
+            std::iter::once(end).chain((0..4).filter_map(|d| self.g.step(end, d))).any(|c| {
+                let mut hit = false;
+                if self.circ[c] != 0 && self.faults.contains(&c) {
+                    breaks(self.g, c, self.circ[c], line, |x| hit |= x == e);
+                }
+                hit
+            })
+        })
     }
 
     /// The edge whose border is nearest to a point.
@@ -987,7 +1158,10 @@ impl MasyuGame {
     }
 
     fn refresh(&mut self) {
-        self.one_loop = self.bad_deg == 0 && self.bad_circ == 0 && self.lines > 0 && self.walk() == self.lines;
+        self.one_loop = self.bad_deg == 0
+            && self.bad_circ == 0
+            && self.loops.len() == 1
+            && self.loops.values().all(|l| l.cells == self.lines);
     }
 
     /// Take back the last segment of the left stroke.
@@ -1244,21 +1418,6 @@ impl MasyuGame {
         };
         self.key_side(i, d)
     }
-
-    /// A circle broken beyond repair by what surrounds it.
-    fn broken(&self, c: usize) -> bool {
-        if self.ok[c] || self.deg[c] < 2 {
-            return false;
-        }
-        if self.deg[c] > 2 {
-            return true;
-        }
-        let straight = self.line(c, 0) && self.line(c, 2) || self.line(c, 1) && self.line(c, 3);
-        if straight == (self.circ[c] == BLACK) {
-            return true;
-        }
-        (0..4).filter(|&d| self.line(c, d)).all(|d| self.g.step(c, d).is_some_and(|n| self.deg[n] >= 2))
-    }
 }
 
 impl Rules for MasyuGame {
@@ -1486,7 +1645,9 @@ impl MasyuGame {
         c.rect(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32, t.cell);
         if s > 1 || v.scale < DETAIL_SCALE {
             // Flat samples: cells on a line, else circles shaded by kind, merged into runs.
+            let wrong_loops = self.loops_wrong();
             let colour = |i: usize| match (self.deg[i] > 0, self.circ[i]) {
+                (true, _) if wrong_loops && self.loops.contains_key(&self.walked[i]) => t.err,
                 (true, _) => t.accent,
                 (_, BLACK) => t.ink_soft,
                 (_, WHITE) => t.grid,
@@ -1515,6 +1676,16 @@ impl MasyuGame {
                     }
                 }
             }
+            // Mistakes are marked over the samples, which may pass them by, and large
+            // enough to be seen. A loop needs one mark: a small one has no other.
+            let side = (s as f32).max(4.0 / v.scale);
+            let loops = self.loops.values().filter(|_| wrong_loops).map(|l| l.at);
+            for i in self.faults.iter().copied().chain(loops) {
+                let (x, y) = (i % w / s * s, i / w / s * s);
+                if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
+                    c.rect(x as f32, y as f32, side.min((w - x) as f32), side.min((h - y) as f32), t.err);
+                }
+            }
             c.frame(t, w, h);
             return;
         }
@@ -1523,7 +1694,7 @@ impl MasyuGame {
             for x in x0..x1 {
                 let i = y * w + x;
                 let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let ink = if self.circ[i] != 0 && self.broken(i) { t.err } else { t.ink };
+                let ink = if self.faults.contains(&i) { t.err } else { t.ink };
                 match self.circ[i] {
                     BLACK => c.disc(cx, cy, 0.33, ink),
                     WHITE => {
@@ -1535,35 +1706,36 @@ impl MasyuGame {
             }
         }
         self.ghost(v, t, c);
-        // Lines, merged into straight runs; they may start off screen.
+        // Lines, merged into straight runs of one colour; they may start off screen.
+        let colour = |e: usize| settled(e).then(|| if self.wrong(e) { t.err } else { t.accent });
         for y in y0..y1 {
             let mut x = x0.saturating_sub(1);
             while x < x1 {
-                if !settled(2 * (y * w + x)) {
+                let Some(k) = colour(2 * (y * w + x)) else {
                     x += 1;
                     continue;
-                }
+                };
                 let start = x;
-                while x < x1 && settled(2 * (y * w + x)) {
+                while x < x1 && colour(2 * (y * w + x)) == Some(k) {
                     x += 1;
                 }
                 let fy = y as f32 + 0.5;
-                c.line(start as f32 + 0.5, fy, x as f32 + 0.5, fy, WIDTH, t.accent);
+                c.line(start as f32 + 0.5, fy, x as f32 + 0.5, fy, WIDTH, k);
             }
         }
         for x in x0..x1 {
             let mut y = y0.saturating_sub(1);
             while y < y1 {
-                if !settled(2 * (y * w + x) + 1) {
+                let Some(k) = colour(2 * (y * w + x) + 1) else {
                     y += 1;
                     continue;
-                }
+                };
                 let start = y;
-                while y < y1 && settled(2 * (y * w + x) + 1) {
+                while y < y1 && colour(2 * (y * w + x) + 1) == Some(k) {
                     y += 1;
                 }
                 let fx = x as f32 + 0.5;
-                c.line(fx, start as f32 + 0.5, fx, y as f32 + 0.5, WIDTH, t.accent);
+                c.line(fx, start as f32 + 0.5, fx, y as f32 + 0.5, WIDTH, k);
             }
         }
         for y in y0..y1 {
@@ -1575,7 +1747,11 @@ impl MasyuGame {
                     && (0..4).any(|d| line(i, d))
                     && !(line(i, 0) && line(i, 2) || line(i, 1) && line(i, 3))
                 {
-                    c.disc(cx, cy, WIDTH / 2.0, t.accent);
+                    let all_wrong = (0..4).filter(|&d| line(i, d)).all(|d| {
+                        let e = self.g.edge(i, d).expect("a line is on the board");
+                        self.wrong(e)
+                    });
+                    c.disc(cx, cy, WIDTH / 2.0, if all_wrong { t.err } else { t.accent });
                 }
                 const ARM: f32 = 0.1;
                 for d in 0..2 {
@@ -2268,6 +2444,202 @@ mod tests {
         assert_eq!(count(&*game, 4.0), 3);
         up(&mut game);
         assert_eq!((count(&*game, 40.0), count(&*game, 4.0)), (0, 0));
+    }
+
+    /// The lines shown as mistakes and the circles so shown.
+    fn marks(game: &MasyuGame) -> (Vec<usize>, Vec<usize>) {
+        let lines = (0..game.e.len()).filter(|&e| game.e[e] == LINE && game.wrong(e)).collect();
+        (lines, game.faults.iter().copied().filter(|&c| game.circ[c] != 0).collect())
+    }
+
+    /// The marks worked out from the lines alone.
+    fn recount(game: &MasyuGame) -> (Vec<usize>, Vec<usize>) {
+        let g = game.g;
+        let n = g.w * g.h;
+        let line = |e: usize| game.e[e] == LINE;
+        let at = |i: usize| (0..4).filter_map(|d| g.edge(i, d)).filter(|&e| line(e)).collect::<Vec<_>>();
+        let mut wrong = BTreeSet::new();
+        let mut circles = Vec::new();
+        for (c, &kind) in game.circ.iter().enumerate() {
+            if at(c).len() > 2 {
+                wrong.extend(at(c));
+            }
+            if kind != 0 {
+                let broken = breaks(g, c, kind, line, |e| {
+                    wrong.insert(e);
+                });
+                if broken || at(c).len() > 2 {
+                    circles.push(c);
+                }
+            }
+        }
+        // The pieces of line, and those of them that are loops.
+        let mut seen = vec![false; n];
+        let mut loops = Vec::new();
+        for start in 0..n {
+            if seen[start] || at(start).is_empty() {
+                continue;
+            }
+            let (mut cells, mut todo) = (Vec::new(), vec![start]);
+            seen[start] = true;
+            while let Some(i) = todo.pop() {
+                cells.push(i);
+                for e in at(i) {
+                    let (a, b) = g.ends(e);
+                    let j = a + b - i;
+                    if !std::mem::replace(&mut seen[j], true) {
+                        todo.push(j);
+                    }
+                }
+            }
+            if cells.iter().all(|&i| at(i).len() == 2) {
+                loops.push(cells);
+            }
+        }
+        let lines = (0..2 * n).filter(|&e| line(e)).count();
+        let ncirc = game.circ.iter().filter(|&&k| k != 0).count();
+        let right = loops.len() == 1
+            && loops[0].len() == lines
+            && loops[0].iter().filter(|&&i| game.circ[i] != 0).count() == ncirc;
+        if !right {
+            wrong.extend(loops.iter().flatten().flat_map(|&i| at(i)));
+        }
+        assert_eq!(game.loops.len(), loops.len(), "closed loops");
+        (wrong.into_iter().collect(), circles)
+    }
+
+    /// Lines between these cells, given as (column, row), on a board with these circles.
+    fn marked(circles: &[(usize, usize, u8)], paths: &[&[(usize, usize)]]) -> (usize, Vec<usize>) {
+        let mut game = parse(&blank_desc(6, 6)).unwrap();
+        for &(x, y, kind) in circles {
+            game.circ[y * 6 + x] = kind;
+            game.ncirc += 1;
+            game.bad_circ += 1;
+        }
+        let mut mv = Vec::new();
+        for path in paths {
+            for p in path.windows(2) {
+                let e = game.g.between(p[0].1 * 6 + p[0].0, p[1].1 * 6 + p[1].0).unwrap();
+                mv.push((e as u32, LINE));
+            }
+        }
+        let inverse = game.apply(mv);
+        let found = marks(&game);
+        assert_eq!(found, recount(&game));
+        game.apply(inverse);
+        assert_eq!(marks(&game), (vec![], vec![]), "undone");
+        assert!(game.loops.is_empty() && game.faults.is_empty());
+        (found.0.len(), found.1)
+    }
+
+    #[test]
+    fn a_wrong_loop_is_marked() {
+        let square: &[_] = &[(1, 1), (2, 1), (2, 2), (1, 2), (1, 1)];
+        // Alone on a board without circles it is as good as any.
+        assert_eq!(marked(&[], &[square]), (0, vec![]));
+        assert_eq!(marked(&[], &[square, &[(4, 4), (5, 4)]]), (4, vec![]));
+        assert_eq!(marked(&[(4, 4, WHITE)], &[square]), (4, vec![]));
+        assert_eq!(marked(&[], &[square, &[(3, 3), (4, 3), (4, 4), (3, 4), (3, 3)]]), (8, vec![]));
+        assert_eq!(marked(&[], &[&square[..4]]), (0, vec![]));
+    }
+
+    #[test]
+    fn a_branch_is_marked() {
+        assert_eq!(marked(&[], &[&[(1, 1), (2, 1), (3, 1)], &[(2, 1), (2, 2)]]), (3, vec![]));
+        let cross: &[&[(usize, usize)]] = &[&[(1, 2), (2, 2), (3, 2)], &[(2, 1), (2, 2), (2, 3)]];
+        assert_eq!(marked(&[], cross), (4, vec![]));
+    }
+
+    #[test]
+    fn a_broken_circle_is_marked() {
+        let black = [(2, 2, BLACK)];
+        let c = 14;
+        // Straight through.
+        assert_eq!(marked(&black, &[&[(1, 2), (2, 2), (3, 2)]]), (2, vec![c]));
+        // The next cell turns, or has no next cell.
+        assert_eq!(marked(&black, &[&[(2, 2), (3, 2), (3, 3)]]), (2, vec![c]));
+        assert_eq!(marked(&[(4, 2, BLACK)], &[&[(4, 2), (5, 2)]]), (1, vec![16]));
+        // A turn with room to go on, and a line beside it that touches no leg.
+        assert_eq!(marked(&black, &[&[(3, 2), (2, 2), (2, 3)], &[(1, 1), (1, 2)]]), (0, vec![]));
+        let white = [(2, 2, WHITE)];
+        assert_eq!(marked(&white, &[&[(1, 2), (2, 2), (2, 3)]]), (2, vec![c]));
+        assert_eq!(marked(&white, &[&[(0, 2), (1, 2), (2, 2), (3, 2), (4, 2)]]), (4, vec![c]));
+        // One side may still turn.
+        assert_eq!(marked(&white, &[&[(0, 2), (1, 2), (2, 2), (3, 2)]]), (0, vec![]));
+        // At the side of the board a line into it cannot go on.
+        assert_eq!(marked(&[(2, 0, WHITE)], &[&[(2, 0), (2, 1)]]), (1, vec![2]));
+    }
+
+    #[test]
+    fn the_solution_in_any_order_is_never_marked() {
+        let mut rng = Rng::new(1);
+        for seed in 0..40 {
+            let mut game = parsed(8, 7, &format!("o{seed}"));
+            let mut mv = game.solve_move();
+            rng.shuffle(&mut mv);
+            for m in mv {
+                game.apply(vec![m]);
+                assert_eq!(marks(&game), (vec![], vec![]), "seed {seed}");
+            }
+            assert!(game.solved());
+        }
+    }
+
+    #[test]
+    fn marks_after_random_drags_are_those_of_a_recount() {
+        let mut rng = Rng::new(2);
+        let (mut game, mut undo) = (parsed(5, 5, "m0"), Vec::new());
+        let (mut loops, mut faults) = (0, 0);
+        for k in 0..2000 {
+            if k % 100 == 0 {
+                (game, undo) = (parsed(4 + k / 100 % 3, 4 + k / 100 % 2, &format!("m{k}")), Vec::new());
+            }
+            let (w, h) = (game.g.w, game.g.h);
+            if !undo.is_empty() && rng.below(6) == 0 {
+                game.apply(undo.pop().unwrap());
+            } else {
+                let (mut x, mut y) = (rng.below(w) as f32 + 0.5, rng.below(h) as f32 + 0.5);
+                game.input(&Input::Down { x, y, button: Button::Left });
+                for _ in 0..1 + rng.below(6) {
+                    let by = if rng.below(2) == 0 { 1.0 } else { -1.0 };
+                    if rng.below(2) == 0 {
+                        x = (x + by).clamp(0.5, w as f32 - 0.5);
+                    } else {
+                        y = (y + by).clamp(0.5, h as f32 - 0.5);
+                    }
+                    game.input(&Input::Drag { x, y, button: Button::Left });
+                    assert_eq!(marks(&game), recount(&game), "drag {k}, held");
+                }
+                if let Act::Move(mv) = game.input(&Input::Up { x, y, button: Button::Left }) {
+                    undo.push(game.apply(mv));
+                }
+            }
+            assert_eq!(marks(&game), recount(&game), "drag {k}");
+            loops += game.loops.len();
+            faults += game.faults.len();
+        }
+        assert!(loops > 20 && faults > 100, "{loops} {faults}");
+    }
+
+    #[test]
+    fn a_small_wrong_loop_is_seen_from_far_out() {
+        let mut game = parse(&blank_desc(600, 600)).unwrap();
+        let view = View { x0: 0.0, y0: 0.0, x1: 600.0, y1: 600.0, scale: 0.5 };
+        let red = |game: &MasyuGame| {
+            let mut c = Canvas::default();
+            game.draw(&view, &Theme::LIGHT, &mut c);
+            c.cmds.chunks(6).filter(|r| r[0] == 1.0 && r[5] == Theme::LIGHT.err as f32).count()
+        };
+        // A loop between the samples, and a line elsewhere.
+        let g = game.g;
+        let cell = |x: usize, y: usize| y * 600 + x;
+        let ring = [cell(301, 301), cell(302, 301), cell(302, 302), cell(301, 302), cell(301, 301)];
+        let mut mv: MasyuMove = ring.windows(2).map(|p| (g.between(p[0], p[1]).unwrap() as u32, LINE)).collect();
+        game.apply(mv.clone());
+        assert_eq!(red(&game), 0);
+        mv = vec![(0, LINE)];
+        game.apply(mv);
+        assert_eq!(red(&game), 1);
     }
 
     #[test]
