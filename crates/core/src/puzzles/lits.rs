@@ -23,6 +23,12 @@
 //!    regions whose cells are moved next. Larger boards accept any valid
 //!    answer.
 //!
+//! With `unique` on, the tetrominoes and regions start the same way, and a
+//! solver that looks only around what changed ([`Local`]) runs on them.
+//! Where a region is left with several placements, a clear cell of it moves
+//! to a neighbour and the deductions there are redone. The board is taken
+//! only when a solve from nothing decides every cell.
+//!
 //! Winning is by the rules: counters of 2×2 blocks, of regions whose shaded
 //! count is not four and of equal shapes touching, then one flood for
 //! connectivity when they are all zero.
@@ -59,9 +65,12 @@ const BAD: u8 = 255;
 /// `PALETTE` index for L, I, T and S.
 const KIND_COLOUR: [usize; 4] = [5, 1, 4, 2];
 
-static SPEC: [ParamSpec; 2] = [
+static UNIQUE: [&str; 2] = ["off", "on"];
+
+static SPEC: [ParamSpec; 3] = [
     ParamSpec::int("w", "Width", MIN_SIDE as i64, MAX_SIDE as i64, 8),
     ParamSpec::int("h", "Height", MIN_SIDE as i64, MAX_SIDE as i64, 8),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
 ];
 
 impl Puzzle for Lits {
@@ -80,8 +89,9 @@ impl Puzzle for Lits {
          drag to repeat. Every outlined region needs exactly four connected shaded cells in an L, I, T or S \
          shape (mirror images count as the same shape, the square is not allowed). All shaded cells must \
          connect, no 2×2 block may be fully shaded, and two equal shapes in different regions may not \
-         share a side. A finished region takes its shape's colour. Boards up to 250 cells (such as 15×12) have exactly \
-         one solution; on larger ones any answer keeping the rules wins. Keys: the arrows move a frame, \
+         share a side. A finished region takes its shape's colour. With unique solution on there is exactly one \
+         solution, at every size, and it can be reached by deduction without guessing. With it off, boards up to \
+         250 cells nearly always have one solution and on larger ones any answer keeping the rules wins. Keys: the arrows move a frame, \
          Enter clicks its cell, X right-clicks it."
     }
     fn params(&self) -> &'static [ParamSpec] {
@@ -89,13 +99,13 @@ impl Puzzle for Lits {
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("6×6", "w=6,h=6"),
-            ("8×8", "w=8,h=8"),
-            ("10×10", "w=10,h=10"),
-            ("15×12", "w=15,h=12"),
-            ("25×20", "w=25,h=20"),
-            ("100×70", "w=100,h=70"),
-            ("600×400", "w=600,h=400"),
+            ("6×6", "w=6,h=6,unique=on"),
+            ("8×8", "w=8,h=8,unique=on"),
+            ("10×10", "w=10,h=10,unique=on"),
+            ("15×12", "w=15,h=12,unique=on"),
+            ("25×20", "w=25,h=20,unique=on"),
+            ("100×70", "w=100,h=70,unique=on"),
+            ("600×400", "w=600,h=400,unique=on"),
         ]
     }
 
@@ -105,7 +115,7 @@ impl Puzzle for Lits {
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let (region, sol) = make(w, h, rng);
+        let (region, sol) = if p.get("unique") == 1 { make_unique(w, h, rng)? } else { make(w, h, rng) };
         let n = w * h;
         let mut bits = vec![0u8; (3 * n).div_ceil(8)];
         let mut set = |k: usize| bits[k / 8] |= 1 << (k % 8);
@@ -848,6 +858,670 @@ impl<'a> Solver<'a> {
     }
 }
 
+/// Cells a candidate must be able to reach outside its region, and the
+/// largest group of shaded cells still looked at for a single way out.
+const OPEN_CAP: usize = 12;
+const EXIT_CAP: usize = 64;
+/// Regions are not mended past this size where another choice exists.
+const WIDE: usize = 14;
+/// The longest list of placements a neighbour is checked against.
+const SUPPORT_CAP: usize = 12;
+/// Passes without fewer stuck regions before a new shading, and shadings.
+const PATIENCE: usize = 60;
+/// Times a region is found open before regions near it are changed too.
+const STUBBORN: usize = 1;
+/// Cells searched to see that a changed answer is still connected.
+const REACH: usize = 4000;
+/// With more than one region in this many open, they are all mended before
+/// one solve of the whole board.
+const BATCH: usize = 10;
+const SHADINGS: usize = 4000;
+
+/// Whether placement `p` of kind `k` in region `r` fits beside the other
+/// regions' tetrominoes of the answer: no 2×2 block, no equal shape touching.
+#[allow(clippy::too_many_arguments)]
+fn fits(w: usize, h: usize, p: &[usize; 4], k: u8, r: u32, region: &[u32], sol: &[bool], kinds: &[u8]) -> bool {
+    let other = |j: usize| sol[j] && region[j] != r;
+    !p.iter().any(|&i| {
+        let (nb, m) = adj(i, w, h);
+        nb[..m].iter().any(|&j| !p.contains(&j) && other(j) && kinds[region[j] as usize] == k)
+    }) && !makes_block(p, w, h, other)
+}
+
+/// Regions grown over the clear cells from the tetrominoes, each cell joining
+/// the neighbour where it adds the fewest rivals.
+fn grow_near(w: usize, h: usize, owner: &[u32], sol: &[bool], kinds: &[u8], rng: &mut Rng) -> Vec<u32> {
+    let mut region = owner.to_vec();
+    let mut pending: Vec<usize> = Vec::new();
+    for (c, &o) in owner.iter().enumerate() {
+        if o != NONE {
+            let (nb, m) = adj(c, w, h);
+            pending.extend(nb[..m].iter().filter(|&&j| owner[j] == NONE));
+        }
+    }
+    while !pending.is_empty() {
+        let c = pending.swap_remove(rng.below(pending.len()));
+        if region[c] != NONE {
+            continue;
+        }
+        let (nb, m) = adj(c, w, h);
+        let mut rs: Vec<u32> = nb[..m].iter().map(|&j| region[j]).filter(|&r| r != NONE).collect();
+        rs.sort_unstable();
+        rs.dedup();
+        rng.shuffle(&mut rs);
+        let mut best = (usize::MAX, rs[0]);
+        if rs.len() > 1 {
+            for &r in &rs {
+                region[c] = r;
+                let mut k = 0;
+                for (kind, off) in orients() {
+                    for a in 0..4 {
+                        if *kind != SQUARE
+                            && let Some(p) = place(w, h, c, off, a)
+                            && p.iter().all(|&i| region[i] == r)
+                            && fits(w, h, &p, *kind, r, &region, sol, kinds)
+                        {
+                            k += 1;
+                        }
+                    }
+                }
+                if k < best.0 {
+                    best = (k, r);
+                }
+            }
+        }
+        region[c] = best.1;
+        pending.extend(nb[..m].iter().filter(|&&j| region[j] == NONE));
+    }
+    region
+}
+
+/// A solver that only looks around what changed, over an answer it may mend.
+/// Every deduction holds for all solutions, so a run from nothing that decides
+/// every cell proves the answer unique.
+struct Local {
+    w: usize,
+    h: usize,
+    region: Vec<u32>,
+    cells_of: Vec<Vec<u32>>,
+    /// The answer: shaded cells, and each region's shape.
+    sol: Vec<bool>,
+    kinds: Vec<u8>,
+    cell: Vec<u8>,
+    pl: Vec<Vec<Pl>>,
+    mask: Vec<u8>,
+    queue: Vec<u32>,
+    queued: Vec<bool>,
+    fresh: Vec<usize>,
+    seen: Vec<u32>,
+    stamp: u32,
+    flood: Vec<usize>,
+}
+
+impl Local {
+    fn new(w: usize, h: usize, region: Vec<u32>, sol: Vec<bool>, kinds: Vec<u8>) -> Self {
+        let n = w * h;
+        let nreg = kinds.len();
+        let mut cells_of = vec![Vec::new(); nreg];
+        for (i, &r) in region.iter().enumerate() {
+            cells_of[r as usize].push(i as u32);
+        }
+        Local {
+            w,
+            h,
+            region,
+            cells_of,
+            sol,
+            kinds,
+            cell: vec![UNK; n],
+            pl: vec![Vec::new(); nreg],
+            mask: vec![15; nreg],
+            queue: Vec::new(),
+            queued: vec![false; nreg],
+            fresh: Vec::new(),
+            seen: vec![0; n],
+            stamp: 0,
+            flood: Vec::new(),
+        }
+    }
+
+    fn enqueue(&mut self, r: usize) {
+        if !self.queued[r] {
+            self.queued[r] = true;
+            self.queue.push(r as u32);
+        }
+    }
+
+    /// Forget what is known of region `r` and list all its placements.
+    fn reset(&mut self, r: usize) {
+        for &c in &self.cells_of[r] {
+            self.cell[c as usize] = UNK;
+        }
+        let mut pl = std::mem::take(&mut self.pl[r]);
+        pl.clear();
+        for &c in &self.cells_of[r] {
+            for (k, off) in orients() {
+                if *k != SQUARE
+                    && let Some(p) = place(self.w, self.h, c as usize, off, 0)
+                    && p.iter().all(|&i| self.region[i] == r as u32)
+                {
+                    pl.push(Pl { c: p.map(|i| i as u32), k: *k });
+                }
+            }
+        }
+        self.pl[r] = pl;
+        self.mask[r] = 15;
+        self.enqueue(r);
+    }
+
+    fn set(&mut self, c: usize, v: u8) -> bool {
+        if self.cell[c] == v {
+            return true;
+        }
+        if self.cell[c] != UNK {
+            return false;
+        }
+        self.cell[c] = v;
+        self.fresh.push(c);
+        true
+    }
+
+    /// Whether a placement can still join the rest: from it, past cells that
+    /// are not clear and not of its region, [`OPEN_CAP`] cells are reachable.
+    fn open(&mut self, p: &[usize; 4], r: u32) -> bool {
+        let want = OPEN_CAP.min(4 * self.cells_of.len());
+        self.stamp += 1;
+        self.flood.clear();
+        for &i in p {
+            self.seen[i] = self.stamp;
+            self.flood.push(i);
+        }
+        let mut at = 0;
+        while at < self.flood.len() && self.flood.len() < want {
+            let (nb, m) = adj(self.flood[at], self.w, self.h);
+            at += 1;
+            for &j in &nb[..m] {
+                if self.seen[j] != self.stamp && self.cell[j] != CL && self.region[j] != r {
+                    self.seen[j] = self.stamp;
+                    self.flood.push(j);
+                }
+            }
+        }
+        self.flood.len() >= want
+    }
+
+    /// A group of shaded cells with one way out takes it; with none it must
+    /// be everything.
+    fn exit(&mut self, s: usize) -> bool {
+        let total = 4 * self.cells_of.len();
+        self.stamp += 1;
+        self.flood.clear();
+        self.flood.push(s);
+        self.seen[s] = self.stamp;
+        let mut way = None;
+        let mut at = 0;
+        while at < self.flood.len() {
+            if self.flood.len() > EXIT_CAP {
+                return true;
+            }
+            let (nb, m) = adj(self.flood[at], self.w, self.h);
+            at += 1;
+            for &j in &nb[..m] {
+                if self.seen[j] == self.stamp || self.cell[j] == CL {
+                    continue;
+                }
+                if self.cell[j] == SH {
+                    self.seen[j] = self.stamp;
+                    self.flood.push(j);
+                } else if way.is_some_and(|x| x != j) {
+                    return true;
+                } else {
+                    way = Some(j);
+                }
+            }
+        }
+        match way {
+            _ if self.flood.len() >= total => true,
+            Some(j) => self.set(j, SH),
+            None => false,
+        }
+    }
+
+    /// What follows from the cells just decided.
+    fn follow(&mut self) -> bool {
+        let (w, h) = (self.w, self.h);
+        while let Some(c) = self.fresh.pop() {
+            let (x, y) = (c % w, c / w);
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    self.enqueue(self.region[ny * w + nx] as usize);
+                }
+            }
+            let (nb, m) = adj(c, w, h);
+            if self.cell[c] == SH {
+                for by in y.saturating_sub(1)..=y.min(h - 2) {
+                    for bx in x.saturating_sub(1)..=x.min(w - 2) {
+                        let t = by * w + bx;
+                        let b = [t, t + 1, t + w, t + w + 1];
+                        match b.iter().filter(|&&j| self.cell[j] == SH).count() {
+                            4 => return false,
+                            3 => {
+                                if let Some(&j) = b.iter().find(|&&j| self.cell[j] == UNK)
+                                    && !self.set(j, CL)
+                                {
+                                    return false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !self.exit(c) {
+                    return false;
+                }
+            } else {
+                for &j in &nb[..m] {
+                    if self.cell[j] == SH && !self.exit(j) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether every region beside `p` still has a placement that goes with
+    /// it: no equal shape touching, no 2×2 block.
+    fn supported(&self, p: &[usize; 4], k: u8, r: usize) -> bool {
+        let (w, h) = (self.w, self.h);
+        let mut beside = [usize::MAX; 16];
+        let mut n = 0;
+        for &i in p {
+            let (x, y) = (i % w, i / w);
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let q = self.region[ny * w + nx] as usize;
+                    if q != r && n < beside.len() && !beside[..n].contains(&q) {
+                        beside[n] = q;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        beside[..n].iter().all(|&q| {
+            let rest = &self.pl[q];
+            rest.is_empty()
+                || rest.len() > SUPPORT_CAP
+                || rest.iter().any(|o| {
+                    let oc = o.c.map(|c| c as usize);
+                    let touches = o.k == k
+                        && oc.iter().any(|&i| {
+                            let (nb, m) = adj(i, w, h);
+                            nb[..m].iter().any(|j| p.contains(j))
+                        });
+                    !touches && !makes_block(&oc, w, h, |j| p.contains(&j) || self.cell[j] == SH)
+                })
+        })
+    }
+
+    /// Drop the placements of region `r` that no longer fit and decide the
+    /// cells the rest agree on.
+    fn revise(&mut self, r: usize) -> bool {
+        let (w, h) = (self.w, self.h);
+        let shaded = self.cells_of[r].iter().filter(|&&c| self.cell[c as usize] == SH).count();
+        let mut pl = std::mem::take(&mut self.pl[r]);
+        let before = pl.len();
+        crate::work::tick(before + 1);
+        pl.retain(|p| {
+            let pc = p.c.map(|c| c as usize);
+            if pc.iter().any(|&c| self.cell[c] == CL) || pc.iter().filter(|&&c| self.cell[c] == SH).count() != shaded {
+                return false;
+            }
+            let clash = pc.iter().any(|&i| {
+                let (nb, m) = adj(i, w, h);
+                nb[..m].iter().any(|&j| {
+                    let rj = self.region[j] as usize;
+                    rj != r && self.cell[j] == SH && self.mask[rj] == 1 << p.k
+                })
+            });
+            !clash
+                && !makes_block(&pc, w, h, |j| self.cell[j] == SH)
+                && self.open(&pc, r as u32)
+                && self.supported(&pc, p.k, r)
+        });
+        let n = pl.len();
+        let mask = pl.iter().fold(0u8, |m, p| m | 1 << p.k);
+        let mut ok = n > 0;
+        // Neighbours look at a short list, and at a single shape.
+        let narrowed = mask != self.mask[r] && mask.count_ones() == 1 || n < before && n <= SUPPORT_CAP;
+        self.mask[r] = mask;
+        for at in 0..self.cells_of[r].len() {
+            if !ok {
+                break;
+            }
+            let c = self.cells_of[r][at];
+            let in_ = pl.iter().filter(|p| p.c.contains(&c)).count();
+            if in_ == n {
+                ok = self.set(c as usize, SH);
+            } else if in_ == 0 {
+                ok = self.set(c as usize, CL);
+            }
+        }
+        self.pl[r] = pl;
+        if ok && narrowed {
+            for at in 0..self.cells_of[r].len() {
+                let (nb, m) = adj(self.cells_of[r][at] as usize, w, h);
+                for &j in &nb[..m] {
+                    if self.region[j] as usize != r {
+                        self.enqueue(self.region[j] as usize);
+                    }
+                }
+            }
+        }
+        ok
+    }
+
+    /// Deduce until nothing changes. False on a contradiction, which only
+    /// knowledge left over from before a mend can cause.
+    fn run(&mut self) -> bool {
+        let mut ok = self.follow();
+        let mut at = 0;
+        while ok && at < self.queue.len() {
+            let r = self.queue[at] as usize;
+            at += 1;
+            self.queued[r] = false;
+            ok = self.revise(r) && self.follow();
+        }
+        for &r in &self.queue[at..] {
+            self.queued[r as usize] = false;
+        }
+        self.queue.clear();
+        self.fresh.clear();
+        ok
+    }
+
+    /// Solve from nothing; the regions left open.
+    fn prove(&mut self) -> Vec<u32> {
+        for r in 0..self.pl.len() {
+            self.reset(r);
+        }
+        let ok = self.run();
+        debug_assert!(ok, "the answer contradicts itself");
+        (0..self.pl.len() as u32).filter(|&r| !ok || self.pl[r as usize].len() != 1).collect()
+    }
+
+    /// Placements of region `r` through any of `through` that fit the answer
+    /// and what is known.
+    fn fitting(&self, through: &[usize], r: u32) -> usize {
+        let (w, h) = (self.w, self.h);
+        let mut count = 0;
+        for &c in through {
+            for (k, off) in orients() {
+                for a in 0..4 {
+                    if *k != SQUARE
+                        && let Some(p) = place(w, h, c, off, a)
+                        && p.iter().all(|&i| self.region[i] == r && self.cell[i] != CL)
+                        && fits(w, h, &p, *k, r, &self.region, &self.sol, &self.kinds)
+                    {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Change the board where region `r` is open: move a clear cell (with what
+    /// it would cut off) to a neighbouring region. The cells that changed.
+    fn mend(&mut self, r: usize, rng: &mut Rng) -> Vec<usize> {
+        let (w, h) = (self.w, self.h);
+        let own: Vec<usize> = self.cells_of[r].iter().map(|&c| c as usize).collect();
+        let outside = |g: &Local, c: usize| {
+            let (nb, m) = adj(c, w, h);
+            nb[..m].iter().any(|&j| g.region[j] as usize != r)
+        };
+        let mut border: Vec<usize> = own.iter().copied().filter(|&c| !self.sol[c] && outside(self, c)).collect();
+        rng.shuffle(&mut border);
+        // Cells of a rival placement first: moving one removes that rival.
+        if !self.pl[r].is_empty() {
+            let pick = rng.below(self.pl[r].len());
+            let n = self.pl[r].len();
+            let rival = (0..n).map(|i| self.pl[r][(pick + i) % n].c).find(|c| c.iter().any(|&c| !self.sol[c as usize]));
+            if let Some(rival) = rival {
+                border.sort_by_key(|&c| !rival.contains(&(c as u32)));
+            }
+        }
+        // The move that gives the fewest new placements in the taking region.
+        let mut best: Option<(usize, u32, Vec<usize>)> = None;
+        for &c in &border {
+            // What stays is what the tetromino reaches without `c`.
+            self.stamp += 1;
+            self.flood.clear();
+            let start = own.iter().copied().find(|&i| self.sol[i]).expect("its tetromino");
+            self.seen[c] = self.stamp;
+            self.seen[start] = self.stamp;
+            self.flood.push(start);
+            let mut at = 0;
+            while at < self.flood.len() {
+                let (nb, m) = adj(self.flood[at], w, h);
+                at += 1;
+                for &j in &nb[..m] {
+                    if self.seen[j] != self.stamp && self.region[j] as usize == r {
+                        self.seen[j] = self.stamp;
+                        self.flood.push(j);
+                    }
+                }
+            }
+            if own.len() - self.flood.len() > MAX_MOVED {
+                continue;
+            }
+            let moved: Vec<usize> = own.iter().copied().filter(|&i| i == c || self.seen[i] != self.stamp).collect();
+            let (nb, m) = adj(c, w, h);
+            let mut to: Vec<u32> = nb[..m].iter().map(|&j| self.region[j]).filter(|&q| q as usize != r).collect();
+            rng.shuffle(&mut to);
+            for &q in &to {
+                for &x in &moved {
+                    self.region[x] = q;
+                    self.cell[x] = UNK;
+                }
+                let wide = self.cells_of[q as usize].len() + moved.len() > WIDE;
+                let k = self.fitting(&moved, q) + 1000 * wide as usize;
+                for &x in &moved {
+                    self.region[x] = r as u32;
+                }
+                if best.as_ref().is_none_or(|b| k < b.0) {
+                    best = Some((k, q, moved.clone()));
+                }
+            }
+            if best.as_ref().is_some_and(|b| b.0 == 0) {
+                break;
+            }
+        }
+        // No move without a new rival: rather another tetromino, if one fits.
+        if best.as_ref().is_some_and(|b| b.0 > 0) {
+            let changed = self.swap(r, rng);
+            if !changed.is_empty() {
+                return changed;
+            }
+        }
+        if let Some((_, q, moved)) = best {
+            for &x in &moved {
+                self.region[x] = q;
+                self.cells_of[q as usize].push(x as u32);
+            }
+            self.cells_of[r].retain(|&x| self.region[x as usize] == r as u32);
+            return moved;
+        }
+        self.swap(r, rng)
+    }
+
+    /// Where no cell of `r` can leave: take another placement as its
+    /// tetromino, if the answer stays one.
+    fn swap(&mut self, r: usize, rng: &mut Rng) -> Vec<usize> {
+        let (w, h) = (self.w, self.h);
+        let old: Vec<usize> = self.cells_of[r].iter().map(|&c| c as usize).filter(|&c| self.sol[c]).collect();
+        let mut all = self.pl[r].clone();
+        rng.shuffle(&mut all);
+        for p in all {
+            let pc = p.c.map(|c| c as usize);
+            // The list may be from before a move out of the region.
+            if pc.iter().any(|&c| self.region[c] != r as u32)
+                || pc.iter().all(|&c| self.sol[c])
+                || !fits(w, h, &pc, p.k, r as u32, &self.region, &self.sol, &self.kinds)
+            {
+                continue;
+            }
+            for &c in &old {
+                self.sol[c] = false;
+            }
+            for &c in &pc {
+                self.sol[c] = true;
+            }
+            if self.still_joined(&old, pc[0]) {
+                self.kinds[r] = p.k;
+                return old.into_iter().chain(pc).collect();
+            }
+            for &c in &pc {
+                self.sol[c] = false;
+            }
+            for &c in &old {
+                self.sol[c] = true;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Whether the shaded cells are still one group after those of `old` were
+    /// replaced: all that touched them are reached from `from`, within
+    /// [`REACH`] cells.
+    fn still_joined(&mut self, old: &[usize], from: usize) -> bool {
+        let (w, h) = (self.w, self.h);
+        let mut want: Vec<usize> = Vec::new();
+        for &c in old {
+            let (nb, m) = adj(c, w, h);
+            want.extend(nb[..m].iter().filter(|&&j| self.sol[j]));
+        }
+        want.sort_unstable();
+        want.dedup();
+        let mut left = want.len();
+        self.stamp += 1;
+        self.flood.clear();
+        self.flood.push(from);
+        self.seen[from] = self.stamp;
+        left -= want.binary_search(&from).is_ok() as usize;
+        let mut at = 0;
+        while left > 0 && at < self.flood.len() && at < REACH {
+            let (nb, m) = adj(self.flood[at], w, h);
+            at += 1;
+            for &j in &nb[..m] {
+                if self.seen[j] != self.stamp && self.sol[j] {
+                    self.seen[j] = self.stamp;
+                    self.flood.push(j);
+                    left -= want.binary_search(&j).is_ok() as usize;
+                }
+            }
+        }
+        left == 0
+    }
+
+    /// Forget the regions around `changed` and deduce them afresh.
+    fn again(&mut self, changed: &[usize]) -> bool {
+        let (w, h) = (self.w, self.h);
+        let mut near: Vec<u32> = Vec::new();
+        for &c in changed {
+            let (x, y) = (c % w, c / w);
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    near.push(self.region[ny * w + nx]);
+                }
+            }
+        }
+        near.sort_unstable();
+        near.dedup();
+        for &r in &near {
+            self.reset(r as usize);
+        }
+        // Shaded groups beside what was forgotten may have one way out again.
+        for &r in &near {
+            for at in 0..self.cells_of[r as usize].len() {
+                let (nb, m) = adj(self.cells_of[r as usize][at] as usize, w, h);
+                for &j in &nb[..m] {
+                    if self.cell[j] == SH && !self.exit(j) {
+                        self.fresh.clear();
+                        return false;
+                    }
+                }
+            }
+        }
+        self.run()
+    }
+}
+
+/// Like [`make`], but the board has exactly one solution: it is mended where
+/// the solver is stuck until a solve from nothing decides every cell.
+fn make_unique(w: usize, h: usize, rng: &mut Rng) -> Result<(Vec<u32>, Vec<bool>), String> {
+    for _ in 0..SHADINGS {
+        let (owner, kinds) = shade(w, h, rng);
+        let sol: Vec<bool> = owner.iter().map(|&o| o != NONE).collect();
+        let region = grow_near(w, h, &owner, &sol, &kinds, rng);
+        let mut g = Local::new(w, h, region, sol, kinds);
+        let (mut best, mut since) = (usize::MAX, 0);
+        // Solve from nothing once, then only where the board changes; again
+        // from nothing to accept it, or after a contradiction.
+        let mut fresh = true;
+        let mut times = vec![0u16; g.pl.len()];
+        let mut open = g.prove();
+        while since < PATIENCE {
+            if open.is_empty() {
+                if fresh {
+                    return Ok((g.region, g.sol));
+                }
+                (open, fresh) = (g.prove(), true);
+                continue;
+            }
+            if open.len() < best {
+                (best, since) = (open.len(), 0);
+            } else {
+                since += 1;
+            }
+            rng.shuffle(&mut open);
+            let mut broke = false;
+            let batch = open.len() > g.pl.len().div_ceil(BATCH);
+            for &r in &open {
+                if g.pl[r as usize].len() == 1 {
+                    continue;
+                }
+                let mut changed = g.mend(r as usize, rng);
+                // A region that stays open may need its surroundings changed.
+                times[r as usize] += 1;
+                let t = times[r as usize] as usize;
+                if t > STUBBORN {
+                    let reach = 1 + t / 8;
+                    for turn in 0..1 + t / 3 {
+                        let c = g.cells_of[r as usize][rng.below(g.cells_of[r as usize].len())] as usize;
+                        let x = (c % w + rng.below(2 * reach + 1)).saturating_sub(reach).min(w - 1);
+                        let y = (c / w + rng.below(2 * reach + 1)).saturating_sub(reach).min(h - 1);
+                        let q = g.region[y * w + x] as usize;
+                        changed.extend(if turn % 2 == 0 { g.swap(q, rng) } else { g.mend(q, rng) });
+                    }
+                }
+                if !batch && !changed.is_empty() && !g.again(&changed) {
+                    broke = true;
+                    break;
+                }
+            }
+            broke |= batch;
+            fresh = broke;
+            open = if broke {
+                g.prove()
+            } else {
+                (0..g.pl.len() as u32).filter(|&r| g.pl[r as usize].len() != 1).collect()
+            };
+        }
+    }
+    Err("no board with one solution was found; try another seed or size".into())
+}
+
 struct LitsGame {
     w: usize,
     h: usize,
@@ -1465,6 +2139,95 @@ mod tests {
         assert!(game.status().starts_with(&format!("{} of {}", on.len() / 4, on.len() / 4)));
         click(&mut game, on[0], Button::Left);
         assert!(!game.solved());
+    }
+
+    fn unique(w: usize, h: usize, seed: u64) -> (Vec<u32>, Vec<bool>) {
+        let (region, sol) = make_unique(w, h, &mut Rng::new(seed)).unwrap();
+        let region = relabel(&region);
+        assert!(valid(w, h, &region, &sol), "{w}x{h} seed {seed}");
+        (region, sol)
+    }
+
+    #[test]
+    fn with_unique_on_small_boards_have_one_solution() {
+        for (w, h) in [(4, 4), (5, 4), (4, 7), (5, 5), (6, 5)] {
+            for seed in 0..12 {
+                let (region, _) = unique(w, h, seed * 13 + w as u64);
+                assert_eq!(brute_count(w, h, &region), 1, "{w}x{h} seed {seed}");
+            }
+        }
+    }
+
+    /// The other solver, searching, finds no second answer.
+    #[test]
+    fn with_unique_on_larger_boards_are_proved() {
+        for (w, h) in [(16, 16), (25, 20), (40, 40), (100, 70), (4, 100)] {
+            let (region, _) = unique(w, h, 1);
+            let nreg = *region.iter().max().unwrap() as usize + 1;
+            let mut g = Local::new(w, h, region.clone(), vec![false; w * h], vec![0; nreg]);
+            let (open, done) = crate::work::counted(|| g.prove());
+            assert!(open.is_empty(), "{w}x{h}: {} regions open", open.len());
+            crate::work::within(done, 400, w * h);
+            if w * h <= 500 {
+                let solver = Solver::new(w, h, &region, nreg);
+                let mut st = solver.initial();
+                assert!(solver.propagate(&mut st));
+                assert_eq!(solver.count(st, &mut usize::MAX.clone(), &mut Vec::new()), Some(1), "{w}x{h}");
+            }
+        }
+    }
+
+    /// Boards made before there was the choice, by a hash of their descriptions.
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        for (params, seed, before) in [
+            ("", "s1", 0x756D_2F51u32),
+            ("w=4,h=4", "s2", 0x141F_5B66),
+            ("w=6,h=6", "s3", 0xE3AE_E62D),
+            ("w=15,h=12", "s4", 0xF20F_7E0C),
+            ("w=16,h=15", "s5", 0x92E1_33B2),
+            ("w=17,h=15", "s6", 0xAE1C_87D9),
+            ("w=25,h=20", "s7", 0x17AE_4F70),
+            ("w=100,h=70", "s8", 0x5A70_BD87),
+            ("w=5,h=40", "s9", 0x687F_5CE8),
+        ] {
+            let hash = |params: &str| {
+                let d = crate::generate("lits", params, seed).unwrap();
+                d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+            };
+            assert_eq!(hash(params), before, "{params}");
+            assert_eq!(hash(&format!("{params},unique=off")), before, "{params}");
+        }
+    }
+
+    /// Run with `--release -- --ignored --nocapture unique_shape`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn unique_shape() {
+        for (w, h) in [(10, 10), (25, 20), (100, 70), (600, 400)] {
+            for on in [false, true] {
+                let mut rng = Rng::new(5);
+                let (region, _) = if on { make_unique(w, h, &mut rng).unwrap() } else { make(w, h, &mut rng) };
+                let mut size = std::collections::BTreeMap::new();
+                for r in region {
+                    *size.entry(r).or_insert(0usize) += 1;
+                }
+                let mut hist = [0usize; 7];
+                for &s in size.values() {
+                    hist[match s {
+                        4 => 0,
+                        5 => 1,
+                        6 => 2,
+                        7..=8 => 3,
+                        9..=11 => 4,
+                        12..=14 => 5,
+                        _ => 6,
+                    }] += 1;
+                }
+                let pct = hist.map(|c| 100 * c / size.len());
+                println!("{w}x{h} on={on}: {} regions; % of size 4,5,6,7-8,9-11,12-14,15+: {pct:?}", size.len());
+            }
+        }
     }
 
     #[test]
