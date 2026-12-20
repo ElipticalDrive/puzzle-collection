@@ -163,7 +163,7 @@ fn look<R: Rules + ?Sized>(rules: &R, k: usize, around: usize) -> (Vec<Mistake>,
     let (left, top) = ((k % cols * WINDOW) as f32, (k / cols * WINDOW) as f32);
     let (side, out) = (WINDOW as f32, around as f32);
     let view = View { x0: left - out, y0: top - out, x1: left + side + out, y1: top + side + out, scale: SCALE };
-    let mut canvas = Canvas::default();
+    let mut canvas = Canvas { plain: true, ..Canvas::default() };
     let theme = &Theme::LIGHT;
     rules.draw(&view, theme, &mut canvas);
     tick(canvas.cmds.len());

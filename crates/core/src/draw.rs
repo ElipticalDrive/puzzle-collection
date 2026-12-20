@@ -217,6 +217,9 @@ pub struct Canvas {
     /// that is not [`View::scale`] (it draws a small view as at a large one:
     /// web/app.js `DETAIL`); 0: it is.
     pub shown: f32,
+    /// Leave out what shows only a body's shape (Map Coloring's net and
+    /// shading on a surface with holes): the player can switch it off.
+    pub plain: bool,
     pub cmds: Vec<f32>,
     pub text: Vec<u8>,
 }

@@ -353,3 +353,24 @@ the least boards and 100,000 on the large ones:
 
 3000x3000 with 2,250,000 regions and 8 colours takes 5.3 s (8.8 s in
 WebAssembly).
+
+Such a board is drawn in relief (`map_relief.rs`): light and shade, and the lines
+of an even net on the rounded body's skin. What each hole does to the cells round
+it is worked out once, when the board is first drawn, in time linear in the cells:
+5 ms for 1000x700 natively, 0.6 ms for 300x200, 45 ms for the 465 holes of 64
+colours on 375x282. A frame costs what is in view.
+Panned frames in the page (1280x457 canvas) and the engine's share natively (for
+1280x800 pixels), without and with the relief, 8 colours:
+
+| Board, pixels a cell | Page | Native |
+|---|---|---|
+| 1000x700, 40 | 0.2, 0.3 ms | 0.02, 0.09 ms |
+| 1000x700, 12 | 0.6, 0.9 ms | 0.14, 0.32 ms |
+| 1000x700, 4 (native 3.6) | 4.9, 6.1 ms | 1.7, 3.5 ms |
+| 1000x700, 1 (native 0.5) | 10.5, 12.8 ms | 0.22, 0.84 ms |
+| 300x200, whole | 9.1, 11.1 ms | 1.4, 2.6 ms |
+| 60x40, whole | 0.6, 0.8 ms | 0.08, 0.13 ms |
+
+The relief is of the page, not of the game: `Canvas::plain` leaves it out,
+`efpc_relief` sets that, and the page keeps the player's choice (localStorage
+`efpc.relief`; `?relief=off` for one visit). So it is in no seed, save or record.

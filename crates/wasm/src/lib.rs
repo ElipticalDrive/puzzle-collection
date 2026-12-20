@@ -40,7 +40,7 @@ unsafe impl Sync for Shared {}
 
 static STATE: Shared = Shared(Mutex::new(State {
     play: None,
-    canvas: Canvas { shown: 0.0, cmds: Vec::new(), text: Vec::new() },
+    canvas: Canvas { shown: 0.0, plain: false, cmds: Vec::new(), text: Vec::new() },
     painter: None,
     out: Vec::new(),
     extent: [0.0; 4],
@@ -434,6 +434,13 @@ pub extern "C" fn efpc_set_tool(tool: u32) {
     if let Some(p) = state().play.as_mut() {
         p.set_tool(tool as usize);
     }
+}
+
+/// Whether drawing shows a body's shape (a net and shading) from now on, where
+/// a board has one. Of the page, not of the game: it is in no save.
+#[unsafe(no_mangle)]
+pub extern "C" fn efpc_relief(on: u32) {
+    state().canvas.plain = on == 0;
 }
 
 fn theme(dark: u32) -> &'static Theme {

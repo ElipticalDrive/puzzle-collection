@@ -404,3 +404,28 @@ fn window_times() {
         }
     }
 }
+
+/// On a surface with holes, where cells by the rims are in light and shade: a
+/// clash made there is found where it is, and a shaded board has no other red.
+#[test]
+fn a_clash_in_the_shade_is_found() {
+    let params = "w=40,h=30,n=90,c=7,surface=holes";
+    let mut play = start("map", params, "shade");
+    assert!(red(play.game()).is_empty() && all(play.game()).is_empty());
+    // Red on every region one can reach along the lower edge, the darkest part.
+    play.set_tool(0);
+    for x in 0..40 {
+        let before = play.game().status();
+        click(&mut play, x as f32 + 0.5, 29.5, Button::Left);
+        // A second click on a region clears it: not that.
+        if play.game().status() < before {
+            play.command(Command::Undo);
+        }
+    }
+    let (marks, found) = (red(play.game()), all(play.game()));
+    assert!(marks.iter().any(|m| m[3] > 28.0), "no clash at the lower edge");
+    assert!(marks.iter().all(|m| found.iter().any(|f| holds(&f.rect, m))), "a mark that is not found");
+    assert!(found.iter().all(|f| marks.iter().any(|m| holds(&f.rect, m))), "a mistake without a mark");
+    play.command(Command::Solve);
+    assert!(red(play.game()).is_empty() && all(play.game()).is_empty());
+}

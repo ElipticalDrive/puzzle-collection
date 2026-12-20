@@ -38,12 +38,14 @@
 use crate::cursor::frame;
 use crate::draw::{colour as colour_of, tint};
 use crate::game::cell_at;
+use crate::puzzles::map_relief::{Lit, Relief};
 use crate::puzzles::map_surface::{self, HOLE, Piece};
 use crate::save::{NEW_DRAGS, NEW_TARGET, OLD_DRAGS};
 use crate::{
     Act, Button, Canvas, Cursor, Game, Input, Keyed, ParamSpec, Params, Puzzle, Reader, Rng, Rules, Session, Theme,
     Tool, View, Writer, key,
 };
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
 pub struct Map;
@@ -118,6 +120,8 @@ impl Puzzle for Map {
          one may come up again somewhere else, its pieces being one region, coloured together. \
          Nothing is hidden there: regions that touch underneath also touch on top. \
          Pieces of one region are framed together under the pointer, and have the same letter while they have no colour. \
+         The slab is round at its edges: a net lies evenly on its skin, so its lines crowd where that turns down, and \
+         light falls on it from the upper left. The switch Relief above the board leaves both out. \
          Borders on such a surface are level and upright, and there is at most one region for every four cells. \
          With more than 12 colours a coloured region also shows its colour's number, if you zoom in enough. \
          Keys: the arrows move the cursor to the next region that way (or to the board's edge), and W, A, S, D \
@@ -378,6 +382,7 @@ fn parse(desc: &[u8]) -> Result<MapGame, String> {
         rep,
         pieces,
         wraps,
+        relief: OnceCell::new(),
         over: None,
         conflicts: 0,
         blank: 0,
@@ -1349,6 +1354,8 @@ struct MapGame {
     /// whether there are several.
     pieces: Option<Vec<Piece>>,
     wraps: Vec<bool>,
+    /// The surface's shape as it is drawn, from the first time it is.
+    relief: OnceCell<Relief>,
     /// The region under the pointer, if it is in several pieces.
     over: Option<u32>,
     /// Number of adjacent region pairs sharing a colour.
@@ -1835,7 +1842,8 @@ impl MapGame {
 
     /// What shows that the board bends down at its edges and holes: the line's
     /// colour creeps into cells there, and borders go on over the edge.
-    fn draw_rims(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
+    /// Where the board is in relief the shading has come down to there already.
+    fn draw_rims(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32, lit: Option<&Lit>) {
         const BANDS: [(f32, u32); 3] = [(0.36, 1), (0.22, 2), (0.1, 3)];
         const BEYOND: f32 = 0.2;
         let (x0, y0, x1, y1, _) = v.cells(self.w, self.h);
@@ -1856,8 +1864,8 @@ impl MapGame {
                 if open == [false; 4] {
                     continue;
                 }
-                let fill = self.fill(r, t, left);
-                for (d, part) in BANDS {
+                let fill = lit.and_then(|l| l.colour(x, y)).unwrap_or_else(|| self.fill(r, t, left));
+                for &(d, part) in if lit.is_some() { &BANDS[..0] } else { &BANDS[..] } {
                     let colour = tint(t.grid_bold, fill, part, 8);
                     if open[0] {
                         c.rect(fx, fy, d, 1.0, colour);
@@ -2092,12 +2100,18 @@ impl MapGame {
     fn paint(&self, v: &View, t: &Theme, c: &mut Canvas, left: f32) {
         let (w, h) = (self.w, self.h);
         let (x0, y0, x1, y1, s) = v.cells(w, h);
+        // On a surface with holes the cells have light and shade.
+        let px = if c.shown > 0.0 { c.shown } else { v.scale };
+        let relief =
+            (self.pieces.is_some() && !c.plain).then(|| self.relief.get_or_init(|| Relief::new(&self.cells, w, h)));
+        let few = self.c <= NUMBERED_ABOVE;
+        let lit = relief.map(|r| r.lit(&self.cells, (x0..x1, y0..y1, s), px, (few, t), |r| self.fill(r, t, left)));
         // Fills: one rectangle per horizontal run of equal colour.
         for y in (y0..y1).step_by(s) {
             let row = &self.cells[self.grid.first(0, y)..self.grid.first(w, y)];
             let shade = |x: usize| match row[x * self.grid.m] {
                 HOLE => t.bg,
-                r => self.fill(r, t, left),
+                r => lit.as_ref().and_then(|l| l.colour(x, y)).unwrap_or_else(|| self.fill(r, t, left)),
             };
             let mut x = x0;
             while x < x1 {
@@ -2128,9 +2142,13 @@ impl MapGame {
             }
         }
         if s == 1 && v.scale >= 4.0 {
+            if let Some((relief, lit)) = relief.zip(lit.as_ref()) {
+                lit.draw_fine(c);
+                relief.draw_net(lit, v, px, c);
+            }
             self.stripes(v, t, c);
             if self.pieces.is_some() {
-                self.draw_rims(v, t, c, left);
+                self.draw_rims(v, t, c, left, lit.as_ref());
             }
             // Borders, merged into runs. kind 1: plain, 2: two equal colours meet,
             // 3: a hole's outline.
@@ -3126,6 +3144,37 @@ mod tests {
         }
     }
 
+    /// `cargo test --release -p efpc-core --lib map::tests::relief_times -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn relief_times() {
+        for params in
+            ["w=60,h=40,n=240,c=8", "w=300,h=200,n=8000,c=8", "w=1000,h=700,n=100000,c=8", "w=375,h=282,n=9000,c=64"]
+        {
+            let desc = crate::generate("map", &format!("{params},surface=holes"), "time").unwrap();
+            let mut game = parse(&desc).unwrap();
+            game.apply(game.solve_move());
+            let start = std::time::Instant::now();
+            let _ = game.relief.set(Relief::new(&game.cells, game.w, game.h));
+            println!("{params}: the body {:.2?}", start.elapsed());
+            for (scale, shown) in [(0.5, 0.5), (2.6, 2.6), (48.0, 3.6), (12.0, 12.0), (40.0, 40.0)] {
+                let times = [true, false].map(|plain| {
+                    let mut c = Canvas { plain, shown, ..Canvas::default() };
+                    let (x1, y1) = (1280.0 / shown, 800.0 / shown);
+                    let view = View { x0: 0.0, y0: 0.0, x1, y1, scale };
+                    game.draw(&view, &Theme::LIGHT, &mut c);
+                    let start = std::time::Instant::now();
+                    for _ in 0..20 {
+                        c.clear();
+                        game.draw(&view, &Theme::LIGHT, &mut c);
+                    }
+                    (start.elapsed() / 20, c.cmds.len())
+                });
+                println!("    {shown} px a cell: {:.2?} without, {:.2?} with", times[0], times[1]);
+            }
+        }
+    }
+
     #[test]
     fn pruned_clues_are_all_needed() {
         let (adj, sol, mut clue, _) = make(30, 20, 60, 4, 7);
@@ -3564,6 +3613,72 @@ mod tests {
         }
         let flat = Params::parse(&SPEC, "w=20,h=20,c=8,surface=flat").unwrap();
         assert_eq!((flat.stable(), flat.kept()), ("w=20,h=20,n=40,c=8".into(), "w=20,h=20,n=40,c=8,m=1".into()));
+    }
+
+    /// Pictures of a board on a surface after some play, near and far out, in both themes.
+    fn surface_pictures(params: &str, canvas: impl Fn() -> Canvas) -> (u64, Play) {
+        let desc = crate::generate("map", params, "relief").unwrap();
+        let mut play = Play::new("map", params, "relief", &desc).unwrap();
+        let (w, h) = play.game().size();
+        let mut rng = Rng::new(2);
+        let mut pictures = Vec::new();
+        for k in 0..40 {
+            let (x, y) = (rng.below(w as usize * 8) as f32 / 8.0, rng.below(h as usize * 8) as f32 / 8.0);
+            play.set_tool(k % 3);
+            play.input(&Input::Down { x, y, button: Button::Left });
+            if k % 3 == 0 {
+                play.input(&Input::Drag { x: w - x, y, button: Button::Left });
+            }
+            for scale in [0.7, 5.0, 30.0] {
+                let mut c = canvas();
+                let theme = if k % 2 == 0 { &Theme::LIGHT } else { &Theme::DARK };
+                play.game().draw(&View { x0: 1.5, y0: 0.0, x1: w, y1: h, scale }, theme, &mut c);
+                pictures.extend(c.cmds.iter().flat_map(|v| v.to_bits().to_le_bytes()));
+                pictures.extend(c.text);
+            }
+            play.input(&Input::Up { x: w - x, y, button: Button::Left });
+        }
+        (hash(pictures), play)
+    }
+
+    /// Switched off, the relief leaves the drawing of a surface what it was
+    /// before there was any (values taken then); and it is in no save.
+    #[test]
+    fn the_relief_can_be_left_out() {
+        const WERE: [(&str, u64); 2] = [
+            ("w=40,h=30,n=90,c=7,surface=holes", 8736960439066611744),
+            ("w=64,h=50,n=200,c=14,surface=holes", 7643503338568309916),
+        ];
+        for (params, were) in WERE {
+            let plain = || Canvas { plain: true, ..Canvas::default() };
+            let (off, one) = surface_pictures(params, plain);
+            let (on, other) = surface_pictures(params, Canvas::default);
+            assert_eq!(off, were, "{params}");
+            assert!(on != off && one.save() == other.save());
+        }
+        // A flat board has none.
+        let flat = "w=30,h=20,n=60,c=7";
+        let plain = || Canvas { plain: true, ..Canvas::default() };
+        assert_eq!(surface_pictures(flat, plain).0, surface_pictures(flat, Canvas::default).0);
+    }
+
+    /// What the relief adds to a frame is bound by the cells in view.
+    #[test]
+    fn a_frame_in_relief_costs_what_is_in_view() {
+        let desc = crate::generate("map", "w=300,h=200,n=8000,c=8,surface=holes", "work").unwrap();
+        let game = parse(&desc).unwrap();
+        for (x0, y0, scale) in [(0.0, 0.0, 5.0), (100.0, 60.0, 12.0), (260.0, 170.0, 40.0)] {
+            let mut sizes = [true, false].map(|plain| {
+                let mut c = Canvas { plain, ..Canvas::default() };
+                let view = View { x0, y0, x1: x0 + 1000.0 / scale, y1: y0 + 600.0 / scale, scale };
+                game.draw(&view, &Theme::LIGHT, &mut c);
+                c.cmds.len()
+            });
+            sizes[1] -= sizes[0];
+            let cells = (1000.0 / scale).min(300.0 - x0) * (600.0 / scale).min(200.0 - y0);
+            println!("{scale} px a cell: {sizes:?} numbers for {cells} cells");
+            assert!(sizes[1] as f32 <= 70.0 * cells, "{sizes:?} for {cells}");
+        }
     }
 
     /// Every piece is drawn, and a save of play on a surface resumes.

@@ -36,6 +36,7 @@ pub mod lits;
 pub mod longestrun;
 pub mod magnets;
 pub mod map;
+mod map_relief;
 mod map_surface;
 pub mod masyu;
 pub mod mines;

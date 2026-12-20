@@ -122,6 +122,21 @@ function setFullDetail(on) {
   requestRender();
 }
 
+/** `?relief=on` or `off` forces the setting without remembering it. */
+let reliefChoice = new URLSearchParams(location.search).get('relief') || null;
+
+/** Whether a board that is the top of a rounded body shows it, by a net and shading. A matter of the view: in no save, address or record. */
+function reliefOn() {
+  return (reliefChoice ?? store.get('efpc.relief')) !== 'off';
+}
+
+function setRelief(on) {
+  reliefChoice = on ? 'on' : 'off';
+  store.set('efpc.relief', reliefChoice);
+  engine.setRelief(on);
+  requestRender();
+}
+
 /** The scale to ask the engine for, showing the world rectangle up to (x1, y1) at `s`. */
 function engineScale(s, x1, y1) {
   const [w, h] = engine.size();
@@ -1170,6 +1185,23 @@ function showChips() {
     detail.setAttribute('aria-checked', String(fullDetail()));
   });
   box.append(detail);
+
+  engine.setRelief(reliefOn());
+  if (valuesOf(params).surface === 'holes') {
+    const relief = document.createElement('button');
+    relief.type = 'button';
+    relief.id = 'relief';
+    relief.className = 'chip switch';
+    relief.textContent = 'Relief';
+    relief.title = 'Show the rounded surface by shading and a net stretched over it';
+    relief.setAttribute('role', 'switch');
+    relief.setAttribute('aria-checked', String(reliefOn()));
+    relief.addEventListener('click', () => {
+      setRelief(!reliefOn());
+      relief.setAttribute('aria-checked', String(reliefOn()));
+    });
+    box.append(relief);
+  }
 
   if (!puzzle.animated) return;
   const toggle = document.createElement('button');

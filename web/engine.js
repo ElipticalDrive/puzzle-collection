@@ -220,6 +220,9 @@ export class Engine {
 
   background(dark) { return this.#x.efpc_background(dark ? 1 : 0); }
 
+  /** Whether `draw` shows a body's shape (a net and shading) where a board has one. */
+  setRelief(on) { this.#x.efpc_relief(on ? 1 : 0); }
+
   /**
    * Draw the world rectangle at `scale` device pixels per unit, with the last
    * move `t` of the way done (1: the board at rest). The returned

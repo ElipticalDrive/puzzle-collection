@@ -259,6 +259,62 @@ async def surface(board):
     return f"{len(framed)} regions framed under the pointer, gone when it leaves"
 
 
+async def relief(board):
+    """The switch Relief: the net and shading go and come back, over a reload too, and the game, its
+    address, its save and its clock stay. A flat map has no such switch."""
+    page, params = board.page, "w=40,h=30,n=90,c=7,s=0,surface=holes"
+    await board.open("map", params, "demo")
+    await board.fitted(40, 30)
+    await board.mouse("mouseMoved", [5, 5])
+    start = await board.status()
+    # Along the lower edge, in the band: the first cell a click colours.
+    for cell in [(x + 0.5, 28.5) for x in range(40)]:
+        await board.click(*cell)
+        if await board.status() != start:
+            break
+    played, address = await board.status(), await page.js("location.hash")
+    check(played != start, "no click coloured a region")
+    await board.mouse("mouseMoved", [5, 5])
+    checked = "document.getElementById('relief')?.getAttribute('aria-checked')"
+    on = await board.picture()
+    await board.button("relief")
+    off = await board.picture()
+    check(off != on and await page.js(checked) == "false", "the switch changed nothing")
+    check(await board.status() == played and await page.js("location.hash") == address, "the switch changed the game")
+    await board.reload()
+    check(await board.status() == played and await page.js(checked) == "false", "a reload lost the game or the choice")
+    await board.mouse("mouseMoved", [5, 5])
+    # The bars round a game taken up again are a little taller: its pictures are compared among themselves.
+    await board.fitted(40, 30)
+    off = await board.picture()
+    await board.button("relief")
+    on = await board.picture()
+    check(on != off, "the switch changed nothing after a reload")
+    await board.button("relief")
+    check(await board.picture() == off, "switched off again it is another picture")
+    await board.button("relief")
+    check(await board.picture() == on, "switched on again it is another picture")
+    note = json.loads(await page.js("localStorage['efpc.play.map'] ?? 'null'"))
+    check(note is None or note["key"] == f"{params}/demo", f"the clock is of another game: {note}")
+    # A held drag along the band, light and dark (for PAGE_SHOTS).
+    path = [await board.at(*cell), await board.at(25.5, 28.5), await board.at(18.5, 26.5)]
+    await board.mouse("mousePressed", path[0], button="left", buttons=1, clickCount=1)
+    for a, b in zip(path, path[1:]):
+        for i in range(1, 13):
+            point = [a[k] + (b[k] - a[k]) * i / 12 for k in (0, 1)]
+            await board.mouse("mouseMoved", point, button="left", buttons=1)
+    for theme in ("light", "dark"):
+        await page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": theme}])
+        check(await board.picture() != on, "a held drag showed nothing")
+        await board.shot(f"relief-held-{theme}")
+    await page.call("Emulation.setEmulatedMedia", features=[])
+    await board.mouse("mouseMoved", path[0], button="left", buttons=1)
+    await board.mouse("mouseReleased", path[0], button="left", buttons=0, clickCount=1)
+    await board.open("map", "w=8,h=8,n=10,c=7", "flat")
+    check(await page.js(checked) is None, "a flat map has the switch")
+    return "Map Coloring's relief switched off and on: the game, its address and clock stay, a reload keeps the choice"
+
+
 async def greys(board):
     await board.open("map", "w=8,h=8,n=10,c=4", "greys")
     start = await board.picture()
@@ -1655,7 +1711,7 @@ async def true_chips(board):
 
 
 PARTS = [("true chips", true_chips), ("records", records), ("renamed setting", renamed_setting), ("tree lanes", tree_lanes), ("beside the board", beside_the_board), ("the hand", the_hand), ("right drag by touch", right_drag_by_touch), ("narrow screens", narrow_screens),
-         ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("mistakes", mistakes), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("surface", surface), ("greys", greys), ("grey tints", grey_tints),
+         ("turned screen", turned), ("full screen", full_screen), ("view follows", follows), ("mistakes", mistakes), ("undo tree", undo_tree), ("Masyu drag", masyu_drag), ("Map drag", map_drag), ("triangles", triangles), ("surface", surface), ("relief", relief), ("greys", greys), ("grey tints", grey_tints),
          ("grey list", grey_list), ("own colours", own_colours),
          ("open space", open_space), ("carried out", carried_out),
          ("pan and zoom", pan_and_zoom), ("drag to pan", drag_to_pan),
