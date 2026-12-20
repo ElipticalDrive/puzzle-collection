@@ -87,9 +87,14 @@ static SPEC: [ParamSpec; 6] = [
     ParamSpec::int("c", "Colours", 3, MAX_COLOURS as i64, 4),
     // Was the directions in 90 degrees: 1 square, 2 diagonal too.
     ParamSpec::int("s", "Border slopes x, 1/x up to", 0, MAX_SLOPE as i64, 0).added().was("m", 1),
-    ParamSpec::choice("surface", "Surface (with holes: from 5 colours, slopes 0)", &["flat", "holes"], 0)
-        .added()
-        .unsaid(),
+    ParamSpec::choice(
+        "surface",
+        "Surface (with holes: from 5 colours, slopes 0)",
+        &["flat", "holes", "round-holes"],
+        0,
+    )
+    .added()
+    .unsaid(),
 ];
 
 impl Puzzle for Map {
@@ -121,6 +126,7 @@ impl Puzzle for Map {
          On a surface with holes as many regions touch each other as there are colours, so all of them are needed. \
          The board is then the top of a slab: at its edges and round its holes regions go on to the underside, and \
          one may come up again somewhere else, its pieces being one region, coloured together. \
+         Round holes lie anywhere and differ in size, plain holes lie in rows. \
          Nothing is hidden there: regions that touch underneath also touch on top. \
          Pieces of one region are framed together under the pointer, and have the same letter while they have no colour. \
          The slab is round at its edges: a net lies evenly on its skin, so its lines crowd where that turns down, and \
@@ -144,12 +150,12 @@ impl Puzzle for Map {
             ("Tight, 3 colours", "w=30,h=20,n=60,c=3,s=0,surface=flat"),
             ("Diagonal borders, 4 colours", "w=30,h=20,n=60,c=4,s=1,surface=flat"),
             ("Slanting borders, 4 colours", "w=30,h=20,n=60,c=4,s=3,surface=flat"),
-            ("One hole, 5 colours", "w=30,h=20,n=50,c=5,s=0,surface=holes"),
-            ("One hole, 7 colours", "w=40,h=30,n=90,c=7,s=0,surface=holes"),
-            ("Two holes, 8 colours", "w=60,h=40,n=240,c=8,s=0,surface=holes"),
+            ("One hole, 5 colours", "w=30,h=20,n=50,c=5,s=0,surface=round-holes"),
+            ("One hole, 7 colours", "w=40,h=30,n=90,c=7,s=0,surface=round-holes"),
+            ("Two holes, 8 colours", "w=60,h=40,n=240,c=8,s=0,surface=round-holes"),
             ("Large, 5 colours, flat", "w=60,h=40,n=300,c=5,s=0,surface=flat"),
-            ("Huge, 6 colours", "w=200,h=140,n=4000,c=6,s=0,surface=holes"),
-            ("Continental, 8 colours", "w=1000,h=700,n=100000,c=8,s=0,surface=holes"),
+            ("Huge, 6 colours", "w=200,h=140,n=4000,c=6,s=0,surface=round-holes"),
+            ("Continental, 8 colours", "w=1000,h=700,n=100000,c=8,s=0,surface=round-holes"),
         ]
     }
 
@@ -157,7 +163,7 @@ impl Puzzle for Map {
         let c = p.usize("c");
         if holes(p) {
             p.set("s", 0);
-            let (long, short) = map_surface::least_sides(c);
+            let (long, short) = map_surface::least_sides(c, laid_out(p));
             let (w, h) = (p.usize("w"), p.usize("h"));
             let (w, h) = if w >= h { (w.max(long), h.max(short)) } else { (w.max(short), h.max(long)) };
             p.set("w", w as i64);
@@ -190,7 +196,8 @@ impl Puzzle for Map {
         if holes(p) {
             let mut p = p.clone();
             self.adjust(&mut p);
-            return Ok(with_holes(p.usize("w"), p.usize("h"), p.usize("n"), p.usize("c"), rng));
+            let forces = laid_out(&p);
+            return Ok(with_holes(p.usize("w"), p.usize("h"), p.usize("n"), p.usize("c"), forces, rng));
         }
         let (w, h, c, s) = (p.usize("w"), p.usize("h"), p.usize("c"), p.usize("s"));
         let n = p.usize("n").clamp(2, most_regions(w, h, s));
@@ -242,7 +249,12 @@ impl Puzzle for Map {
 
 /// Whether the map is asked for on a surface with holes, and can be.
 fn holes(p: &Params) -> bool {
-    p.get("surface") == 1 && p.usize("c") >= map_surface::LEAST_COLOURS
+    p.get("surface") > 0 && p.usize("c") >= map_surface::LEAST_COLOURS
+}
+
+/// Whether the holes lie where forces put them, not in rows.
+fn laid_out(p: &Params) -> bool {
+    p.get("surface") == 2
 }
 
 /// Region ids, run-length encoded; of a hole the number of regions.
@@ -268,9 +280,9 @@ fn write_colours(sol: &[u8], clue: &[bool], out: &mut Writer) {
 /// The description of a map on a surface with holes: marked 0, 1, then as a
 /// map of squares, and last the cells of the underside, which play does not
 /// need: they show that the surface is there.
-fn with_holes(w: usize, h: usize, n: usize, c: usize, rng: &mut Rng) -> Vec<u8> {
+fn with_holes(w: usize, h: usize, n: usize, c: usize, forces: bool, rng: &mut Rng) -> Vec<u8> {
     let grid = Lattice::new(w, h, 0, 0);
-    let (cells, count) = map_surface::grown(w, h, n, c, rng);
+    let (cells, count) = map_surface::grown(w, h, n, c, forces, rng);
     // The regions that all touch each other get their colours first: they need
     // them all, and whatever is merged later, these stay apart.
     let mut first: Vec<u32> = (0..c as u32).collect();
@@ -3812,6 +3824,8 @@ mod tests {
             ("w=9,h=9,c=4,s=2,surface=holes", "w=9,h=9,n=20,c=4,s=2,surface=flat"),
             ("w=9,h=9,c=5,s=2,surface=holes", "w=27,h=18,n=40,c=5,s=0,surface=holes"),
             ("w=9,h=12,n=2,c=5,surface=holes", "w=18,h=27,n=5,c=5,s=0,surface=holes"),
+            ("w=9,h=9,c=5,s=2,surface=round-holes", "w=23,h=15,n=40,c=5,s=0,surface=round-holes"),
+            ("w=9,h=9,c=4,surface=round-holes", "w=9,h=9,n=40,c=4,s=0,surface=flat"),
             ("w=9,h=9,c=8", "w=9,h=9,n=40,c=8,s=0,surface=flat"),
         ] {
             assert_eq!(n(asked), shown);
@@ -3823,6 +3837,44 @@ mod tests {
         }
         let flat = Params::parse(&SPEC, "w=20,h=20,c=8,surface=flat").unwrap();
         assert_eq!((flat.stable(), flat.kept()), ("w=20,h=20,n=40,c=8".into(), "w=20,h=20,n=40,c=8,m=1".into()));
+    }
+
+    /// Boards with their holes in rows are what they were before holes could
+    /// lie anywhere (values taken then).
+    #[test]
+    fn boards_with_holes_in_rows_are_what_they_were() {
+        const WERE: [(&str, u64); 7] = [
+            ("w=27,h=18,n=40,c=5", 2143158933354671473),
+            ("w=30,h=20,n=50,c=5", 1276458705905846567),
+            ("w=200,h=140,n=4000,c=6", 13141609948025637034),
+            ("w=40,h=30,n=90,c=7", 2382566707260115948),
+            ("w=60,h=40,n=240,c=8", 11751646937480605618),
+            ("w=90,h=64,n=700,c=12", 17923809433467665504),
+            ("w=375,h=282,n=9000,c=64", 13277893792348990930),
+        ];
+        for (params, were) in WERE {
+            let made = (0..6).flat_map(|seed: u8| {
+                crate::generate("map", &format!("{params},surface=holes"), &seed.to_string()).unwrap()
+            });
+            assert_eq!(hash(made), were, "{params}");
+        }
+    }
+
+    /// Boards laid out by forces are the same on every machine, and stay so.
+    #[test]
+    fn boards_laid_out_by_forces_stay_what_they_are() {
+        const ARE: [(&str, u64); 4] = [
+            ("w=23,h=15,n=40,c=5", 3917657218780506002),
+            ("w=40,h=30,n=90,c=7", 783494037238798182),
+            ("w=200,h=140,n=4000,c=8", 16962758891433389307),
+            ("w=313,h=235,n=9000,c=64", 4068005982623883234),
+        ];
+        for (params, are) in ARE {
+            let made = (0..6).flat_map(|seed: u8| {
+                crate::generate("map", &format!("{params},surface=round-holes"), &seed.to_string()).unwrap()
+            });
+            assert_eq!(hash(made), are, "{params}");
+        }
     }
 
     /// Pictures of a board on a surface after some play, near and far out, in both themes.

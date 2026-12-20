@@ -18,7 +18,8 @@
 //!    with both faces given, is stretched over the board. It has the least
 //!    number of holes a surface needs for that many ([`PATTERNS`]), or a few
 //!    more ([`ladder`]).
-//! 2. The holes get their outlines ([`erode`]).
+//!    Or forces lay it out, for roundish holes anywhere ([`by_forces`]).
+//! 2. The holes get their outlines ([`erode`]; the forces' have theirs).
 //! 3. Of each planted region only what it cannot do without is kept: one
 //!    contact with each of the others, and ways from there to a rim, where its
 //!    underside holds it together.
@@ -28,27 +29,30 @@
 //! 5. All others get a cell on top, and everything grows until top is full.
 
 use super::map::find;
+use super::map_forces::laid_out;
 use crate::Rng;
 use std::ops::Range;
 
 /// In place of a region: a hole.
 pub(super) const HOLE: u32 = u32::MAX;
-const FREE: u32 = u32::MAX - 1;
+pub(super) const FREE: u32 = u32::MAX - 1;
 /// The fewest colours that need a surface with a hole.
 pub(super) const LEAST_COLOURS: usize = 5;
 /// The least side of a pattern's cell on the board.
 const LEAST_CELL: usize = 3;
+/// The same where forces lay the pattern out and have little room.
+const LEAST_LAID_OUT: usize = 2;
 /// A hole in a [`Pattern`].
-const GAP: u8 = u8::MAX;
+pub(super) const GAP: u8 = u8::MAX;
 
 /// Regions that all touch each other, as small as they go: both faces of a
 /// slab, holes marked [`GAP`] and a cell apart from each other and the edge.
 #[derive(Clone)]
-struct Pattern {
-    w: usize,
-    h: usize,
-    top: Vec<u8>,
-    under: Vec<u8>,
+pub(super) struct Pattern {
+    pub w: usize,
+    pub h: usize,
+    pub top: Vec<u8>,
+    pub under: Vec<u8>,
 }
 
 /// Patterns with the least number of holes there can be, ⌈(c-3)(c-4)/12⌉, found
@@ -150,7 +154,7 @@ impl Pattern {
     }
 
     /// The holes as columns and rows.
-    fn holes(&self) -> Vec<(Range<usize>, Range<usize>)> {
+    pub fn holes(&self) -> Vec<(Range<usize>, Range<usize>)> {
         let gap = |x: usize, y: usize| x < self.w && y < self.h && self.top[y * self.w + x] == GAP;
         let mut out = Vec::new();
         for y in 1..self.h {
@@ -171,10 +175,13 @@ impl Pattern {
     }
 }
 
-/// The least sides of a board with `c` colours, the longer one first.
-pub(super) fn least_sides(c: usize) -> (usize, usize) {
+/// The least sides of a board with `c` colours, the longer one first, with
+/// its holes laid out by forces or in rows.
+pub(super) fn least_sides(c: usize, forces: bool) -> (usize, usize) {
     let p = pattern(c);
-    (LEAST_CELL * p.w.max(p.h), LEAST_CELL * p.w.min(p.h))
+    // Forces need two and a half cells for each of the pattern's to move anything.
+    let side = |cells: usize| if forces { (5 * cells).div_ceil(2) } else { LEAST_CELL * cells };
+    (side(p.w.max(p.h)), side(p.w.min(p.h)))
 }
 
 /// The most regions: one for every four cells.
@@ -183,20 +190,20 @@ pub(super) fn most_regions(w: usize, h: usize) -> usize {
 }
 
 /// Where each of the `parts` of a side of `length` begins, and its end.
-fn lines(length: usize, parts: usize, rng: &mut Rng) -> Vec<usize> {
+fn lines(length: usize, parts: usize, least: usize, rng: &mut Rng) -> Vec<usize> {
     let shares: Vec<usize> = (0..parts).map(|_| 2 + rng.below(4)).collect();
-    let (total, more) = (shares.iter().sum::<usize>(), length - LEAST_CELL * parts);
+    let (total, more) = (shares.iter().sum::<usize>(), length - least * parts);
     let mut sum = 0;
     let mut out = vec![0];
     for (k, share) in shares.iter().enumerate() {
         sum += share;
-        out.push(LEAST_CELL * (k + 1) + more * sum / total);
+        out.push(least * (k + 1) + more * sum / total);
     }
     out
 }
 
 /// The cells beside cell `i` of a `w`×`h` face.
-fn beside(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
+pub(super) fn beside(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
     let x = i % w;
     let sides =
         [(x > 0).then(|| i - 1), (x + 1 < w).then_some(i + 1), i.checked_sub(w), Some(i + w).filter(|&j| j < w * h)];
@@ -263,15 +270,11 @@ fn erode(w: usize, h: usize, rng: &mut Rng) -> Vec<bool> {
     hole
 }
 
-/// A [`Pattern`] on a `w`×`h` board: its top and its underside. The holes are
-/// made to look well with regions `width` cells wide, and with irregular
-/// outlines, or (`None`) fill their place in the pattern. `None` if a region
-/// is not in one piece then, or no longer touches all others.
-fn stretched(w: usize, h: usize, c: usize, width: Option<f64>, rng: &mut Rng) -> Option<(Vec<u32>, Vec<u32>)> {
-    let size = w * h;
-    // Some way round.
+/// The pattern for `c` colours, some way round in which its cells can be
+/// `least` long on a `w`×`h` board.
+fn some_way_round(w: usize, h: usize, c: usize, least: usize, rng: &mut Rng) -> Pattern {
     let mut p = pattern(c);
-    let fits = |p: &Pattern| LEAST_CELL * p.w <= w && LEAST_CELL * p.h <= h;
+    let fits = |p: &Pattern| least * p.w <= w && least * p.h <= h;
     let turned = p.turned();
     if !fits(&p) || (fits(&turned) && rng.below(2) == 0) {
         p = turned;
@@ -282,7 +285,43 @@ fn stretched(w: usize, h: usize, c: usize, width: Option<f64>, rng: &mut Rng) ->
             p = p.turned();
         }
     }
-    let (xs, ys) = (lines(w, p.w, rng), lines(h, p.h, rng));
+    p
+}
+
+/// A [`Pattern`] as forces lay it out on a `w`×`h` board: its top and its
+/// underside. Try after try is calmer; the last one is the pattern itself.
+fn by_forces(w: usize, h: usize, c: usize, width: f64, rng: &mut Rng) -> (Vec<u32>, Vec<u32>) {
+    const TRIES: usize = 12;
+    let (long, short) = least_sides(c, false);
+    let least = if w.max(h) >= long && w.min(h) >= short { LEAST_CELL } else { LEAST_LAID_OUT };
+    for k in 0..TRIES {
+        let p = some_way_round(w, h, c, least, rng);
+        let (xs, ys) = (lines(w, p.w, least, rng), lines(h, p.h, least, rng));
+        let Some((mut top, mut under)) = laid_out(&p, (&xs, &ys), width, k as f64 / TRIES as f64, rng) else {
+            continue;
+        };
+        if settle(&mut top, &mut under, (w, h), c, true, rng) {
+            return (top, under);
+        }
+    }
+    stretched(w, h, c, least, None, rng).expect("a pattern holds together")
+}
+
+/// A [`Pattern`] on a `w`×`h` board, its cells at least `least` long: its top and its underside. The holes are
+/// made to look well with regions `width` cells wide, and with irregular
+/// outlines, or (`None`) fill their place in the pattern. `None` if a region
+/// is not in one piece then, or no longer touches all others.
+fn stretched(
+    w: usize,
+    h: usize,
+    c: usize,
+    least: usize,
+    width: Option<f64>,
+    rng: &mut Rng,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let size = w * h;
+    let p = some_way_round(w, h, c, least, rng);
+    let (xs, ys) = (lines(w, p.w, least, rng), lines(h, p.h, least, rng));
     let (mut top, mut under) = (vec![FREE; size], vec![FREE; size]);
     for y in 0..p.h {
         for x in 0..p.w {
@@ -325,13 +364,14 @@ fn stretched(w: usize, h: usize, c: usize, width: Option<f64>, rng: &mut Rng) ->
             under[y * w + cols.start..y * w + cols.end].copy_from_slice(&top[y * w + cols.start..y * w + cols.end]);
         }
     }
-    settle(&mut top, &mut under, (w, h), c, rng).then_some((top, under))
+    settle(&mut top, &mut under, (w, h), c, false, rng).then_some((top, under))
 }
 
 /// Where a hole does not fill its place, a region's end underneath may no
 /// longer reach it: such cells go to the regions round them. False if one
 /// cannot be put right so, or two of the `c` regions do not touch on top.
-fn settle(top: &mut [u32], under: &mut [u32], (w, h): (usize, usize), c: usize, rng: &mut Rng) -> bool {
+/// Loose cells at a rim are only put right if asked to `mend` them.
+fn settle(top: &mut [u32], under: &mut [u32], (w, h): (usize, usize), c: usize, mend: bool, rng: &mut Rng) -> bool {
     let size = w * h;
     // Until no cell moves: what is freed here may have joined other cells.
     for _ in 0..4 {
@@ -377,9 +417,14 @@ fn settle(top: &mut [u32], under: &mut [u32], (w, h): (usize, usize), c: usize, 
             }
             return touch.iter().all(|t| *t);
         }
-        if (0..parts.len() as u32).any(|p| loose(p) && parts[p as usize].2) {
-            return false;
-        }
+        let scraps: Vec<usize> = if (0..parts.len() as u32).any(|p| loose(p) && parts[p as usize].2) {
+            if !mend {
+                return false;
+            }
+            (0..size).filter(|&i| loose(part[i]) && is_rim(top, i, w, h)).collect()
+        } else {
+            Vec::new()
+        };
         for (k, face) in [&mut *top, &mut *under].into_iter().enumerate() {
             let mut frontier = Vec::new();
             for i in (0..size).filter(|&i| loose(part[k * size + i])) {
@@ -388,6 +433,9 @@ fn settle(top: &mut [u32], under: &mut [u32], (w, h): (usize, usize), c: usize, 
             }
             frontier.retain(|&j| face[j as usize] < FREE);
             spread(face, (w, h), frontier, size, rng);
+        }
+        for i in scraps {
+            under[i] = top[i];
         }
     }
     false
@@ -430,16 +478,20 @@ fn nest(from: usize, to: usize, m: usize, regions: &mut Range<u32>, rng: &mut Rn
 /// A map of at most `n` regions on a `w`×`h` slab, of which the first `c` all
 /// touch each other: the cells of the top, then those of the underside, and
 /// how many regions there are.
-pub(super) fn grown(w: usize, h: usize, n: usize, c: usize, rng: &mut Rng) -> (Vec<u32>, usize) {
+pub(super) fn grown(w: usize, h: usize, n: usize, c: usize, forces: bool, rng: &mut Rng) -> (Vec<u32>, usize) {
     let size = w * h;
     // About the width of a region.
     let width = (size as f64 / n as f64).sqrt();
 
     // With full holes, as the pattern has them, it always holds together.
-    let (top, mut under) = (0..8)
-        .find_map(|_| stretched(w, h, c, Some(width), rng))
-        .or_else(|| stretched(w, h, c, None, rng))
-        .expect("a pattern holds together");
+    let (top, mut under) = if forces {
+        by_forces(w, h, c, width, rng)
+    } else {
+        (0..8)
+            .find_map(|_| stretched(w, h, c, LEAST_CELL, Some(width), rng))
+            .or_else(|| stretched(w, h, c, LEAST_CELL, None, rng))
+            .expect("a pattern holds together")
+    };
 
     // One contact of each two planted regions, and the ways from there to a rim.
     let rim: Vec<u32> = (0..size).filter(|&i| top[i] != HOLE && is_rim(&top, i, w, h)).map(|i| i as u32).collect();
@@ -828,10 +880,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn maps_on_surfaces_are_whole_show_all_touches_and_need_their_colours() {
+    /// Boards of all kinds with the holes laid out so.
+    fn all_boards_hold(surface: &str, forces: bool) {
         for c in (5..=16).chain([21, 64]) {
-            let (long, short) = least_sides(c);
+            let (long, short) = least_sides(c, forces);
             for seed in 0..if c < 10 {
                 40
             } else if c < 20 {
@@ -847,7 +899,7 @@ mod tests {
                 };
                 for n in [c, c + 7, w * h / 20, w * h / 8, w * h / 4] {
                     let n = n.max(c);
-                    let params = format!("w={w},h={h},n={n},c={c},surface=holes");
+                    let params = format!("w={w},h={h},n={n},c={c},surface={surface}");
                     let what = format!("{params} seed {seed}");
                     let desc = crate::generate("map", &params, &seed.to_string()).unwrap();
                     let genus = check(&desc, c, &what);
@@ -860,6 +912,28 @@ mod tests {
                         assert_eq!(s.n, n, "{what}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn maps_on_surfaces_are_whole_show_all_touches_and_need_their_colours() {
+        all_boards_hold("holes", false);
+    }
+
+    #[test]
+    fn maps_laid_out_by_forces_are_whole_show_all_touches_and_need_their_colours() {
+        all_boards_hold("round-holes", true);
+    }
+
+    /// What is left when forces find no way: it must hold on every board.
+    #[test]
+    fn patterns_hold_on_the_least_boards() {
+        for c in 5..=64 {
+            let (w, h) = least_sides(c, true);
+            for seed in 0..4 {
+                let (w, h) = if seed % 2 == 0 { (w, h) } else { (h, w) };
+                assert!(stretched(w, h, c, LEAST_LAID_OUT, None, &mut Rng::new(seed)).is_some(), "c={c} seed {seed}");
             }
         }
     }

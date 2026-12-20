@@ -354,6 +354,23 @@ the least boards and 100,000 on the large ones:
 3000x3000 with 2,250,000 regions and 8 colours takes 5.3 s (8.8 s in
 WebAssembly).
 
+With `surface=round-holes` (the presets') forces lay the same patterns out
+(`map_forces.rs`): each cell of the pattern and each hole is a body, bodies that
+touch are joined by springs, holes push each other away, and no step may turn a
+triangle of the net over, so all touches stay. What holds a region together is
+drawn along the springs, every other cell goes to the nearest of those. The work
+is on the bodies (54 for 5 colours, 11750 for 64), then linear in the cells. The
+least boards need 2.5 cells for each of the pattern's instead of 3. `holes` is
+kept as it was for the seeds and addresses made with it. Natively (2026-12-20):
+
+| Colours | Least board | Native | 1000x700, native |
+|---|---|---|---|
+| 5 | 23x15 | 0.5 ms | 0.10 s |
+| 7 | 23x20 | 0.5 ms | |
+| 8 | 30x23 | 0.8 ms | 0.11 s (WebAssembly 0.26 s) |
+| 12 | 53x40 | 2.6 ms | 0.11 s |
+| 64 | 313x235 | 88 ms (WebAssembly 0.18 s) | 0.21 s |
+
 Such a board is drawn in relief (`map_relief.rs`): light and shade, and the lines
 of an even net on the rounded body's skin. What each hole does to the cells round
 it is worked out once, when the board is first drawn, in time linear in the cells:

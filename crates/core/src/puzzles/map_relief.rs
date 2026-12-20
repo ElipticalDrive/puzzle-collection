@@ -82,7 +82,7 @@ fn tilt(d: f32, band: f32) -> f32 {
 
 /// For each cell of a `w`×`h` grid the source nearest to it, centre to centre;
 /// in time linear in the cells. There must be a source.
-fn nearest(w: usize, h: usize, source: &[bool]) -> Vec<u32> {
+pub(super) fn nearest(w: usize, h: usize, source: &[bool]) -> Vec<u32> {
     const NONE: i64 = i64::MAX;
     // In each column first, then along each row: of the parabolas over the
     // columns' distances the lowest counts.
@@ -676,8 +676,8 @@ mod tests {
     use crate::Rng;
 
     /// The cells of a generated board's top, as `load` reads them, by its description's header.
-    fn board(w: usize, h: usize, c: usize, seed: usize) -> (Vec<u32>, usize, usize) {
-        let params = format!("w={w},h={h},n={},c={c},surface=holes", w * h / 8);
+    fn board(w: usize, h: usize, c: usize, surface: &str, seed: usize) -> (Vec<u32>, usize, usize) {
+        let params = format!("w={w},h={h},n={},c={c},surface={surface}", w * h / 8);
         let desc = crate::generate("map", &params, &seed.to_string()).unwrap();
         let mut r = crate::Reader::new(&desc);
         let head: [usize; 6] = std::array::from_fn(|_| r.var().unwrap() as usize);
@@ -693,7 +693,9 @@ mod tests {
     /// Boards of many kinds: the least and larger ones, upright and lying.
     fn boards() -> impl Iterator<Item = (Vec<u32>, usize, usize)> {
         let sizes = [(27, 18, 5), (30, 20, 6), (40, 30, 7), (30, 44, 7), (60, 40, 8), (70, 90, 10), (90, 64, 12)];
-        sizes.into_iter().flat_map(|(w, h, c)| (0..12).map(move |seed| board(w, h, c, seed)))
+        sizes
+            .into_iter()
+            .flat_map(|(w, h, c)| (0..24).map(move |seed| board(w, h, c, ["holes", "round-holes"][seed % 2], seed / 2)))
     }
 
     #[test]
