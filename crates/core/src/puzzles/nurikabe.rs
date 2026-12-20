@@ -23,6 +23,11 @@
 //! are cleared and grown again, keeping a change only when it leaves no more
 //! cells undecided (late rounds shrink the islands so it ends). Bigger
 //! boards accept any valid answer. Winning is always checked by the rules.
+//!
+//! With `unique` on, boards of every size have exactly one solution: above
+//! the limit (and where the above fails) small islands are grown and `mend`
+//! regrows them where a solver with local deductions ([`Local`]) is stuck,
+//! keeping its state; the last solve starts from the numbers alone.
 
 use crate::game::cell_at;
 use crate::{
@@ -55,8 +60,13 @@ const TEXT_SCALE: f32 = 9.0;
 const SPACING: isize = 1;
 const NONE: u32 = u32::MAX;
 
-static SPEC: [ParamSpec; 2] =
-    [ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7), ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7)];
+static UNIQUE: [&str; 2] = ["off", "on"];
+
+static SPEC: [ParamSpec; 3] = [
+    ParamSpec::int("w", "Width", 3, MAX_SIDE as i64, 7),
+    ParamSpec::int("h", "Height", 3, MAX_SIDE as i64, 7),
+    ParamSpec::choice("unique", "Unique solution", &UNIQUE, 0).added(),
+];
 
 impl Puzzle for Nurikabe {
     fn id(&self) -> &'static str {
@@ -72,21 +82,22 @@ impl Puzzle for Nurikabe {
         "Left-click a cell to shade it or clear it, right-click to mark it with a dot as surely unshaded; drag to do \
          the same to more cells. Numbered cells stay unshaded. Islands must not touch by a side, all shaded cells \
          must be joined, and no 2x2 block may be all shaded (such pools are tinted). \
-         Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. Boards of up to 2000 cells (such as 50x40) \
-         have exactly one solution; on bigger ones any shading that keeps the rules wins."
+         Keys: the arrows move a frame, Enter clicks its cell, X right-clicks it. With Unique solution on there is \
+         exactly one, at every size. With it off, boards of up to 2000 cells (such as 50x40) have exactly one too, \
+         and on bigger ones any shading that keeps the rules wins."
     }
     fn params(&self) -> &'static [ParamSpec] {
         &SPEC
     }
     fn presets(&self) -> &'static [(&'static str, &'static str)] {
         &[
-            ("5x5", "w=5,h=5"),
-            ("7x7", "w=7,h=7"),
-            ("10x10", "w=10,h=10"),
-            ("15x12", "w=15,h=12"),
-            ("25x20", "w=25,h=20"),
-            ("100x70", "w=100,h=70"),
-            ("600x400", "w=600,h=400"),
+            ("5x5", "w=5,h=5,unique=on"),
+            ("7x7", "w=7,h=7,unique=on"),
+            ("10x10", "w=10,h=10,unique=on"),
+            ("15x12", "w=15,h=12,unique=on"),
+            ("25x20", "w=25,h=20,unique=on"),
+            ("100x70", "w=100,h=70,unique=on"),
+            ("600x400", "w=600,h=400,unique=on"),
         ]
     }
 
@@ -96,7 +107,7 @@ impl Puzzle for Nurikabe {
 
     fn generate(&self, p: &Params, rng: &mut Rng) -> Result<Vec<u8>, String> {
         let (w, h) = (p.usize("w"), p.usize("h"));
-        let (sea, clues) = make(w, h, rng)?;
+        let (sea, clues) = if p.get("unique") == 1 { make_unique(w, h, rng)? } else { make(w, h, rng)? };
         let mut out = Writer::new();
         out.var(w as u64);
         out.var(h as u64);
@@ -964,6 +975,563 @@ impl<'a> Solver<'a> {
 }
 
 // ---------------------------------------------------------------------------
+// Unique boards of any size
+
+/// Sea groups larger than this are left to the whole-board connectivity pass.
+const SEA_GROUP: usize = 64;
+
+/// Rounds of mending before a board is given up.
+const MEND_ROUNDS: usize = 2000;
+/// Decisions this close to a changed cell are made again.
+const RESET: usize = 8;
+/// Spots mended in one round are this far apart.
+const APART: usize = 3;
+/// Island sizes grown for [`mend`]: at first, and at a place stuck before.
+const MENDED: [(usize, usize); 2] = [(1, 2), (1, 1)];
+
+/// A board with exactly one solution. Up to [`PROVE_LIMIT`] cells the board
+/// of `make` is proved already and is taken where there is one; otherwise
+/// small islands are grown, solved by [`Local`], and regrown where the
+/// solver is stuck until it decides every cell.
+fn make_unique(w: usize, h: usize, rng: &mut Rng) -> Result<Made, String> {
+    let n = w * h;
+    if n <= PROVE_LIMIT
+        && let Ok(made) = make(w, h, rng)
+    {
+        return Ok(made);
+    }
+    for _attempt in 0..1000 {
+        let mut g = Gen::new(w, h);
+        if !g.settle((0..n as u32).collect(), MENDED[0], rng) || !mend(&mut g, rng) {
+            continue;
+        }
+        let sea = g.isl.iter().map(|&k| k == NONE).collect();
+        let num = g.numbers();
+        let clues = (0..n).filter(|&i| num[i] > 0).map(|i| (i as u32, num[i])).collect();
+        return Ok((sea, clues));
+    }
+    Err("could not generate a board of this size".into())
+}
+
+/// Solve the whole board; while cells stay undecided, clear the islands
+/// around them and grow others, single cells where a place is stuck again.
+/// The last solve starts from the numbers alone and decides every cell,
+/// which is the proof.
+fn mend(g: &mut Gen, rng: &mut Rng) -> bool {
+    let (w, h, n) = (g.w, g.h, g.w * g.h);
+    let mut stuck = vec![false; n];
+    let mut taken = vec![0u32; n];
+    g.place_clues(rng);
+    let mut was_sea: Vec<bool> = (0..n).map(|i| g.is_sea(i)).collect();
+    let mut s = Local::new(w, h, g.numbers());
+    s.solve();
+    let mut proof = true;
+    for round in 1..=MEND_ROUNDS as u32 {
+        let mut open: Vec<u32> = (0..n as u32).filter(|&i| s.st[i as usize] == UNK).collect();
+        if open.is_empty() {
+            if proof && !s.bad {
+                return true;
+            }
+            // Nothing left open: solve afresh, which is the proof.
+            s = Local::new(w, h, g.numbers());
+            s.solve();
+            proof = true;
+            continue;
+        }
+        rng.shuffle(&mut open);
+        // Spots apart from each other, grouped by how often they were stuck.
+        let mut regions: [Vec<u32>; 2] = Default::default();
+        for &c in &open {
+            let c = c as usize;
+            if taken[c] == round {
+                continue;
+            }
+            let level = stuck[c] as usize;
+            stuck[c] = true;
+            let (x, y) = (c % w, c / w);
+            for yy in y.saturating_sub(APART)..(y + APART + 1).min(h) {
+                for xx in x.saturating_sub(APART)..(x + APART + 1).min(w) {
+                    taken[yy * w + xx] = round;
+                }
+            }
+            for yy in y.saturating_sub(1)..(y + 2).min(h) {
+                for xx in x.saturating_sub(1)..(x + 2).min(w) {
+                    let i = yy * w + xx;
+                    regions[level].push(i as u32);
+                    let id = g.isl[i];
+                    if id != NONE {
+                        g.clear(id, &mut regions[level]);
+                    }
+                }
+            }
+        }
+        for (level, mut region) in regions.into_iter().enumerate() {
+            if region.is_empty() {
+                continue;
+            }
+            region.sort_unstable();
+            region.dedup();
+            if !g.settle(region, MENDED[level], rng) {
+                return false;
+            }
+        }
+        g.place_clues(rng);
+        let num = g.numbers();
+        let changed: Vec<usize> = (0..n).filter(|&i| num[i] != s.num[i] || g.is_sea(i) != was_sea[i]).collect();
+        for &c in &changed {
+            was_sea[c] = g.is_sea(c);
+        }
+        s.update(&num, &changed);
+        proof = false;
+    }
+    false
+}
+
+/// The deductions of [`Solver`] made cell by cell: only what lies beside a
+/// decided cell is looked at again, so a solve is linear in the board. Each
+/// rule is sound, so a fully decided state is the only solution.
+struct Local {
+    w: usize,
+    h: usize,
+    num: Vec<u32>,
+    st: Vec<u8>,
+    /// Cells to look at.
+    todo: Vec<u32>,
+    queued: Vec<bool>,
+    /// Groups of decided cells of one kind joined by sides: a forest with the
+    /// size and the number at each root, and a ring through each group.
+    parent: Vec<u32>,
+    size: Vec<u32>,
+    value: Vec<u32>,
+    ring: Vec<u32>,
+    /// The sum of the numbers.
+    land: usize,
+    /// For each number's cell, the cells its island could still grow to, and
+    /// for each cell the numbers' cells that could reach it.
+    reaches: Vec<Vec<u32>>,
+    who: Vec<Vec<u32>>,
+    /// Numbers whose reach must be looked at again.
+    stale: Vec<u32>,
+    is_stale: Vec<bool>,
+    mark: Vec<u32>,
+    epoch: u32,
+    bad: bool,
+    /// Room for the searches of `grow_of`.
+    cells: Vec<usize>,
+    dist: Vec<u32>,
+}
+
+impl Local {
+    fn new(w: usize, h: usize, num: Vec<u32>) -> Self {
+        let n = w * h;
+        let land = num.iter().map(|&v| v as usize).sum();
+        Local {
+            w,
+            h,
+            st: vec![UNK; n],
+            todo: Vec::new(),
+            queued: vec![false; n],
+            parent: (0..n as u32).collect(),
+            size: vec![1; n],
+            value: num.clone(),
+            num,
+            ring: (0..n as u32).collect(),
+            land,
+            reaches: vec![Vec::new(); n],
+            who: vec![Vec::new(); n],
+            stale: Vec::new(),
+            is_stale: vec![false; n],
+            mark: vec![0; n],
+            epoch: 0,
+            bad: false,
+            cells: Vec::new(),
+            dist: Vec::new(),
+        }
+    }
+
+    fn root(&mut self, mut i: usize) -> usize {
+        while self.parent[i] as usize != i {
+            self.parent[i] = self.parent[self.parent[i] as usize];
+            i = self.parent[i] as usize;
+        }
+        i
+    }
+
+    fn push(&mut self, c: usize) {
+        if !self.queued[c] {
+            self.queued[c] = true;
+            self.todo.push(c as u32);
+        }
+    }
+
+    fn touch(&mut self, c: usize) {
+        for k in 0..self.who[c].len() {
+            let a = self.who[c][k] as usize;
+            if !self.is_stale[a] {
+                self.is_stale[a] = true;
+                self.stale.push(a as u32);
+            }
+        }
+    }
+
+    fn set(&mut self, c: usize, v: u8) {
+        if self.st[c] != UNK {
+            self.bad |= self.st[c] != v;
+            return;
+        }
+        self.st[c] = v;
+        self.push(c);
+        self.touch(c);
+        let (nb, m) = nbrs(self.w, self.h, c);
+        for &u in &nb[..m] {
+            self.push(u);
+            self.touch(u);
+            if self.st[u] != v {
+                continue;
+            }
+            self.join(c, u);
+        }
+    }
+
+    /// Make the groups of two neighbouring cells of one kind one group.
+    fn join(&mut self, c: usize, u: usize) {
+        let (a, b) = (self.root(c), self.root(u));
+        if a == b {
+            return;
+        }
+        let (a, b) = if self.size[a] < self.size[b] { (b, a) } else { (a, b) };
+        self.parent[b] = a as u32;
+        self.size[a] += self.size[b];
+        self.bad |= self.value[a] > 0 && self.value[b] > 0;
+        self.value[a] = self.value[a].max(self.value[b]);
+        self.ring.swap(a, b);
+    }
+
+    /// The unknown cells beside the group of `c`, at most `out.len()` of
+    /// them.
+    fn beside(&mut self, c: usize, out: &mut Vec<usize>) {
+        self.epoch += 1;
+        out.clear();
+        let mut v = c;
+        loop {
+            crate::work::tick(1);
+            let (nb, m) = nbrs(self.w, self.h, v);
+            for &u in &nb[..m] {
+                if self.st[u] == UNK && self.mark[u] != self.epoch {
+                    self.mark[u] = self.epoch;
+                    out.push(u);
+                }
+            }
+            v = self.ring[v] as usize;
+            if v == c {
+                break;
+            }
+        }
+    }
+
+    /// Unknown cell `c` is sea when as land it would join two numbers or
+    /// overfill one.
+    fn joins(&mut self, c: usize) {
+        let (nb, m) = nbrs(self.w, self.h, c);
+        let mut roots = [usize::MAX; 4];
+        let (mut k, mut numbers, mut size, mut number) = (0, 0, 1, self.num[c]);
+        numbers += (number > 0) as u32;
+        for &u in &nb[..m] {
+            if self.st[u] != LAND {
+                continue;
+            }
+            let r = self.root(u);
+            if roots[..k].contains(&r) {
+                continue;
+            }
+            roots[k] = r;
+            k += 1;
+            size += self.size[r];
+            if self.value[r] > 0 {
+                numbers += 1;
+                number = self.value[r];
+            }
+        }
+        if numbers >= 2 || (numbers == 1 && size > number) {
+            self.set(c, SEA);
+        }
+    }
+
+    fn group(&mut self, c: usize, around: &mut Vec<usize>) {
+        let r = self.root(c);
+        let (size, value) = (self.size[r] as usize, self.value[r] as usize);
+        if self.st[c] == SEA {
+            let total = self.st.len() - self.land;
+            if size > SEA_GROUP || size >= total {
+                return;
+            }
+            self.beside(c, around);
+            match around.len() {
+                0 => self.bad = true,
+                1 => self.set(around[0], SEA),
+                _ => {}
+            }
+            return;
+        }
+        if value > 0 && size > value {
+            self.bad = true;
+            return;
+        }
+        self.beside(c, around);
+        if value > 0 && size == value {
+            for &u in around.iter() {
+                self.set(u, SEA);
+            }
+        } else if around.is_empty() {
+            self.bad = true;
+        } else if around.len() == 1 {
+            self.set(around[0], LAND);
+        } else {
+            for &u in around.iter() {
+                self.joins(u);
+            }
+        }
+    }
+
+    fn examine(&mut self, c: usize, around: &mut Vec<usize>) {
+        let (w, h) = (self.w, self.h);
+        let (x, y) = (c % w, c / w);
+        if self.st[c] != LAND {
+            for by in y.saturating_sub(1)..=y.min(h - 2) {
+                for bx in x.saturating_sub(1)..=x.min(w - 2) {
+                    let b = by * w + bx;
+                    let block = [b, b + 1, b + w, b + w + 1];
+                    let seas = block.iter().filter(|&&c| self.st[c] == SEA).count();
+                    if seas == 4 {
+                        self.bad = true;
+                    } else if seas == 3
+                        && let Some(&u) = block.iter().find(|&&c| self.st[c] == UNK)
+                    {
+                        self.set(u, LAND);
+                    }
+                }
+            }
+        }
+        if self.st[c] == UNK {
+            self.joins(c);
+        } else {
+            self.group(c, around);
+        }
+        let (nb, m) = nbrs(w, h, c);
+        for &u in &nb[..m] {
+            if self.st[u] != UNK {
+                self.group(u, around);
+            }
+        }
+    }
+
+    /// Look again at how far the island of the number at `a` can grow: it
+    /// must be able to reach its size, and takes every cell it can reach when
+    /// that is just enough. Unknown cells that no number reaches are sea.
+    fn grow_of(&mut self, a: usize, cells: &mut Vec<usize>, dist: &mut Vec<u32>) {
+        self.is_stale[a] = false;
+        let r = self.root(a);
+        let rem = self.num[a].saturating_sub(self.size[r]);
+        self.epoch += 1;
+        let e = self.epoch;
+        cells.clear();
+        dist.clear();
+        if rem > 0 {
+            let mut v = a;
+            loop {
+                self.mark[v] = e;
+                cells.push(v);
+                dist.push(0);
+                v = self.ring[v] as usize;
+                if v == a {
+                    break;
+                }
+            }
+        }
+        let own = cells.len();
+        let mut head = 0;
+        while head < cells.len() {
+            let (v, d) = (cells[head], dist[head]);
+            head += 1;
+            crate::work::tick(1);
+            if d == rem {
+                continue;
+            }
+            let (nb, m) = nbrs(self.w, self.h, v);
+            for &u in &nb[..m] {
+                if self.mark[u] == e {
+                    continue;
+                }
+                let open = match self.st[u] {
+                    UNK => {
+                        let (nb2, m2) = nbrs(self.w, self.h, u);
+                        nb2[..m2].iter().all(|&x| {
+                            self.st[x] != LAND || {
+                                let q = self.root(x);
+                                q == r || self.value[q] == 0
+                            }
+                        })
+                    }
+                    LAND => {
+                        let q = self.root(u);
+                        self.value[q] == 0
+                    }
+                    _ => false,
+                };
+                if open {
+                    self.mark[u] = e;
+                    cells.push(u);
+                    dist.push(d + 1);
+                }
+            }
+        }
+        let reached = cells.len() - own;
+        let old = std::mem::take(&mut self.reaches[a]);
+        for &u in &old {
+            let u = u as usize;
+            if self.mark[u] != e || self.st[u] == SEA {
+                self.who[u].retain(|&b| b as usize != a);
+                if self.who[u].is_empty() && self.st[u] == UNK {
+                    self.set(u, SEA);
+                }
+            }
+        }
+        for &u in &cells[own..] {
+            if !self.who[u].contains(&(a as u32)) {
+                self.who[u].push(a as u32);
+            }
+        }
+        self.reaches[a] = cells[own..].iter().map(|&u| u as u32).collect();
+        if reached < rem as usize {
+            self.bad = true;
+        } else if rem > 0 && reached == rem as usize {
+            for &u in &cells[own..] {
+                self.set(u, LAND);
+            }
+        }
+    }
+
+    /// Deduce everything from the numbers alone.
+    fn solve(&mut self) {
+        let n = self.st.len();
+        let all: Vec<usize> = (0..n).filter(|&c| self.num[c] > 0).collect();
+        for &c in &all {
+            self.set(c, LAND);
+        }
+        self.reach(&all);
+        for c in 0..n {
+            if self.st[c] == UNK && self.who[c].is_empty() {
+                self.set(c, SEA);
+            }
+        }
+        self.run();
+    }
+
+    fn reach(&mut self, numbers: &[usize]) {
+        let (mut cells, mut dist) = (std::mem::take(&mut self.cells), std::mem::take(&mut self.dist));
+        for &a in numbers {
+            self.grow_of(a, &mut cells, &mut dist);
+        }
+        (self.cells, self.dist) = (cells, dist);
+    }
+
+    /// Follow up every decided cell until nothing more follows.
+    fn run(&mut self) {
+        let mut around = Vec::new();
+        loop {
+            if let Some(c) = self.todo.pop() {
+                let c = c as usize;
+                self.queued[c] = false;
+                crate::work::tick(1);
+                self.examine(c, &mut around);
+            } else if let Some(a) = self.stale.pop() {
+                self.reach(&[a as usize]);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Take over a mended board, keeping what was decided far from the
+    /// cells that changed. The result is a guide to where to mend next and
+    /// no proof: a kept decision may have followed from a changed cell.
+    fn update(&mut self, num: &[u32], changed: &[usize]) {
+        let (w, h, n) = (self.w, self.h, self.st.len());
+        self.epoch += 1;
+        let e = self.epoch;
+        let mut reset = Vec::new();
+        for &c in changed {
+            let (x, y) = (c % w, c / w);
+            for yy in y.saturating_sub(RESET)..(y + RESET + 1).min(h) {
+                for xx in x.saturating_sub(RESET)..(x + RESET + 1).min(w) {
+                    let i = yy * w + xx;
+                    if self.mark[i] != e {
+                        self.mark[i] = e;
+                        reset.push(i);
+                    }
+                }
+            }
+        }
+        // The numbers whose reach met the reset cells, or lies in them.
+        let mut stale = Vec::new();
+        for &c in &reset {
+            let (nb, m) = nbrs(w, h, c);
+            for &u in [c].iter().chain(&nb[..m]) {
+                stale.extend(self.who[u].iter().map(|&a| a as usize));
+            }
+            if self.num[c] > 0 || num[c] > 0 {
+                stale.push(c);
+            }
+        }
+        stale.sort_unstable();
+        stale.dedup();
+        for &a in &stale {
+            for u in std::mem::take(&mut self.reaches[a]) {
+                self.who[u as usize].retain(|&b| b as usize != a);
+            }
+        }
+        for &c in changed {
+            self.land = self.land + num[c] as usize - self.num[c] as usize;
+            self.num[c] = num[c];
+        }
+        for &c in &reset {
+            self.st[c] = UNK;
+        }
+        for i in 0..n {
+            (self.parent[i], self.size[i], self.value[i], self.ring[i]) = (i as u32, 1, self.num[i], i as u32);
+        }
+        for c in 0..n {
+            if self.st[c] == UNK {
+                continue;
+            }
+            for u in [c + 1, c + w] {
+                if u < n && (u != c + 1 || u % w != 0) && self.st[u] == self.st[c] {
+                    self.join(c, u);
+                }
+            }
+        }
+        for &c in &reset {
+            if self.num[c] > 0 {
+                self.set(c, LAND);
+            }
+            self.push(c);
+            let (nb, m) = nbrs(w, h, c);
+            for &u in &nb[..m] {
+                self.push(u);
+            }
+        }
+        stale.retain(|&a| self.num[a] > 0);
+        self.reach(&stale);
+        for &c in &reset {
+            if self.st[c] == UNK && self.who[c].is_empty() {
+                self.set(c, SEA);
+            }
+        }
+        self.run();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Play
 
 const EMPTY: u8 = 0;
@@ -1451,6 +2019,111 @@ mod tests {
             click(&mut *game, c, 10, Button::Left);
         }
         assert!(game.status().contains("1 pool"), "{}", game.status());
+    }
+
+    #[test]
+    fn a_board_without_the_choice_is_what_it_was() {
+        // Hashes of descriptions taken before there was the choice.
+        for (params, seed, before) in [
+            ("", "s1", 0x78192832u32),
+            ("w=3,h=3", "s2", 0x15E8282B),
+            ("w=5,h=5", "s1", 0xC49B9E23),
+            ("w=15,h=12", "s2", 0x46C65137),
+            ("w=25,h=20", "s1", 0xF21E0CFF),
+            ("w=50,h=40", "s2", 0xAEDA4409),
+            ("w=41,h=49", "s1", 0x1DFAC966),
+            ("w=100,h=70", "s2", 0x770CF20A),
+            ("w=3,h=700", "s1", 0x0F9957AB),
+            ("w=600,h=400", "s2", 0x8989B9A5),
+        ] {
+            let hash = |params: &str| {
+                let d = generate("nurikabe", params, seed).unwrap();
+                d.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+            };
+            assert_eq!(hash(params), before, "{params}");
+            assert_eq!(hash(&format!("{params},unique=off")), before, "{params}");
+        }
+    }
+
+    /// Count the solutions of a board by placing each number's island in
+    /// every possible way, apart from the others, and checking the sea.
+    fn count(w: usize, h: usize, num: &[u32]) -> usize {
+        fn islands(w: usize, h: usize, num: &[u32], at: usize) -> Vec<u64> {
+            let mut level = vec![1u64 << at];
+            for _ in 1..num[at] {
+                let mut next = Vec::new();
+                for &m in &level {
+                    for c in (0..w * h).filter(|&c| m >> c & 1 == 0 && num[c] == 0) {
+                        let (nb, k) = nbrs(w, h, c);
+                        if nb[..k].iter().any(|&u| m >> u & 1 == 1) {
+                            next.push(m | 1 << c);
+                        }
+                    }
+                }
+                next.sort_unstable();
+                next.dedup();
+                level = next;
+            }
+            level
+        }
+        let around = |m: u64| {
+            (0..w * h).filter(|&c| m >> c & 1 == 1).fold(m, |all, c| {
+                let (nb, k) = nbrs(w, h, c);
+                nb[..k].iter().fold(all, |all, &u| all | 1 << u)
+            })
+        };
+        fn place(lists: &[Vec<(u64, u64)>], land: u64, done: &dyn Fn(u64) -> bool) -> usize {
+            match lists.split_first() {
+                None => done(land) as usize,
+                Some((first, rest)) => {
+                    first.iter().filter(|&&(_, near)| near & land == 0).map(|&(m, _)| place(rest, land | m, done)).sum()
+                }
+            }
+        }
+        let lists: Vec<Vec<(u64, u64)>> = (0..w * h)
+            .filter(|&c| num[c] > 0)
+            .map(|c| islands(w, h, num, c).into_iter().map(|m| (m, around(m))).collect())
+            .collect();
+        place(&lists, 0, &|land| valid(w, h, &|i| land >> i & 1 == 0, num))
+    }
+
+    /// The board `mend` makes, at sizes too small to need it otherwise.
+    fn mended(w: usize, h: usize, seed: u64) -> (Vec<bool>, Vec<u32>) {
+        let mut rng = Rng::new(seed);
+        loop {
+            let mut g = Gen::new(w, h);
+            if g.settle((0..(w * h) as u32).collect(), MENDED[0], &mut rng) && mend(&mut g, &mut rng) {
+                return ((0..w * h).map(|i| g.is_sea(i)).collect(), g.numbers());
+            }
+        }
+    }
+
+    #[test]
+    fn mended_boards_and_boards_with_the_choice_have_one_solution() {
+        for (w, h) in [(3, 3), (4, 4), (5, 4), (5, 5), (6, 5), (3, 10)] {
+            for seed in 0..40 {
+                let (sea, num) = mended(w, h, seed);
+                assert!(valid(w, h, &|i| sea[i], &num));
+                assert_eq!(count(w, h, &num), 1, "mended {w}x{h} seed {seed}");
+                let desc = generate("nurikabe", &format!("w={w},h={h},unique=on"), &format!("b{seed}")).unwrap();
+                assert_eq!(count(w, h, &parse(&desc).unwrap().num), 1, "{w}x{h} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_boards_with_the_choice_are_proved() {
+        for (w, h) in [(60, 40), (100, 70), (3, 900), (900, 3), (600, 400)] {
+            let (g, done) = crate::work::counted(|| {
+                parse(&generate("nurikabe", &format!("w={w},h={h},unique=on"), "big").unwrap())
+            });
+            let g = g.unwrap();
+            assert!(obeys_rules(&g), "{w}x{h}");
+            let mut s = Local::new(w, h, g.num.clone());
+            s.solve();
+            assert!(!s.bad && s.st.iter().zip(&g.sol).all(|(&c, &sea)| c == if sea { SEA } else { LAND }), "{w}x{h}");
+            crate::work::within(done, 3000, w * h);
+        }
     }
 
     #[test]
